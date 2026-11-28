@@ -19,7 +19,9 @@ use gpui_kit::{
 };
 use yomu::library::Book;
 
-use super::components::{control_icon, genre_tag, with_alpha};
+use super::components::{
+    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, with_alpha,
+};
 use super::theme::UiColors;
 
 pub struct ContinueReadingItem<'a> {
@@ -127,251 +129,277 @@ pub fn render_continue_reading_view(
         .flex_col()
         .gap_6()
         // Section 1: Continue Reading
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.foreground)
-                        .child("Continue Reading"),
-                )
-                // Hero card + Up Next Queue
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_4()
-                        // Hero card
-                        .child(if let Some(hero) = props.hero {
-                            let hero_id = hero.book.id.clone();
-                            let hero_id_clone = hero_id.clone();
-                            let on_book_menu_hero = on_book_menu.clone();
-                            div()
-                                .flex_1()
-                                .min_w(px(320.))
-                                .min_h(px(210.))
-                                .rounded(props.radius)
-                                .bg(with_alpha(colors.surface, 0.7))
-                                .when(props.border_px > 0.0, |s| {
-                                    s.border(px(props.border_px)).border_color(colors.border)
-                                })
-                                .overflow_hidden()
-                                .flex()
-                                .flex_row()
-                                .child(
-                                    div()
-                                        .w(px(140.))
-                                        .flex_none()
-                                        .h_full()
-                                        .rounded_l(inner_radius)
-                                        .overflow_hidden()
-                                        .bg(with_alpha(colors.foreground, 0.05))
-                                        .child(
-                                            img(hero.cover_path)
-                                                .size_full()
-                                                .rounded_l(inner_radius)
-                                                .object_fit(gpui_kit::ObjectFit::Cover),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .p_4()
-                                        .flex()
-                                        .flex_col()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .text_base()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(colors.foreground)
-                                                        .truncate()
-                                                        .child(hero.display_title.to_string()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(colors.muted)
-                                                        .truncate()
-                                                        .child(hero.chapter_label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .pt_2()
-                                                        .pb_1()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_3()
-                                                        .child(
-                                                            div().w_full().max_w(px(220.)).child(
-                                                                Progress::new("hero-progress")
-                                                                    .value(hero.progress * 100.0),
-                                                            ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(colors.muted)
-                                                                .child(format!(
-                                                                    "{:.0}%",
-                                                                    hero.progress * 100.0
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .gap_1p5()
-                                                        .pt_1()
-                                                        .children(hero.genres.iter().map(|g| {
-                                                            genre_tag(
-                                                                g.as_str(),
-                                                                colors,
-                                                                props.radius,
-                                                            )
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_3()
-                                                .child(
-                                                    Button::new("hero-continue-btn")
-                                                        .primary()
-                                                        .label("▶ Continue Reading")
-                                                        .rounded(ButtonRounded::Medium)
-                                                        .bg(colors.accent)
-                                                        .text_color(colors.accent_foreground)
-                                                        .on_click(move |_, window, cx| {
-                                                            on_continue_hero(&hero_id, window, cx)
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new("hero-more-btn")
-                                                        .ghost()
-                                                        .with_size(Size::Size(px(32.)))
-                                                        .rounded(ButtonRounded::Size(props.radius))
-                                                        .tooltip("More options")
-                                                        .icon(control_icon(IconName::Ellipsis))
-                                                        .dropdown_menu_with_anchor(
-                                                            Anchor::TopRight,
-                                                            move |menu, window, cx| {
-                                                                on_book_menu_hero(
-                                                                    &hero_id_clone,
-                                                                    menu,
-                                                                    window,
-                                                                    cx,
-                                                                )
-                                                            },
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        })
-                        // Up Next Queue Column
-                        .child(
-                            div()
-                                .w(px(280.))
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .gap_2()
-                                .children(props.queue.iter().map(|item| {
-                                    let on_open_details = on_open_details.clone();
-                                    let book_id = item.book.id.clone();
-                                    let queue_radius = if props.radius > px(0.) {
-                                        (props.radius - px(props.border_px)).max(px(0.)).min(px(6.))
-                                    } else {
-                                        px(0.)
-                                    };
-                                    ListItem::new(ElementId::from(SharedString::from(format!(
-                                        "queue-item-{}",
-                                        item.book.id
-                                    ))))
-                                    .h(px(68.))
-                                    .p_2()
+        .when(props.hero.is_some() || !props.queue.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(colors.foreground)
+                            .child("Continue Reading"),
+                    )
+                    // Hero card + Up Next Queue
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_4()
+                            // Hero card
+                            .child(if let Some(hero) = props.hero {
+                                let hero_id = hero.book.id.clone();
+                                let hero_id_clone = hero_id.clone();
+                                let on_book_menu_hero = on_book_menu.clone();
+                                div()
+                                    .flex_1()
+                                    .min_w(px(320.))
+                                    .min_h(px(210.))
                                     .rounded(props.radius)
+                                    .bg(with_alpha(colors.surface, 0.7))
                                     .when(props.border_px > 0.0, |s| {
                                         s.border(px(props.border_px)).border_color(colors.border)
                                     })
-                                    .on_click(move |_, window, cx| {
-                                        on_open_details(&book_id, window, cx)
-                                    })
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
                                     .child(
                                         div()
-                                            .size_full()
+                                            .w(px(140.))
+                                            .flex_none()
+                                            .h_full()
+                                            .rounded_l(inner_radius)
+                                            .overflow_hidden()
+                                            .bg(with_alpha(colors.foreground, 0.05))
+                                            .child(
+                                                img(hero.cover_path)
+                                                    .size_full()
+                                                    .rounded_l(inner_radius)
+                                                    .object_fit(gpui_kit::ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_4()
                                             .flex()
-                                            .flex_row()
-                                            .gap_3()
+                                            .flex_col()
+                                            .justify_between()
+                                            .gap_2()
                                             .child(
                                                 div()
-                                                    .w(px(46.))
-                                                    .h_full()
-                                                    .rounded(queue_radius)
-                                                    .overflow_hidden()
-                                                    .bg(with_alpha(colors.foreground, 0.05))
-                                                    .child(
-                                                        img(item.cover_path.clone())
-                                                            .size_full()
-                                                            .rounded(queue_radius)
-                                                            .object_fit(gpui_kit::ObjectFit::Cover),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
                                                     .flex()
                                                     .flex_col()
-                                                    .justify_center()
-                                                    .gap_0p5()
+                                                    .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_base()
+                                                            .font_weight(FontWeight::BOLD)
                                                             .text_color(colors.foreground)
                                                             .truncate()
-                                                            .child(item.display_title.to_string()),
+                                                            .child(hero.display_title.to_string()),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(colors.muted)
                                                             .truncate()
-                                                            .child(format!(
-                                                                "{} · {:.0}%",
-                                                                item.chapter_label,
-                                                                item.progress * 100.0
+                                                            .child(hero.chapter_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .pt_2()
+                                                            .pb_1()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .max_w(px(220.))
+                                                                    .child(
+                                                                        Progress::new(
+                                                                            "hero-progress",
+                                                                        )
+                                                                        .value(
+                                                                            hero.progress * 100.0,
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(colors.muted)
+                                                                    .child(format!(
+                                                                        "{:.0}%",
+                                                                        hero.progress * 100.0
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_1p5()
+                                                            .pt_1()
+                                                            .children(hero.genres.iter().map(
+                                                                |g| {
+                                                                    genre_tag(
+                                                                        g.as_str(),
+                                                                        colors,
+                                                                        props.radius,
+                                                                    )
+                                                                },
                                                             )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .child(
+                                                        Button::new("hero-continue-btn")
+                                                            .primary()
+                                                            .icon(control_icon(IconName::Play))
+                                                            .label("Continue Reading")
+                                                            .rounded(ButtonRounded::Medium)
+                                                            .on_click(move |_, window, cx| {
+                                                                on_continue_hero(
+                                                                    &hero_id, window, cx,
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("hero-more-btn")
+                                                            .ghost()
+                                                            .with_size(Size::Size(
+                                                                CONTROL_HEIGHT_ACTION,
+                                                            ))
+                                                            .rounded(ButtonRounded::Size(
+                                                                button_radius(
+                                                                    props.radius,
+                                                                    CONTROL_HEIGHT_ACTION,
+                                                                ),
+                                                            ))
+                                                            .tooltip("More options")
+                                                            .accessibility_label("More options")
+                                                            .icon(control_icon(IconName::Ellipsis))
+                                                            .dropdown_menu_with_anchor(
+                                                                Anchor::TopRight,
+                                                                move |menu, window, cx| {
+                                                                    on_book_menu_hero(
+                                                                        &hero_id_clone,
+                                                                        menu,
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            ),
                                                     ),
                                             ),
                                     )
-                                })),
-                        ),
-                ),
-        )
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            })
+                            // Up Next Queue Column
+                            .child(
+                                div()
+                                    .w(px(280.))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .children(props.queue.iter().map(|item| {
+                                        let on_open_details = on_open_details.clone();
+                                        let book_id = item.book.id.clone();
+                                        let queue_radius = if props.radius > px(0.) {
+                                            (props.radius - px(props.border_px))
+                                                .max(px(0.))
+                                                .min(px(6.))
+                                        } else {
+                                            px(0.)
+                                        };
+                                        ListItem::new(ElementId::from(SharedString::from(format!(
+                                            "queue-item-{}",
+                                            item.book.id
+                                        ))))
+                                        .h(px(68.))
+                                        .p_2()
+                                        .rounded(props.radius)
+                                        .when(props.border_px > 0.0, |s| {
+                                            s.border(px(props.border_px))
+                                                .border_color(colors.border)
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            on_open_details(&book_id, window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .w(px(46.))
+                                                        .h_full()
+                                                        .rounded(queue_radius)
+                                                        .overflow_hidden()
+                                                        .bg(with_alpha(colors.foreground, 0.05))
+                                                        .child(
+                                                            img(item.cover_path.clone())
+                                                                .size_full()
+                                                                .rounded(queue_radius)
+                                                                .object_fit(
+                                                                    gpui_kit::ObjectFit::Cover,
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .justify_center()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(colors.foreground)
+                                                                .truncate()
+                                                                .child(
+                                                                    item.display_title.to_string(),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(colors.muted)
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{} · {:.0}%",
+                                                                    item.chapter_label,
+                                                                    item.progress * 100.0
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    })),
+                            ),
+                    ),
+            )
+        })
         // Section 2: Recently Added
         .child(
             div()
@@ -392,15 +420,11 @@ pub fn render_continue_reading_view(
                                 .child("Recently Added"),
                         )
                         .child(
-                            div()
-                                .id("recently-added-see-all-btn")
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors.accent)
-                                .cursor_pointer()
-                                .hover(|s| s.underline())
-                                .on_click(on_see_all)
-                                .child("See All"),
+                            Button::new("recently-added-see-all-btn")
+                                .ghost()
+                                .small()
+                                .label("See All")
+                                .on_click(on_see_all),
                         ),
                 )
                 // Grid of Cover Cards

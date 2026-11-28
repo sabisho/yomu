@@ -24,6 +24,11 @@ use yomu::{
 use crate::app::state::{DRAG_THRESHOLD, EDGE_EPS, LINE_STEP, Side, WHEEL_LINE, Yomu};
 use crate::ui::reader::{Drag, Page, Reader, ReaderSyncOutcome, WheelParams, viewport_of};
 
+struct ReaderInitPayload {
+    pages: Vec<String>,
+    rar_session: Option<Arc<archive::RarSession>>,
+}
+
 impl Yomu {
     // ------------------------------------------------------------------------------------
     // Opening and closing books
@@ -36,10 +41,6 @@ impl Yomu {
         let Some(book) = self.library.get(id).cloned() else {
             return;
         };
-        if !book.path.exists() {
-            self.show_toast(format!("“{}” is missing from disk", book.title), cx);
-            return;
-        }
 
         self.selection.clear();
         self.search_active = false;
@@ -56,27 +57,96 @@ impl Yomu {
         self.drain_garbage(window);
 
         let settings = self.library.settings().clone();
-        self.reader = Some(Reader::new(&book, &settings));
+        let init_cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = Reader::new(&book, &settings);
+        reader.init_cancel = Some(init_cancel.clone());
+        self.reader = Some(reader);
 
-        self.library
-            .update_progress(id, book.current_page, true, Some(now_secs()));
-        self.progress
-            .set(id, book.current_page, true, Some(now_secs()));
-        self.save_progress_debounced(cx);
-
-        // Listing a big archive's pages touches the disk, so keep it off the UI thread.
-        let (path, kind, book_id) = (book.path, book.kind, book.id);
-        let task = cx
-            .background_executor()
-            .spawn(async move { archive::list_pages(&path, kind) });
+        // Perform existence check, archive page listing, format detection, and RAR
+        // session initialization off the UI thread with cooperative cancellation.
+        let (path, kind, book_id, title) = (book.path, book.kind, book.id, book.title);
+        let init_cancel_bg = init_cancel.clone();
+        let task = cx.background_executor().spawn(async move {
+            if init_cancel_bg.load(Ordering::Relaxed) {
+                anyhow::bail!("reader initialization cancelled");
+            }
+            if let Err(err) = std::fs::metadata(&path) {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::bail!("“{title}” is missing from disk");
+                }
+                return Err(
+                    anyhow::Error::new(err).context(format!("accessing {}", path.display()))
+                );
+            }
+            let pages = archive::list_pages(&path, kind)?;
+            if init_cancel_bg.load(Ordering::Relaxed) {
+                anyhow::bail!("reader initialization cancelled");
+            }
+            let rar_session = if kind == archive::SourceKind::Archive
+                && archive::detect_archive_format(&path) == archive::ArchiveFormat::Rar
+            {
+                Some(Arc::new(archive::RarSession::open(&path)?))
+            } else {
+                None
+            };
+            if init_cancel_bg.load(Ordering::Relaxed) {
+                drop(rar_session);
+                anyhow::bail!("reader initialization cancelled");
+            }
+            anyhow::Ok(ReaderInitPayload { pages, rar_session })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| this.pages_listed(book_id, result, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.reader_initialized(book_id, init_cancel, result, cx)
+            })
+            .ok();
         })
         .detach();
 
         cx.notify();
+    }
+
+    fn reader_initialized(
+        &mut self,
+        book_id: String,
+        init_cancel: Arc<AtomicBool>,
+        result: Result<ReaderInitPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_quitting {
+            return;
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let is_current = reader
+            .init_cancel
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &init_cancel));
+        if reader.book_id != book_id || !is_current || init_cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        reader.init_cancel = None;
+        match result {
+            Ok(payload) => {
+                reader.rar_session = payload.rar_session;
+                self.pages_listed(book_id, Ok(payload.pages), cx);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("missing from disk") {
+                    self.cleanup_current_reader();
+                    let _ = self.window_handle.update(cx, |_, window, _| {
+                        window.set_window_title("yomu");
+                    });
+                    self.show_toast(msg, cx);
+                } else {
+                    reader.error = Some(msg);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub(crate) fn pages_listed(
@@ -134,14 +204,16 @@ impl Yomu {
                 };
 
                 let mut page_count_changed = false;
-                if let Some(book) = self.library.get_mut(&book_id) {
-                    if book.page_count != total {
-                        book.page_count = total;
-                        page_count_changed = true;
-                    }
-                    book.current_page = page;
+                if let Some(book) = self.library.get_mut(&book_id)
+                    && book.page_count != total
+                {
+                    book.page_count = total;
+                    page_count_changed = true;
                 }
-                self.progress.set(&book_id, page, true, Some(now_secs()));
+                let opened_at = now_secs();
+                self.library
+                    .update_progress(&book_id, page, true, Some(opened_at));
+                self.progress.set(&book_id, page, true, Some(opened_at));
                 self.save_progress_debounced(cx);
                 if page_count_changed {
                     self.save_library(cx);
@@ -149,13 +221,14 @@ impl Yomu {
 
                 if let Some(cancel) = cancel {
                     let probe_book_id = book_id.clone();
+                    let probe_cancel = cancel.clone();
                     let task = cx.background_executor().spawn(async move {
-                        archive::probe_pages_dimensions(&path, kind, &unprobed, Some(&cancel))
+                        archive::probe_pages_dimensions(&path, kind, &unprobed, Some(&probe_cancel))
                     });
                     cx.spawn(async move |this, cx| {
                         let probed = task.await;
                         this.update(cx, |this, cx| {
-                            this.pages_probed(probe_book_id, probed, cx);
+                            this.pages_probed(probe_book_id, cancel, probed, cx);
                         })
                         .ok();
                     })
@@ -170,6 +243,7 @@ impl Yomu {
     pub(crate) fn pages_probed(
         &mut self,
         book_id: String,
+        cancel: Arc<AtomicBool>,
         probed: Vec<(usize, String, (u32, u32))>,
         cx: &mut Context<Self>,
     ) {
@@ -179,7 +253,11 @@ impl Yomu {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        if reader.book_id != book_id {
+        let is_current = reader
+            .probe_cancel
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel));
+        if reader.book_id != book_id || !is_current || cancel.load(Ordering::Relaxed) {
             return;
         }
         reader.probe_cancel = None;
@@ -207,7 +285,11 @@ impl Yomu {
     }
 
     pub(crate) fn cleanup_current_reader(&mut self) {
+        self.reader_header_menu_mask = 0;
         if let Some(reader) = self.reader.take() {
+            if let Some(ref cancel) = reader.init_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
             if let Some(ref cancel) = reader.probe_cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -256,6 +338,9 @@ impl Yomu {
         }
         let target = target.min(reader.total - 1);
         if target == reader.page {
+            reader.arrive = Some(arrive);
+            reader.drag = None;
+            cx.notify();
             return;
         }
         // The reading position changes immediately; the slide is only a visual that catches up.
@@ -272,7 +357,6 @@ impl Yomu {
             .update_progress(&book_id, target, true, Some(now_secs()));
         self.progress.set(&book_id, target, true, Some(now_secs()));
         self.save_progress_debounced(cx);
-        self.wake();
         cx.notify();
     }
 
@@ -405,7 +489,7 @@ impl Yomu {
             current >= axis_max - EDGE_EPS
         };
         if at_end && !(reader.continuous && vertical) {
-            self.turn_by(turn_forward, 1, arrive, cx);
+            self.turn_by(turn_forward, count, arrive, cx);
             return;
         }
 
@@ -424,7 +508,6 @@ impl Yomu {
         if !reader.animate {
             reader.off = reader.scroll_target;
         }
-        self.wake();
         cx.notify();
     }
 
@@ -446,7 +529,6 @@ impl Yomu {
             layout::max_offset(display, &vp).1
         };
         reader.scroll_target.1 = max * fraction;
-        self.wake();
         cx.notify();
     }
 
@@ -455,6 +537,17 @@ impl Yomu {
         zoom: f32,
         anchor: (f32, f32),
         vp: Viewport,
+        cx: &mut Context<Self>,
+    ) {
+        self.zoom_to_inner(zoom, anchor, vp, true, cx);
+    }
+
+    fn zoom_to_inner(
+        &mut self,
+        zoom: f32,
+        anchor: (f32, f32),
+        vp: Viewport,
+        commit: bool,
         cx: &mut Context<Self>,
     ) {
         let message = {
@@ -503,14 +596,19 @@ impl Yomu {
                 let zoom = layout::clamp_zoom(zoom);
                 let (new_display, new_spread_size) =
                     if let (Some(left_idx), Some(right_idx)) = (vis.left_page, vis.right_page) {
-                        if let (Some(left_page), Some(right_page)) =
-                            (reader.images.get(&left_idx), reader.images.get(&right_idx))
-                        {
+                        let left_orig = reader.page_orig_size(left_idx);
+                        let right_orig = reader.page_orig_size(right_idx);
+                        if let Some((lo, ro)) = match (left_orig, right_orig) {
+                            (Some(l), Some(r)) => Some((l, r)),
+                            (Some(l), None) => Some((l, l)),
+                            (None, Some(r)) => Some((r, r)),
+                            (None, None) => None,
+                        } {
                             let (ld, rd) = layout::spread_display_sizes(
                                 reader.fit,
                                 zoom,
-                                Reader::orig_of(left_page),
-                                Reader::orig_of(right_page),
+                                lo,
+                                ro,
                                 layout::SPREAD_GAP,
                                 &vp,
                             );
@@ -521,8 +619,7 @@ impl Yomu {
                         }
                     } else {
                         let single_idx = vis.left_page.or(vis.right_page).unwrap_or(reader.page);
-                        if let Some(page) = reader.images.get(&single_idx) {
-                            let orig = Reader::orig_of(page);
+                        if let Some(orig) = reader.page_orig_size(single_idx) {
                             let disp = layout::display_size(reader.fit, zoom, orig, &vp);
                             (disp, disp)
                         } else {
@@ -540,7 +637,7 @@ impl Yomu {
                     (zoom * 100.0).round() as i32
                 )
             } else {
-                let Some(orig) = reader.current().map(Reader::orig_of) else {
+                let Some(orig) = reader.page_orig_size(reader.page) else {
                     return;
                 };
                 let zoom = layout::clamp_zoom(zoom);
@@ -561,9 +658,16 @@ impl Yomu {
             && let Some(reader) = self.reader.as_ref()
         {
             self.library.settings_mut().zoom = reader.zoom;
-            self.save_library_debounced(cx);
+            if commit {
+                self.save_library_debounced(cx);
+            }
         }
-        self.show_hud(message, cx);
+        if commit {
+            self.show_hud(message, cx);
+        } else {
+            self.hud = Some(message.into());
+            cx.notify();
+        }
     }
 
     pub(crate) fn zoom_by(
@@ -598,16 +702,6 @@ impl Yomu {
         cx.notify();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn cycle_fit(&mut self, cx: &mut Context<Self>) {
-        if let Some(next) = self.reader.as_ref().map(|r| r.fit.next()) {
-            self.set_fit(next, cx);
-        } else {
-            let next = self.library.settings().fit.next();
-            self.set_fit(next, cx);
-        }
-    }
-
     pub(crate) fn set_remember_zoom(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
         if self.is_quitting {
             return;
@@ -629,7 +723,7 @@ impl Yomu {
         cx.notify();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn reset_zoom(&mut self, cx: &mut Context<Self>) {
         self.library.settings_mut().zoom = 1.0;
         if let Some(reader) = self.reader.as_mut() {
@@ -726,6 +820,11 @@ impl Yomu {
         };
 
         let now = Instant::now();
+        if touch_phase == TouchPhase::Started || touch_phase == TouchPhase::Cancelled || discrete {
+            reader.swipe.reset();
+        } else if touch_phase == TouchPhase::Ended {
+            reader.swipe.end_gesture();
+        }
         if touch_phase == TouchPhase::Started
             || touch_phase == TouchPhase::Cancelled
             || discrete
@@ -740,12 +839,14 @@ impl Yomu {
 
         if zoom {
             reader.kinetic.cancel_inertia();
+            reader.swipe.reset();
             // Wheel up (positive) zooms in, anchored at the pointer.
             self.zoom_by(1.2f32.powf(dy / WHEEL_LINE), at, vp, cx);
             return;
         }
 
         let max = if reader.continuous {
+            reader.swipe.reset();
             let doc_height = reader.continuous_total_height(&vp);
             (
                 (display.0 - vp.width).max(0.0),
@@ -755,7 +856,10 @@ impl Yomu {
             layout::max_offset(display, &vp)
         };
 
+        let can_scroll_x = max.0 > EDGE_EPS;
+        let can_scroll_y = max.1 > EDGE_EPS || reader.continuous;
         if !discrete
+            && (can_scroll_x || can_scroll_y)
             && (dx.abs() > 0.001 || dy.abs() > 0.001)
             && touch_phase != TouchPhase::Cancelled
         {
@@ -763,8 +867,11 @@ impl Yomu {
             reader.kinetic.push_motion(now, -dx, -dy);
         }
 
-        if touch_phase == TouchPhase::Ended && reader.kinetic.end_touch(true) {
-            self.wake();
+        let animate = self.library.settings().animate;
+        if touch_phase == TouchPhase::Ended
+            && (can_scroll_x || can_scroll_y)
+            && reader.kinetic.end_touch(now, animate)
+        {
             cx.notify();
             return;
         }
@@ -775,37 +882,102 @@ impl Yomu {
             if !discrete || !reader.animate {
                 reader.off.1 = target;
             }
-        } else if max.1 > EDGE_EPS {
-            // Wheel down gives a negative dy and should move further down the page.
-            let at_bottom = reader.scroll_target.1 >= max.1 - EDGE_EPS;
-            let at_top = reader.scroll_target.1 <= EDGE_EPS;
-            if discrete && ((dy < 0.0 && at_bottom) || (dy > 0.0 && at_top)) {
+            if max.0 > EDGE_EPS {
+                let target_x = (reader.scroll_target.0 - dx).clamp(0.0, max.0);
+                reader.scroll_target.0 = target_x;
+                if !discrete || !reader.animate {
+                    reader.off.0 = target_x;
+                }
+            }
+        } else {
+            if max.1 > EDGE_EPS {
+                // Wheel down gives a negative dy and should move further down the page.
+                let at_bottom = reader.scroll_target.1 >= max.1 - EDGE_EPS;
+                let at_top = reader.scroll_target.1 <= EDGE_EPS;
+                if discrete && ((dy < 0.0 && at_bottom) || (dy > 0.0 && at_top)) {
+                    let forward = dy < 0.0;
+                    let arrive = if forward { Arrive::Start } else { Arrive::End };
+                    self.turn_by(forward, 1, arrive, cx);
+                    return;
+                }
+                let target = (reader.scroll_target.1 - dy).clamp(0.0, max.1);
+                reader.scroll_target.1 = target;
+                if !discrete {
+                    // Touchpads already send a smooth stream of small deltas: follow them 1:1.
+                    reader.off.1 = target;
+                }
+            } else if discrete && dy != 0.0 {
                 let forward = dy < 0.0;
                 let arrive = if forward { Arrive::Start } else { Arrive::End };
                 self.turn_by(forward, 1, arrive, cx);
                 return;
             }
-            let target = (reader.scroll_target.1 - dy).clamp(0.0, max.1);
-            reader.scroll_target.1 = target;
-            if !discrete {
-                // Touchpads already send a smooth stream of small deltas: follow them 1:1.
-                reader.off.1 = target;
+
+            if dx.abs() > 0.001 {
+                let at_right_edge = reader.scroll_target.0 >= max.0 - EDGE_EPS;
+                let at_left_edge = reader.scroll_target.0 <= EDGE_EPS;
+                let can_pan_x = max.0 > EDGE_EPS
+                    && ((dx < 0.0 && !at_right_edge) || (dx > 0.0 && !at_left_edge));
+                if can_pan_x {
+                    let target = (reader.scroll_target.0 - dx).clamp(0.0, max.0);
+                    reader.scroll_target.0 = target;
+                    if !discrete {
+                        reader.off.0 = target;
+                        reader.swipe.mark_locked(now);
+                    }
+                } else {
+                    let swiped_left = if discrete {
+                        (dx.abs() > dy.abs() || dy == 0.0).then_some(dx < 0.0)
+                    } else {
+                        reader.swipe.feed(now, dx, dy)
+                    };
+                    if let Some(swiped_left) = swiped_left {
+                        let forward = if reader.reading_direction.is_rtl() {
+                            !swiped_left
+                        } else {
+                            swiped_left
+                        };
+                        let arrive = if forward { Arrive::Start } else { Arrive::End };
+                        self.turn_by(forward, 1, arrive, cx);
+                        return;
+                    }
+                }
             }
-        } else if discrete && dy != 0.0 {
-            let forward = dy < 0.0;
-            let arrive = if forward { Arrive::Start } else { Arrive::End };
-            self.turn_by(forward, 1, arrive, cx);
-            return;
         }
-        if max.0 > EDGE_EPS {
-            let target = (reader.scroll_target.0 - dx).clamp(0.0, max.0);
-            reader.scroll_target.0 = target;
-            if !discrete {
-                reader.off.0 = target;
-            }
+        let awaiting_stillness = !cfg!(target_os = "macos")
+            && !discrete
+            && (can_scroll_x || can_scroll_y)
+            && reader.animate
+            && reader.kinetic.is_awaiting_release();
+        if awaiting_stillness {
+            self.schedule_reader_stillness_check(cx);
         }
-        self.wake();
         cx.notify();
+    }
+
+    fn schedule_reader_stillness_check(&mut self, cx: &mut Context<Self>) {
+        self.reader_stillness_seq = self.reader_stillness_seq.wrapping_add(1);
+        let seq = self.reader_stillness_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(yomu::motion::INERTIA_STILLNESS_THRESHOLD)
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.is_quitting || this.reader_stillness_seq != seq {
+                        return;
+                    }
+                    if let Some(reader) = this.reader.as_mut()
+                        && reader
+                            .kinetic
+                            .check_stillness_timeout(Instant::now(), reader.animate)
+                    {
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn on_pinch(
@@ -829,13 +1001,28 @@ impl Yomu {
         }
 
         if phase == TouchPhase::Ended {
+            let message = if reader.continuous {
+                format!("continuous · {}%", (reader.zoom * 100.0).round() as i32)
+            } else {
+                format!(
+                    "{} · {}%",
+                    reader.fit.label(),
+                    (reader.zoom * 100.0).round() as i32
+                )
+            };
+            if self.library.settings().remember_zoom {
+                self.library.settings_mut().zoom = reader.zoom;
+                self.save_library_debounced(cx);
+            }
+            self.show_hud(message, cx);
             return;
         }
 
         if delta.abs() > 1e-5 {
             reader.kinetic.cancel_inertia();
             let factor = (1.0 + delta).clamp(0.2, 5.0);
-            self.zoom_by(factor, at, vp, cx);
+            let zoom = reader.zoom * factor;
+            self.zoom_to_inner(zoom, at, vp, false, cx);
         }
     }
 
@@ -921,16 +1108,17 @@ impl Yomu {
             return;
         };
         if drag.moved {
-            if reader.kinetic.end_touch(true) {
-                self.wake();
+            if reader.kinetic.end_touch(Instant::now(), reader.animate) {
                 cx.notify();
             }
             return;
         }
-        if x < vp.width / 3.0 {
-            self.step(Side::Left, cx);
-        } else if x > vp.width * 2.0 / 3.0 {
-            self.step(Side::Right, cx);
+        if !reader.continuous {
+            if x < vp.width / 3.0 {
+                self.step(Side::Left, cx);
+            } else if x > vp.width * 2.0 / 3.0 {
+                self.step(Side::Right, cx);
+            }
         }
     }
 
@@ -956,7 +1144,7 @@ impl Yomu {
                 return false;
             };
             reader.viewport = vp;
-            reader.animate = true;
+            reader.animate = self.library.settings().animate;
             let pages_len = match reader.pages.as_deref() {
                 Some(pages) => pages.len(),
                 None => return false,
@@ -1158,16 +1346,21 @@ impl Yomu {
                 }
             });
         }
-        let mut stack_wanted = [(0usize, 0u32); 32];
-        let count = self
-            .reader
-            .as_ref()
-            .map_or(0, |r| r.wanted_scratch.len().min(stack_wanted.len()));
-        if let Some(reader) = self.reader.as_ref() {
-            stack_wanted[..count].copy_from_slice(&reader.wanted_scratch[..count]);
-        }
-        for &(ix, tier) in &stack_wanted[..count] {
-            self.request_page(ix, tier, cx);
+        let total_wanted = self.reader.as_ref().map_or(0, |r| r.wanted_scratch.len());
+        let mut offset = 0;
+        while offset < total_wanted {
+            let mut stack_wanted = [(0usize, 0u32); 32];
+            let chunk_len = (total_wanted - offset).min(stack_wanted.len());
+            if let Some(reader) = self.reader.as_ref() {
+                stack_wanted[..chunk_len]
+                    .copy_from_slice(&reader.wanted_scratch[offset..offset + chunk_len]);
+            } else {
+                break;
+            }
+            for &(ix, tier) in &stack_wanted[..chunk_len] {
+                self.request_page(ix, tier, cx);
+            }
+            offset += chunk_len;
         }
         animating
     }
@@ -1185,6 +1378,38 @@ impl Yomu {
         if matches!(reader.images.get(&ix), Some(page) if page.tier >= tier) {
             return;
         }
+
+        // Determine if this request is for the actively visible page/spread
+        let is_active_visible = if reader.is_double_page_active() {
+            reader.active_spread().contains(ix)
+        } else {
+            ix == reader.page
+        };
+
+        // Estimate transient in-flight memory required for this decode
+        let orig = reader.orig_sizes.get(ix).and_then(|v| *v);
+        let estimated_bytes = pagecache::estimate_decode_bytes(orig, tier, None);
+
+        // Acquire decode admission reservation: active visible page has dedicated reservation
+        // with dual-page concurrency limit (2), while prefetch requests are bounded to 75% of budget.
+        let reservation = if is_active_visible {
+            match self.decode_admission.try_admit_active(estimated_bytes) {
+                Some(res) => res,
+                None => {
+                    // Active concurrency cap reached or budget saturated; retry next frame/wake
+                    return;
+                }
+            }
+        } else {
+            match self.decode_admission.try_admit_prefetch(estimated_bytes) {
+                Some(res) => res,
+                None => {
+                    // In-flight decode budget or concurrency limit reached; defer prefetch
+                    return;
+                }
+            }
+        };
+
         let name = match pages.get(ix) {
             Some(name) => name.clone(),
             None => return,
@@ -1198,8 +1423,10 @@ impl Yomu {
         let kind = reader.kind;
         let cancel_token = cancel.clone();
         let rar_session = reader.rar_session.clone();
+        let admission_reservation = reservation;
 
         let task = cx.background_executor().spawn(async move {
+            let mut reservation = admission_reservation;
             if cancel_token.load(Ordering::Relaxed) {
                 anyhow::bail!("page decode cancelled");
             }
@@ -1212,6 +1439,14 @@ impl Yomu {
             )?;
             if cancel_token.load(Ordering::Relaxed) {
                 anyhow::bail!("page decode cancelled");
+            }
+            // Once compressed bytes are read, probe dimensions and adjust reservation to exact bytes:
+            // exact compressed buffer size (`bytes.len()`) plus decoded and intermediate buffers.
+            let probed = imaging::probe_dimensions(&bytes).ok();
+            let exact_estimate =
+                pagecache::estimate_decode_bytes(probed.or(orig), tier, Some(bytes.len() as u64));
+            if !reservation.adjust(exact_estimate) {
+                anyhow::bail!("page decode cancelled: memory budget exceeded");
             }
             let decoded = imaging::decode_fit_bgra(&bytes, tier, tier)?;
             if cancel_token.load(Ordering::Relaxed) {
@@ -1250,6 +1485,7 @@ impl Yomu {
             return;
         };
         if reader.book_id != book_id {
+            cx.notify();
             return;
         }
 
@@ -1265,6 +1501,7 @@ impl Yomu {
 
         let was_cancelled = cancel_token.load(Ordering::Relaxed);
         if !is_current || was_cancelled {
+            cx.notify();
             return;
         }
 
@@ -1284,6 +1521,7 @@ impl Yomu {
                 if let Some(pages) = reader.pages.as_ref()
                     && let Some(name) = pages.get(ix)
                     && let Some(book) = self.library.get_mut(&book_id)
+                    && book.page_dimensions.get(name.as_str()) != Some(&orig)
                 {
                     book.insert_page_dimension(name.clone(), orig);
                 }
@@ -1299,7 +1537,16 @@ impl Yomu {
                         bytes,
                     },
                 ) {
-                    self.garbage.push(old.image);
+                    let leaving = reader.outgoing.as_ref().is_some_and(|outgoing| {
+                        Arc::ptr_eq(&outgoing.image, &old.image)
+                            || outgoing
+                                .second
+                                .as_ref()
+                                .is_some_and(|sec| Arc::ptr_eq(&sec.image, &old.image))
+                    });
+                    if !leaving {
+                        self.garbage.push(old.image);
+                    }
                 }
             }
             Err(err) => {
@@ -1325,7 +1572,6 @@ impl Yomu {
             self.show_hud(layout.label(), cx);
         }
         self.save_library_debounced(cx);
-        self.wake();
         cx.notify();
     }
 
@@ -1341,7 +1587,6 @@ impl Yomu {
             self.show_hud(dir.label(), cx);
         }
         self.save_library_debounced(cx);
-        self.wake();
         cx.notify();
     }
 
@@ -1365,7 +1610,6 @@ impl Yomu {
             );
         }
         self.save_library_debounced(cx);
-        self.wake();
         cx.notify();
     }
 
@@ -1380,7 +1624,6 @@ impl Yomu {
             reader.rebuild_spread_plan();
         }
         self.save_library_debounced(cx);
-        self.wake();
         cx.notify();
     }
 
@@ -1413,7 +1656,6 @@ impl Yomu {
         };
         self.show_hud(msg, cx);
         self.save_library_debounced(cx);
-        self.wake();
         cx.notify();
     }
 }
@@ -1427,3 +1669,484 @@ fn jemalloc_purge() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn jemalloc_purge() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::test_dirs;
+    use gpui_kit::TestAppContext;
+    use std::path::PathBuf;
+    use yomu::archive::SourceKind;
+    use yomu::library::Book;
+
+    fn make_book(
+        id: &str,
+        title: &str,
+        path: PathBuf,
+        page_count: usize,
+        current_page: usize,
+    ) -> Book {
+        Book {
+            id: id.into(),
+            title: title.into(),
+            series: None,
+            path,
+            kind: SourceKind::Folder,
+            page_count,
+            current_page,
+            opened: true,
+            added_at: 0,
+            last_read: None,
+            marks: Default::default(),
+            spread_overrides: Default::default(),
+            page_dimensions: Default::default(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn test_sync_reader_dispatches_more_than_32_pages_in_continuous_mode(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("gt-32-pages");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        let mut pages = Vec::new();
+        for i in 0..60 {
+            let name = format!("{i:03}.png");
+            pages.push(name);
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.decode_admission = Arc::new(
+                    yomu::pagecache::DecodeAdmissionController::with_budget_and_active_cap(
+                        4 * 1024 * 1024 * 1024,
+                        64,
+                        64,
+                    ),
+                );
+                let book = make_book("b60", "Sixty Pages", comic_dir.clone(), pages.len(), 0);
+                let mut reader = Reader::new(&book, this.library.settings());
+                reader.continuous = true;
+                reader.zoom = 0.25;
+                reader.pages = Some(Arc::new(pages.clone()));
+                reader.orig_sizes = vec![Some((1000, 20)); 60];
+                reader.rebuild_spread_plan();
+                this.reader = Some(reader);
+                this.sync_reader(window, cx, 0.0);
+                let pending_count = this.reader.as_ref().unwrap().pending.len();
+                assert!(
+                    pending_count > 32,
+                    "continuous mode must not truncate wanted pages at 32 (pending={pending_count})"
+                );
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_cancelled_decode_completion_notifies_for_deferred_retry(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("cancel-notify");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        // Saturate admission controller with a single-slot reservation, then simulate
+        // page 0 being cancelled and completing in page_decoded.
+        view.update(cx, |this, cx| {
+            this.decode_admission = Arc::new(
+                yomu::pagecache::DecodeAdmissionController::with_budget_and_active_cap(
+                    512 * 1024 * 1024,
+                    1,
+                    1,
+                ),
+            );
+            let book = make_book("b2", "Two Pages", comic_dir.clone(), 2, 1);
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.pages = Some(Arc::new(vec!["001.png".into(), "002.png".into()]));
+            reader.orig_sizes = vec![Some((800, 1200)), Some((800, 1200))];
+            reader.rebuild_spread_plan();
+
+            let cancel_token = Arc::new(AtomicBool::new(true));
+            reader.pending.insert(0);
+            reader.cancellations.insert(0, cancel_token.clone());
+            this.reader = Some(reader);
+
+            // Hold the single admission slot, verifying page 1 is deferred.
+            let held = this.decode_admission.try_admit_active(1024).unwrap();
+            this.request_page(1, 1024, cx);
+            assert!(
+                !this.reader.as_ref().unwrap().pending.contains(&1),
+                "page 1 must be deferred while admission slot is held"
+            );
+
+            // Release the slot (simulating cancelled task drop) and call page_decoded.
+            drop(held);
+            this.page_decoded(
+                "b2".into(),
+                0,
+                1024,
+                cancel_token,
+                Err(anyhow::anyhow!("page decode cancelled")),
+                cx,
+            );
+            assert!(!this.reader.as_ref().unwrap().failed.contains_key(&0));
+        });
+
+        // Running parked tasks executes the notified render -> sync_reader -> request_page(1).
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            let reader = this.reader.as_ref().unwrap();
+            assert!(
+                reader.pending.contains(&1) || reader.failed.contains_key(&1),
+                "page 1 must be retried after cancelled task completion notified"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_reader_new_performs_no_sync_archive_io_and_open_book_handles_missing_async(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, dirs) = test_dirs("async-init-missing");
+        let missing_cbr = root.join("missing.cbr");
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let book = make_book("b_missing", "Missing CBR", missing_cbr.clone(), 10, 0);
+        // 1. Reader::new must not touch disk or spawn a RarSession synchronously.
+        view.read_with(cx, |this, _| {
+            let reader = Reader::new(&book, this.library.settings());
+            assert!(reader.rar_session.is_none());
+            assert!(reader.pages.is_none());
+            assert!(reader.error.is_none());
+        });
+
+        // 2. open_book enters loading state immediately, then surfaces error asynchronously.
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.library.add(book.clone());
+                this.open_book("b_missing", window, cx);
+                let reader = this.reader.as_ref().unwrap();
+                assert!(reader.pages.is_none());
+                assert!(reader.error.is_none());
+                assert!(reader.init_cancel.is_some());
+            });
+        });
+
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.reader.is_none(),
+                "missing file must close loading reader instead of leaving it open"
+            );
+            assert!(
+                this.toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("missing from disk")),
+                "expected missing-file toast, got {:?}",
+                this.toast
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_open_book_cancels_on_close_and_rejects_stale_init_on_switch(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("async-init-cancel");
+        let dir_a = root.join("comic_a");
+        let dir_b = root.join("comic_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let book_a = make_book("book_a", "Book A", dir_a, 1, 0);
+        let book_b = make_book("book_b", "Book B", dir_b, 1, 0);
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.library.add(book_a.clone());
+                this.library.add(book_b.clone());
+
+                this.open_book("book_a", window, cx);
+                let cancel_a = this
+                    .reader
+                    .as_ref()
+                    .unwrap()
+                    .init_cancel
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                assert!(!cancel_a.load(Ordering::Relaxed));
+
+                // Closing cancels in-flight initialization.
+                this.close_book(window, cx);
+                assert!(cancel_a.load(Ordering::Relaxed));
+                assert!(this.reader.is_none());
+
+                // Opening book_a then immediately switching to book_b cancels book_a
+                // and rejects a stale reader_initialized callback for book_a.
+                this.open_book("book_a", window, cx);
+                let cancel_a2 = this
+                    .reader
+                    .as_ref()
+                    .unwrap()
+                    .init_cancel
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                this.open_book("book_b", window, cx);
+                assert!(cancel_a2.load(Ordering::Relaxed));
+
+                this.reader_initialized(
+                    "book_a".into(),
+                    cancel_a2,
+                    Ok(ReaderInitPayload {
+                        pages: vec!["stale.png".into()],
+                        rar_session: None,
+                    }),
+                    cx,
+                );
+                let active = this.reader.as_ref().unwrap();
+                assert_eq!(active.book_id, "book_b");
+                assert!(active.pages.is_none());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_double_page_zoom_works_with_orig_sizes_when_images_incomplete(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("double-zoom-orig");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let mut book = make_book("dz", "Double Zoom", comic_dir.clone(), 3, 1);
+                book.opened = true;
+                let mut settings = this.library.settings().clone();
+                settings.page_layout = PageLayout::Double;
+                settings.first_page_is_cover = true;
+
+                let mut reader = Reader::new(&book, &settings);
+                reader.pages = Some(Arc::new(vec![
+                    "001.png".into(),
+                    "002.png".into(),
+                    "003.png".into(),
+                ]));
+                reader.orig_sizes = vec![Some((800, 1200)), Some((800, 1200)), Some((800, 1200))];
+                reader.viewport = Viewport {
+                    width: 1400.0,
+                    height: 900.0,
+                    scale: 1.0,
+                };
+                reader.rebuild_spread_plan();
+                assert!(reader.is_double_page_active());
+                this.reader = Some(reader);
+
+                let vp = Viewport {
+                    width: 1400.0,
+                    height: 900.0,
+                    scale: 1.0,
+                };
+                // Neither page in the spread (1, 2) is decoded into reader.images yet;
+                // zoom_to must still succeed using orig_sizes.
+                this.zoom_to(2.0, (700.0, 450.0), vp, cx);
+                assert!(
+                    (this.reader.as_ref().unwrap().zoom - 2.0).abs() < 1e-4,
+                    "double-page zoom must work from orig_sizes before images finish decoding"
+                );
+
+                // Single-page mode also works from orig_sizes without decoded image.
+                let r = this.reader.as_mut().unwrap();
+                r.page_layout = PageLayout::Single;
+                r.rebuild_spread_plan();
+                this.zoom_to(1.5, (700.0, 450.0), vp, cx);
+                assert!((this.reader.as_ref().unwrap().zoom - 1.5).abs() < 1e-4);
+            });
+            let _ = window;
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_trackpad_horizontal_swipe_navigation_and_panning(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("trackpad-swipe");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let mut book = make_book("ts", "Trackpad Swipe", comic_dir.clone(), 6, 2);
+                book.opened = true;
+                let mut settings = this.library.settings().clone();
+                settings.page_layout = PageLayout::Single;
+                settings.reading_direction = ReadingDirection::LeftToRight;
+                settings.fit = FitMode::Page;
+                settings.continuous = false;
+
+                let mut reader = Reader::new(&book, &settings);
+                reader.pages = Some(Arc::new((0..6).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 6];
+                let vp = Viewport {
+                    width: 1200.0,
+                    height: 900.0,
+                    scale: 1.0,
+                };
+                reader.viewport = vp;
+                this.reader = Some(reader);
+
+                let wheel = |dx: f32, dy: f32, discrete: bool, phase: TouchPhase| {
+                    WheelParams::new((dx, dy), false, (600.0, 450.0), discrete, phase, vp)
+                };
+
+                // 1. LTR: horizontal trackpad swipe left turns exactly 1 page forward; momentum is ignored.
+                this.on_wheel(wheel(-25.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 2);
+                this.on_wheel(wheel(-25.0, 0.0, false, TouchPhase::Moved), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+                this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Ended), cx);
+                this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Moved), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+
+                // 2. LTR: horizontal trackpad swipe right turns 1 page backward.
+                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 2);
+
+                // 3. RTL: swipe right advances forward, swipe left goes backward.
+                this.reader.as_mut().unwrap().reading_direction = ReadingDirection::RightToLeft;
+                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+                this.on_wheel(wheel(-50.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 2);
+
+                // 4. Discrete horizontal wheel (Shift+Wheel / tilt wheel) turns 1 page.
+                this.reader.as_mut().unwrap().reading_direction = ReadingDirection::LeftToRight;
+                this.on_wheel(wheel(-96.0, 0.0, true, TouchPhase::Moved), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+
+                // 5. Zoomed in: horizontal swipe pans first, only turning at the horizontal edge.
+                this.zoom_to(3.0, (600.0, 450.0), vp, cx);
+                this.reader.as_mut().unwrap().set_scroll((0.0, 0.0));
+                this.on_wheel(wheel(-50.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+                assert!(this.reader.as_ref().unwrap().off.0 > 0.0);
+
+                // At left edge (off.0 == 0), swiping right turns backward.
+                this.reader.as_mut().unwrap().set_scroll((0.0, 0.0));
+                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 2);
+
+                // 6. Continuous mode: horizontal swipe never turns pages, and lateral click is disabled.
+                this.set_continuous(Some(true), cx);
+                let page_before = this.reader.as_ref().unwrap().page;
+                this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Started), cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, page_before);
+                this.drag_start((100.0, 450.0));
+                this.drag_end(100.0, vp, cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, page_before);
+            });
+            let _ = window;
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_goto_same_page_scroll_count_and_pinch_persistence(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("reader-nav-pinch");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let mut book = make_book("np", "Nav Pinch", comic_dir.clone(), 8, 0);
+                book.opened = true;
+                let mut settings = this.library.settings().clone();
+                settings.continuous = false;
+                settings.remember_zoom = true;
+
+                let mut reader = Reader::new(&book, &settings);
+                reader.pages = Some(Arc::new((0..8).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 8];
+                let vp = Viewport {
+                    width: 800.0,
+                    height: 600.0,
+                    scale: 1.0,
+                };
+                reader.viewport = vp;
+                this.reader = Some(reader);
+
+                // 1. Same-page goto_page resets arrival to Start when scrolled down.
+                this.zoom_to(2.0, (400.0, 300.0), vp, cx);
+                this.reader.as_mut().unwrap().set_scroll((0.0, 200.0));
+                this.goto_page(0, Arrive::Start, cx);
+                assert_eq!(this.reader.as_ref().unwrap().arrive, Some(Arrive::Start));
+                this.reader.as_mut().unwrap().settle(&vp);
+                assert_eq!(this.reader.as_ref().unwrap().off.1, 0.0);
+
+                // 2. Vim scroll count at boundary turns by `count` pages (not hardcoded 1).
+                let r = this.reader.as_mut().unwrap();
+                let max_y = layout::max_offset(r.settle(&vp).unwrap(), &vp).1;
+                r.set_scroll((0.0, max_y));
+                this.scroll(Dir::Down, Amount::Line, 3, vp, cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 3);
+
+                // 3. Pinch-to-zoom updates zoom during Moved and commits on Ended.
+                this.save_pending = false;
+                this.on_pinch((400.0, 300.0), 0.0, TouchPhase::Started, vp, cx);
+                this.on_pinch((400.0, 300.0), 0.25, TouchPhase::Moved, vp, cx);
+                assert!(!this.save_pending);
+                let expected_zoom = this.reader.as_ref().unwrap().zoom;
+                this.on_pinch((400.0, 300.0), 0.0, TouchPhase::Ended, vp, cx);
+                assert!(this.save_pending);
+                assert!((this.library.settings().zoom - expected_zoom).abs() < 1e-4);
+
+                // 4. Header dropdown menu mask keeps top toolbar visible while open and resets on close.
+                this.reader_header_menu_mask |= 1 << 1;
+                assert_ne!(this.reader_header_menu_mask, 0);
+                this.cleanup_current_reader();
+                assert_eq!(this.reader_header_menu_mask, 0);
+            });
+            let _ = window;
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

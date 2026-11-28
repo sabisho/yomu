@@ -5,18 +5,19 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px,
 };
 use yomu::menu::BookAction;
 
 use crate::ui::components::{overlay_shade, with_alpha};
 use crate::ui::theme::UiColors;
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub enum ConfirmAction {
     Book(BookAction, String),
     RemoveBooks(Vec<String>),
+    /// Constructed in UI integration tests for bulk removal confirmation.
+    #[allow(dead_code)]
     RemoveSelected,
     ResetSettings,
     ClearThumbnailCache,
@@ -32,23 +33,22 @@ pub struct ConfirmDialog {
     pub action: ConfirmAction,
 }
 
+/// Retained for test inspection of the properties dialog payload.
 #[allow(dead_code)]
 pub struct PropertiesDialog {
     pub title: SharedString,
     pub rows: Vec<(String, String)>,
 }
 
-#[allow(dead_code)]
 pub struct SeriesDialog {
     pub book_ids: Vec<String>,
     pub input: Entity<InputState>,
 }
 
 /// At most one dialog is open at a time; it sits on top of whatever view is showing.
-#[allow(dead_code)]
 pub enum Overlay {
     Confirm(ConfirmDialog),
-    Properties(PropertiesDialog),
+    Properties(#[allow(dead_code)] PropertiesDialog),
     Series(SeriesDialog),
     Settings,
 }
@@ -65,7 +65,6 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    #[allow(dead_code)]
     pub fn from_index(idx: usize) -> Self {
         match idx {
             0 => Self::General,
@@ -78,7 +77,6 @@ impl SettingsTab {
         }
     }
 
-    #[allow(dead_code)]
     pub fn to_index(self) -> usize {
         match self {
             Self::General => 0,
@@ -100,17 +98,6 @@ impl SettingsTab {
             Self::About => "About",
         }
     }
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub struct OverlayStyle {
-    pub colors: UiColors,
-    pub border_px: f32,
-    pub radius_px: f32,
-    pub rounding_lg: f32,
-    pub rounding_xl: f32,
-    pub surface_bg: Hsla,
 }
 
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -143,8 +130,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("zt / zz / zb", "Align view to top, center, or bottom."),
             (
-                "d / s / v / w",
-                "Toggle double page, spread override, continuous, webcomics.",
+                "d / zs / v / w",
+                "Toggle double page, spread override (non-Vim: s), continuous, webcomics.",
             ),
             ("i / f", "Toggle info overlay or fullscreen."),
         ],
@@ -204,11 +191,21 @@ pub fn help_overlay(colors: UiColors, border_px: f32, rounding_xl: f32) -> AnyEl
         .slide_y(px(-6.), px(0.))
         .apply(panel, "help-overlay-panel");
 
-    div()
+    let scrim = div()
+        .id("help-overlay-scrim-backdrop")
         .absolute()
         .top_0()
         .left_0()
         .size_full()
+        .occlude()
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .justify_center()
@@ -216,6 +213,33 @@ pub fn help_overlay(colors: UiColors, border_px: f32, rounding_xl: f32) -> AnyEl
             overlay_shade(colors),
             (0.5 + colors.widget_opacity * 0.15).min(0.65),
         ))
-        .child(animated_panel)
+        .child(animated_panel);
+
+    gpui_kit::base::animation::EffectTransition::new(duration)
+        .ease(gpui_kit::base::animation::ease_out_cubic)
+        .fade(0.0, 1.0)
+        .apply(scrim, "help-overlay-scrim")
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_help_overlay_has_no_conflicting_s_shortcut() {
+        let mut s_entries = Vec::new();
+        for (_section, rows) in HELP {
+            for (keys, desc) in *rows {
+                if keys.split('/').any(|k| k.trim() == "s") {
+                    s_entries.push((*keys, *desc));
+                }
+            }
+        }
+        assert_eq!(
+            s_entries.len(),
+            1,
+            "standalone 's' key should only appear once in HELP, found: {s_entries:?}"
+        );
+    }
 }

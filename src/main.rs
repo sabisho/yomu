@@ -10,34 +10,24 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
     time::{Duration, Instant},
 };
 
 use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::component::WindowExt as _;
-#[allow(unused_imports)]
-use gpui_kit::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions};
-#[allow(unused_imports)]
 use gpui_kit::{
-    Anchor, Animation, AnimationExt, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context,
-    Decorations, ElementId, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PathPromptOptions, PinchEvent, Pixels, Point, RenderImage, Rgba, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, Size, Styled, Subscription, TitlebarOptions, TouchPhase, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
-    actions, anchored, application, canvas, deferred, div, ease_out_quint, img, point, prelude::*,
-    px, relative, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, KeyBinding, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Point, ScrollDelta,
+    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, actions, application, div, point, prelude::*, px, size,
 };
 #[cfg(test)]
-use yomu::layout;
+use gpui_kit::{Pixels, RenderImage, TouchPhase};
+#[cfg(test)]
+use yomu::{layout, library::ThumbnailSize};
 use yomu::{
     layout::{Arrive, FitMode, PageLayout, ReadingDirection},
-    library::{self, BorderSize, CornerRounding, Settings, ThemeModePreference, ThumbnailSize},
+    library::{self},
     motion,
 };
 
@@ -59,19 +49,13 @@ mod app;
 mod ui;
 
 pub use app::{
-    CLICK_GUARD, DRAG_THRESHOLD, EDGE_EPS, HUD_SECS, ImportEvent, LINE_STEP, NavDestination,
-    ReaderScrollHandle, SCROLL_CATCH_GUARD, Side, WHEEL_LINE, Yomu,
+    DRAG_THRESHOLD, EDGE_EPS, HUD_SECS, ImportEvent, LINE_STEP, NavDestination, ReaderScrollHandle,
+    Side, WHEEL_LINE, Yomu,
 };
 
 use ui::library_view::directory_groups;
-use ui::overlays::{ConfirmAction, ConfirmDialog, Overlay};
+use ui::overlays::{ConfirmAction, Overlay};
 use ui::reader::{Reader, WheelParams, viewport_of};
-#[allow(unused_imports)]
-use ui::theme::custom_theme_fingerprint;
-use ui::theme::{
-    BUILT_IN_THEMES, DEFAULT_THEME_NAME, UiColors, built_in_theme, ensure_custom_theme_file,
-    load_custom_themes,
-};
 
 pub(crate) struct SettingsModal {
     yomu: Entity<Yomu>,
@@ -114,20 +98,11 @@ impl Yomu {
         cx.notify();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn widget_surface(&self, color: gpui_kit::Hsla) -> gpui_kit::Hsla {
-        color
-    }
-
-    /// An input just started an animation: start the frame clock now so the first frame already
-    /// accounts for the input-to-frame latency.
-    pub(crate) fn wake(&mut self) {
-        if self.last_frame.is_none() {
-            self.last_frame = Some(Instant::now());
-        }
-    }
-
     /// Seconds since the previous animated frame, with display VSync low-pass filtering.
+    ///
+    /// On the very first animated frame after idle (`last_frame == None`), returns
+    /// `motion::DEFAULT_FRAME_DT` without seeding `dt_smoothed` so input-to-render latency
+    /// does not bias the VSync filter.
     fn frame_delta(&mut self, now: Instant) -> f32 {
         #[cfg(test)]
         {
@@ -136,11 +111,16 @@ impl Yomu {
             }
         }
         let Some(previous) = self.last_frame else {
-            return 0.0;
+            return motion::DEFAULT_FRAME_DT;
         };
         let raw_dt = now.duration_since(previous).as_secs_f32();
-        if raw_dt <= 0.0 || !raw_dt.is_finite() {
+        if !raw_dt.is_finite() || raw_dt <= 0.0 {
             return 0.0;
+        }
+        // Resume from sleep or a long stall: reset the VSync filter and cap the step.
+        if raw_dt > 0.25 {
+            self.dt_smoothed = None;
+            return motion::MAX_FRAME_SECS;
         }
 
         // Display VSync frame-delta filter:
@@ -165,6 +145,35 @@ impl Yomu {
         motion::clamp_frame_dt(dt)
     }
 
+    /// Schedule a single coalesced stillness-timeout check for Linux/Windows trackpad inertia
+    /// so we never spin `request_animation_frame()` while fingers are resting on the touchpad.
+    pub(crate) fn schedule_library_stillness_check(&mut self, cx: &mut Context<Self>) {
+        if ui::scroll::PlatformScrollController::has_native_momentum() {
+            return;
+        }
+        self.library_stillness_seq = self.library_stillness_seq.wrapping_add(1);
+        let seq = self.library_stillness_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(yomu::motion::INERTIA_STILLNESS_THRESHOLD)
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.is_quitting || this.library_stillness_seq != seq {
+                        return;
+                    }
+                    if this
+                        .library_scroll_controller
+                        .check_stillness_timeout(Instant::now())
+                    {
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     // ------------------------------------------------------------------------------------
     // Housekeeping
     // ------------------------------------------------------------------------------------
@@ -173,9 +182,15 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        let msg: SharedString = message.into();
         self.toast_seq += 1;
         let seq = self.toast_seq;
-        self.toast = Some(message.into());
+        self.toast = Some(msg.clone());
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            if let Some(Some(_)) = window.root::<gpui_kit::component::Root>() {
+                window.push_notification(msg, cx);
+            }
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
@@ -241,14 +256,16 @@ impl Yomu {
                 )
         );
         self.dismiss();
-        if back_to_settings {
+        window.close_dialog(cx);
+        if back_to_settings && window.has_active_dialog(cx) {
             self.overlay = Some(Overlay::Settings);
         }
-        window.close_dialog(cx);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    /// Escape / click outside (without a Window reference).
+    /// Escape / click outside (without a Window reference, used by tests).
+    #[cfg(test)]
     pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
         let back_to_settings = matches!(
             &self.overlay,
@@ -270,12 +287,6 @@ impl Yomu {
         cx.notify();
     }
 
-    #[allow(dead_code)]
-    fn overlay_recently_closed(&self) -> bool {
-        self.overlay_closed_at
-            .is_some_and(|closed| closed.elapsed() < CLICK_GUARD)
-    }
-
     // ------------------------------------------------------------------------------------
     // Settings
     // ------------------------------------------------------------------------------------
@@ -287,9 +298,12 @@ impl Yomu {
     ) {
         let yomu_for_focus = yomu.clone();
         let modal = cx.new(|cx| SettingsModal::new(yomu.clone(), cx));
+        let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
-            let focus = yomu_for_focus.read(cx).focus_handle.clone();
-            window.focus(&focus, cx);
+            if initial_focus.replace(false) {
+                let focus = yomu_for_focus.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
             let yomu_close = yomu.clone();
             dialog
                 .p_0()
@@ -298,10 +312,11 @@ impl Yomu {
                 .w(px(840.))
                 .h(px(520.))
                 .max_w(px(960.))
-                .on_close(move |_, _window, cx| {
+                .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Settings)) {
                             this.dismiss();
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }
                     });
@@ -318,18 +333,20 @@ impl Yomu {
             return;
         }
         self.overlay = Some(Overlay::Settings);
+        self.refresh_cover_cache_size(cx);
         cx.notify();
         let entity = cx.entity().clone();
         Self::show_settings_dialog_on_window(window, cx, entity);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
         if matches!(self.overlay, Some(Overlay::Settings)) {
             self.close_overlay(cx);
             return;
         }
         self.overlay = Some(Overlay::Settings);
+        self.refresh_cover_cache_size(cx);
         cx.notify();
         let entity = cx.entity().clone();
         let _ = self.window_handle.update(cx, move |_, window, cx| {
@@ -337,513 +354,9 @@ impl Yomu {
         });
     }
 
-    pub(crate) fn set_thumbnail_size(&mut self, size: ThumbnailSize, cx: &mut Context<Self>) {
-        if self.is_quitting || self.library.settings().thumbnail_size == size {
-            return;
-        }
-        self.library.settings_mut().thumbnail_size = size;
-        self.save_library(cx);
-        cx.notify();
-
-        let library = self.library.clone();
-        let dirs = (*self.dirs).clone();
-        cx.background_executor()
-            .spawn(async move {
-                library.ensure_covers_for_size(&dirs, size);
-            })
-            .detach();
-    }
-
-    pub(crate) fn border_px(&self) -> f32 {
-        self.library.settings().border_size.pixels()
-    }
-
-    pub(crate) fn radius_px(&self) -> f32 {
-        self.library.settings().corner_rounding.radius_pixels()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn radius_lg_px(&self) -> f32 {
-        self.library.settings().corner_rounding.radius_lg_pixels()
-    }
-
-    pub(crate) fn radius_xl_px(&self) -> f32 {
-        self.library.settings().corner_rounding.radius_xl_pixels()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_border_size(&mut self, size: BorderSize, cx: &mut Context<Self>) {
-        if self.is_quitting || self.library.settings().border_size == size {
-            return;
-        }
-        self.library.settings_mut().border_size = size;
-        self.save_library(cx);
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_corner_rounding(&mut self, rounding: CornerRounding, cx: &mut Context<Self>) {
-        if self.is_quitting || self.library.settings().corner_rounding == rounding {
-            return;
-        }
-        self.library.settings_mut().corner_rounding = rounding;
-        Self::apply_corner_rounding(rounding, cx);
-        self.save_library(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn request_clear_thumbnail_cache(&mut self, cx: &mut Context<Self>) {
-        let dialog = ConfirmDialog {
-            title: "Clear thumbnail cache?".into(),
-            message: "All cached cover thumbnails will be deleted and regenerated on demand. Comics and reading progress remain intact.".into(),
-            confirm_label: "Clear Cache",
-            action: ConfirmAction::ClearThumbnailCache,
-        };
-        self.prompt_confirm(dialog, cx);
-    }
-
-    pub(crate) fn clear_thumbnail_cache(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        let size = self.library.settings().thumbnail_size;
-        let library = self.library.clone();
-        let dirs = Arc::clone(&self.dirs);
-        self.details_cover_checked = None;
-        if let Some(id) = self.selected_book_id.clone() {
-            self.check_details_cover(&id, cx);
-        }
-        cx.background_executor()
-            .spawn(async move {
-                let _ = dirs.clear_covers();
-                library.ensure_covers_for_size(&dirs, size);
-            })
-            .detach();
-        self.show_toast("Thumbnail cache cleared", cx);
-        cx.notify();
-    }
-
-    pub(crate) fn request_clear_all_data(&mut self, cx: &mut Context<Self>) {
-        let dialog = ConfirmDialog {
-            title: "Reset all application data?".into(),
-            message: "This will permanently remove all books, reading progress, marks, settings, and cached thumbnails.".into(),
-            confirm_label: "Reset Everything",
-            action: ConfirmAction::ClearAllData,
-        };
-        self.prompt_confirm(dialog, cx);
-    }
-
-    pub(crate) fn clear_all_data(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        self.cleanup_current_reader();
-        self.cover_cache.update(cx, |cache, cx| {
-            cache.clear_without_window(cx);
-        });
-        self.selection.clear();
-        self.open_group = None;
-        self.group_scroll.set_offset(Point::default());
-        self.library.clear_all_data();
-        self.progress.clear();
-        self.details_cover_checked = None;
-        self.details_cover_available = false;
-        self.details_cover_seq += 1;
-        let dirs = Arc::clone(&self.dirs);
-        cx.background_executor()
-            .spawn(async move {
-                let _ = dirs.clear_covers();
-            })
-            .detach();
-        self.save_progress(cx);
-        self.save_library(cx);
-        self.show_toast("Application data reset to defaults", cx);
-        cx.notify();
-    }
-
-    pub(crate) fn request_reset_settings(&mut self, cx: &mut Context<Self>) {
-        if *self.library.settings() == Settings::default() {
-            return;
-        }
-        let dialog = ConfirmDialog {
-            title: "Reset settings?".into(),
-            message: "All preferences go back to their defaults.".into(),
-            confirm_label: "Reset",
-            action: ConfirmAction::ResetSettings,
-        };
-        self.prompt_confirm(dialog, cx);
-    }
-
-    pub(crate) fn reset_settings(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        *self.library.settings_mut() = Settings::default();
-        let defaults = self.library.settings().clone();
-        let resolved = ui::theme::resolve_theme_name(
-            &defaults.color_scheme,
-            defaults.theme_mode,
-            self.system_dark,
-            &self.custom_themes,
-        );
-        self.apply_theme(&resolved, cx);
-        if let Some(reader) = self.reader.as_mut() {
-            reader.fit = defaults.fit;
-            reader.zoom = 1.0;
-            reader.continuous = defaults.continuous;
-            reader.webcomics = defaults.webcomics;
-            reader.continuous |= reader.webcomics;
-            reader.arrive = Some(Arrive::Start);
-        }
-        self.save_library(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn apply_theme(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        let config = self
-            .custom_themes
-            .get(name)
-            .cloned()
-            .or_else(|| built_in_theme(name));
-        let Some(config) = config else {
-            self.show_toast(format!("Theme “{name}” is unavailable"), cx);
-            return;
-        };
-        KitTheme::update(cx, |theme| theme.apply_config(&config));
-        Self::apply_corner_rounding(self.library.settings().corner_rounding, cx);
-        self.library.settings_mut().theme_name = name.to_string();
-        if name.starts_with("Catppuccin") {
-            self.library.settings_mut().color_scheme = "Catppuccin".to_string();
-        } else if name.starts_with("Gruvbox") {
-            self.library.settings_mut().color_scheme = "Gruvbox".to_string();
-        } else if self.custom_themes.contains_key(name) {
-            let base = name
-                .strip_suffix(" Dark")
-                .or_else(|| name.strip_suffix(" Light"))
-                .unwrap_or(name);
-            self.library.settings_mut().color_scheme = base.to_string();
-        }
-        self.colors = UiColors::from_app(cx);
-        self.colors.widget_opacity = self.library.settings().opacity;
-        self.save_library(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn cycle_theme(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let mut names: Vec<String> = BUILT_IN_THEMES.keys().cloned().collect();
-        names.extend(self.custom_themes.keys().cloned());
-        names.sort_by_key(|name| name.to_lowercase());
-        if names.is_empty() {
-            return;
-        }
-        let current = self.library.settings().theme_name.as_str();
-        let index = names.iter().position(|name| name == current).unwrap_or(0) as isize;
-        let next = (index + delta).rem_euclid(names.len() as isize) as usize;
-        self.apply_theme(&names[next], cx);
-    }
-
-    pub(crate) fn set_theme_mode(&mut self, mode: ThemeModePreference, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        self.library.settings_mut().theme_mode = mode;
-        let scheme = self.library.settings().color_scheme.clone();
-        let resolved =
-            ui::theme::resolve_theme_name(&scheme, mode, self.system_dark, &self.custom_themes);
-        self.apply_theme(&resolved, cx);
-    }
-
-    #[allow(dead_code)]
-    fn cycle_color_scheme(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        let schemes = ui::theme::available_color_schemes(&self.custom_themes);
-        if schemes.is_empty() {
-            return;
-        }
-        let current = self.library.settings().color_scheme.as_str();
-        let index = schemes.iter().position(|s| s == current).unwrap_or(0);
-        let next = (index + 1) % schemes.len();
-        let next_scheme = schemes[next].clone();
-        self.library.settings_mut().color_scheme = next_scheme.clone();
-        let mode = self.library.settings().theme_mode;
-        let resolved = ui::theme::resolve_theme_name(
-            &next_scheme,
-            mode,
-            self.system_dark,
-            &self.custom_themes,
-        );
-        self.apply_theme(&resolved, cx);
-    }
-
-    pub(crate) fn set_color_scheme(&mut self, scheme: &str, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        self.library.settings_mut().color_scheme = scheme.to_string();
-        let mode = self.library.settings().theme_mode;
-        let resolved =
-            ui::theme::resolve_theme_name(scheme, mode, self.system_dark, &self.custom_themes);
-        self.apply_theme(&resolved, cx);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        let themes = match ensure_custom_theme_file(&self.custom_theme_path)
-            .and_then(|()| load_custom_themes(&self.custom_theme_path, cx))
-        {
-            Ok(themes) => themes,
-            Err(error) => {
-                self.theme_status = Some(format!("Custom theme file error: {error:#}"));
-                cx.notify();
-                return;
-            }
-        };
-
-        let selected = self.library.settings().theme_name.clone();
-        let was_custom = self.custom_themes.contains_key(&selected);
-        self.custom_themes = themes;
-        self.theme_status = Some(format!(
-            "Loaded {} custom theme(s) from {}",
-            self.custom_themes.len(),
-            self.custom_theme_path.display()
-        ));
-
-        if let Some(config) = self.custom_themes.get(&selected).cloned() {
-            KitTheme::update(cx, |theme| theme.apply_config(&config));
-            Self::apply_corner_rounding(self.library.settings().corner_rounding, cx);
-            self.colors = UiColors::from_app(cx);
-            self.colors.widget_opacity = self.library.settings().opacity;
-        } else if was_custom {
-            self.apply_theme(DEFAULT_THEME_NAME, cx);
-        }
-        cx.notify();
-    }
-
-    /// Fully opaque windows use the opaque appearance, which lets the compositor skip blending;
-    /// anything lower needs real alpha transparency.
-    fn sync_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        if self.library.settings().theme_mode == ThemeModePreference::System {
-            let is_dark = window.appearance() == gpui_kit::WindowAppearance::Dark;
-            if self.system_dark != is_dark {
-                self.system_dark = is_dark;
-                let scheme = self.library.settings().color_scheme.clone();
-                let resolved = ui::theme::resolve_theme_name(
-                    &scheme,
-                    ThemeModePreference::System,
-                    is_dark,
-                    &self.custom_themes,
-                );
-                if self.library.settings().theme_name != resolved {
-                    self.apply_theme(&resolved, cx);
-                }
-            }
-        }
-        if self.applied_opaque == Some(true) {
-            return;
-        }
-        self.applied_opaque = Some(true);
-        window.defer(cx, move |window, _| {
-            window.set_background_appearance(WindowBackgroundAppearance::Opaque)
-        });
-    }
-
-    // ------------------------------------------------------------------------------------
-    // Import
-    // ------------------------------------------------------------------------------------
-
-    pub(crate) fn import_dialog(&mut self, directories: bool, cx: &mut Context<Self>) {
-        if self.is_quitting || self.importing || self.overlay.is_some() {
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: !directories,
-            directories,
-            multiple: true,
-            prompt: Some("Import".into()),
-        });
-        cx.spawn(async move |this, cx| match rx.await {
-            Ok(Ok(Some(paths))) => {
-                this.update(cx, |this, cx| {
-                    if !this.is_quitting {
-                        this.import_paths(paths, cx);
-                    }
-                })
-                .ok();
-            }
-            Ok(Err(err)) => {
-                let message = format!("{err:#}");
-                this.update(cx, |this, cx| {
-                    if !this.is_quitting {
-                        this.show_toast(message, cx);
-                    }
-                })
-                .ok();
-            }
-            _ => {}
-        })
-        .detach();
-    }
-
-    fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.is_quitting || self.importing || paths.is_empty() {
-            return;
-        }
-        self.importing = true;
-        self.imported_count = 0;
-        self.importing_title = None;
-        let cancel_token = Arc::new(AtomicBool::new(false));
-        self.import_cancel = Some(Arc::clone(&cancel_token));
-        cx.notify();
-
-        let dirs = self.dirs.clone();
-        let existing = self.library.ids();
-        let (sender, receiver) = mpsc::channel();
-        let cancel_worker = Arc::clone(&cancel_token);
-        cx.background_executor()
-            .spawn(async move {
-                let report = library::import_paths_with_progress_cancellable(
-                    &paths,
-                    &dirs,
-                    &existing,
-                    Some(&cancel_worker),
-                    |book| {
-                        let _ = sender.send(ImportEvent::Book(book.clone()));
-                    },
-                );
-                let _ = sender.send(ImportEvent::Finished(report));
-            })
-            .detach();
-
-        let cancel_ui = Arc::clone(&cancel_token);
-        cx.spawn(async move |this, cx| {
-            loop {
-                let should_stop = this
-                    .read_with(cx, |this, _| {
-                        this.is_quitting || cancel_ui.load(Ordering::Relaxed)
-                    })
-                    .unwrap_or(true);
-                if should_stop {
-                    let _ = this.update(cx, |this, cx| {
-                        let was_active = this
-                            .import_cancel
-                            .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, &cancel_ui));
-                        if was_active {
-                            this.import_cancel = None;
-                            this.importing = false;
-                            this.importing_title = None;
-                            if this.imported_count > 0 && !this.is_quitting {
-                                this.save_library(cx);
-                            }
-                            cx.notify();
-                        }
-                    });
-                    break;
-                }
-                match receiver.try_recv() {
-                    Ok(ImportEvent::Book(book)) => {
-                        let _ = this
-                            .update(cx, |this, cx| {
-                                if this.is_quitting || cancel_ui.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let title = book.title.clone();
-                                if this.library.add(book) {
-                                    this.save_library_debounced(cx);
-                                    this.imported_count += 1;
-                                }
-                                this.importing_title = Some(title);
-                                cx.notify();
-                            })
-                            .ok();
-                        // Leave a frame for the newly inserted cover/title before showing the
-                        // next completed volume, even when several finish almost together.
-                        cx.background_executor()
-                            .timer(Duration::from_millis(16))
-                            .await;
-                    }
-                    Ok(ImportEvent::Finished(report)) => {
-                        let _ = this
-                            .update(cx, |this, cx| {
-                                let was_active = this
-                                    .import_cancel
-                                    .as_ref()
-                                    .is_some_and(|active| Arc::ptr_eq(active, &cancel_ui));
-                                if was_active {
-                                    this.import_cancel = None;
-                                    this.importing = false;
-                                    this.importing_title = None;
-                                    if this.imported_count > 0 && !this.is_quitting {
-                                        if report.added.iter().any(|b| b.series.is_some()) {
-                                            this.library.settings_mut().group_series = true;
-                                        }
-                                        this.save_library(cx);
-                                    }
-                                }
-                                if !this.is_quitting && !cancel_ui.load(Ordering::Relaxed) {
-                                    this.show_toast(report.summary(), cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(40))
-                            .await;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        let _ = this
-                            .update(cx, |this, cx| {
-                                let was_active = this
-                                    .import_cancel
-                                    .as_ref()
-                                    .is_some_and(|active| Arc::ptr_eq(active, &cancel_ui));
-                                if was_active {
-                                    this.import_cancel = None;
-                                    this.importing = false;
-                                    this.importing_title = None;
-                                    if this.imported_count > 0 && !this.is_quitting {
-                                        this.save_library(cx);
-                                    }
-                                }
-                                cx.notify();
-                            })
-                            .ok();
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
-    }
-
     // ------------------------------------------------------------------------------------
     // Selection and bulk removal
     // ------------------------------------------------------------------------------------
-
-    /// Book ids in library order.
-    #[allow(dead_code)]
-    fn library_order(&self) -> Vec<String> {
-        self.library
-            .books()
-            .iter()
-            .map(|book| book.id.clone())
-            .collect()
-    }
 
     /// Book ids in the currently viewed scope (the open group, or the full library, filtered by active search query).
     pub(crate) fn current_view_order(&self) -> Vec<String> {
@@ -852,20 +365,25 @@ impl Yomu {
 
     pub(crate) fn current_view_order_shared(&self) -> Rc<[String]> {
         let mutation_seq = self.library.mutation_seq();
-        let save_seq = self.save_seq;
-        let progress_seq = self.progress_seq;
         let books_len = self.library.books().len();
         let query = self.search_query.trim();
         let sort_by = self.library.settings().sort_by;
         let sort_direction = self.library.settings().sort_direction;
         let group_series = self.library.settings().group_series;
         let open_group = self.open_group.as_deref();
+        let effective_progress_seq = if matches!(
+            sort_by,
+            yomu::library::SortBy::LastRead | yomu::library::SortBy::Progress
+        ) {
+            self.progress_seq
+        } else {
+            0
+        };
 
         let mut cache = self.current_view_order_cache.borrow_mut();
         if let Some(cached) = cache.as_ref()
             && cached.mutation_seq == mutation_seq
-            && cached.save_seq == save_seq
-            && cached.progress_seq == progress_seq
+            && cached.progress_seq == effective_progress_seq
             && cached.books_len == books_len
             && cached.search_query == query
             && cached.sort_by == sort_by
@@ -933,8 +451,7 @@ impl Yomu {
         let ids: Rc<[String]> = ids.into();
         *cache = Some(app::state::CurrentViewOrderCache {
             mutation_seq,
-            save_seq,
-            progress_seq,
+            progress_seq: effective_progress_seq,
             books_len,
             search_query: query.to_string(),
             sort_by,
@@ -1055,7 +572,6 @@ impl Yomu {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn enter_group(&mut self, key: String, cx: &mut Context<Self>) {
         let name = key.rsplit(['/', '\\']).next().unwrap_or(&key).to_string();
         self.enter_group_named(key, name, cx);
@@ -1079,7 +595,7 @@ impl Yomu {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn on_library_pinch(&mut self, delta: f32, phase: TouchPhase, cx: &mut Context<Self>) {
         if self.is_quitting {
             return;
@@ -1161,6 +677,7 @@ impl Yomu {
             book_title: reader.book_title.clone(),
             hud: self.hud.clone(),
             scroll_handle: reader_scroll_handle.as_ref(),
+            header_menu_open: self.reader_header_menu_mask != 0,
         };
 
         let yomu_back = yomu.clone();
@@ -1208,6 +725,22 @@ impl Yomu {
         let on_turn_next = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             yomu_next.update(cx, |this, cx| {
                 this.turn_by(true, 1, Arrive::Start, cx);
+            });
+        };
+
+        let yomu_menu = yomu.clone();
+        let on_menu_open_change = move |bit: u8, open: bool, _: &mut Window, cx: &mut App| {
+            yomu_menu.update(cx, |this, cx| {
+                let bit_mask = 1u8 << bit;
+                let prev = this.reader_header_menu_mask;
+                if open {
+                    this.reader_header_menu_mask |= bit_mask;
+                } else {
+                    this.reader_header_menu_mask &= !bit_mask;
+                }
+                if this.reader_header_menu_mask != prev {
+                    cx.notify();
+                }
             });
         };
 
@@ -1277,6 +810,7 @@ impl Yomu {
             on_set_spread_override,
             on_turn_prev,
             on_turn_next,
+            on_menu_open_change,
             on_mouse_down,
             on_mouse_move,
             on_mouse_up,
@@ -1288,6 +822,11 @@ impl Yomu {
 
 impl Render for Yomu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(msg) = self.pending_startup_toast.take()
+            && matches!(window.root::<gpui_kit::component::Root>(), Some(Some(_)))
+        {
+            window.push_notification(msg, cx);
+        }
         if let Some(target_y) = self.reader_scroll_sync.take()
             && let Some(reader) = self.reader.as_mut()
         {
@@ -1308,9 +847,7 @@ impl Render for Yomu {
         let scroll_animating = if self.reader.is_none() {
             let scroll_handle = self.current_scroll_handle();
             self.library_scroll_controller.check_stillness_timeout(now);
-            let stepped = self.library_scroll_controller.step(now, &scroll_handle);
-            let awaiting = self.library_scroll_controller.is_awaiting_release();
-            stepped || awaiting
+            self.library_scroll_controller.step(dt, &scroll_handle)
         } else {
             false
         };
@@ -1370,9 +907,9 @@ impl Render for Yomu {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     if !this.is_quitting && this.search_active {
-                        this.deactivate_search(cx);
+                        this.deactivate_search(window, cx);
                     }
                 }),
             )
@@ -1410,21 +947,118 @@ pub use app::desktop::{
     app_icon, desktop_entry_content, install_desktop_integration, install_desktop_integration_to,
 };
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    show_help: bool,
+    show_version: bool,
+    install_desktop: bool,
+    uninstall_desktop: bool,
+    force: bool,
+    vim_override: bool,
+    open_paths: Vec<PathBuf>,
+}
+
+fn parse_cli_args<I>(args: I) -> CliOptions
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut opts = CliOptions::default();
+    let mut literal_paths = false;
+    for arg in args.into_iter().skip(1) {
+        if !literal_paths {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    opts.show_help = true;
+                    continue;
+                }
+                "-V" | "--version" => {
+                    opts.show_version = true;
+                    continue;
+                }
+                "--install-desktop" | "--install-icons" => {
+                    opts.install_desktop = true;
+                    continue;
+                }
+                "--uninstall-desktop" => {
+                    opts.uninstall_desktop = true;
+                    continue;
+                }
+                "--force" => {
+                    opts.force = true;
+                    continue;
+                }
+                "--vim" | "--vim-mode" => {
+                    opts.vim_override = true;
+                    continue;
+                }
+                "--" => {
+                    literal_paths = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        opts.open_paths.push(PathBuf::from(arg));
+    }
+    opts
+}
+
+fn print_cli_help() {
+    println!(
+        "yomu {version}\n\
+         {desc}\n\n\
+         USAGE:\n\
+         \tyomu [OPTIONS] [PATHS...]\n\n\
+         ARGS:\n\
+         \t[PATHS...]            Comic archives (.cbz, .cbr, .zip, .rar) or folders to import\n\n\
+         OPTIONS:\n\
+         \t-h, --help            Print help information\n\
+         \t-V, --version         Print version information\n\
+         \t    --vim             Enable Vim navigation mode for this session\n\
+         \t    --install-desktop Install XDG .desktop entry and icons to $XDG_DATA_HOME\n\
+         \t    --uninstall-desktop\n\
+         \t                      Remove XDG .desktop entry and icons from $XDG_DATA_HOME\n\
+         \t    --force           Overwrite existing desktop integration files on install",
+        version = env!("CARGO_PKG_VERSION"),
+        desc = env!("CARGO_PKG_DESCRIPTION"),
+    );
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args
-        .iter()
-        .any(|arg| arg == "--install-desktop" || arg == "--install-icons")
-    {
-        let force = args.iter().any(|arg| arg == "--force");
-        if let Err(err) = app::desktop::install_desktop_integration(force) {
+    let cli = parse_cli_args(std::env::args());
+
+    if cli.show_help {
+        print_cli_help();
+        return;
+    }
+
+    if cli.show_version {
+        println!("yomu {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    if cli.install_desktop {
+        if let Err(err) = app::desktop::install_desktop_integration(cli.force) {
             eprintln!("yomu: desktop installation failed: {err:#}");
             std::process::exit(1);
         }
         return;
     }
 
-    let vim_cli_override = args.iter().any(|arg| arg == "--vim" || arg == "--vim-mode");
+    if cli.uninstall_desktop {
+        if let Err(err) = app::desktop::uninstall_desktop_integration() {
+            eprintln!("yomu: desktop uninstallation failed: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let vim_cli_override = cli.vim_override;
+    let initial_paths: Vec<PathBuf> = cli
+        .open_paths
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
 
     // Eagerly initialize the memory budget on application startup before window creation
     // and before entering the GPUI render loop.
@@ -1504,7 +1138,13 @@ fn main() {
                 move |window, cx| {
                     let view = cx.new(|cx| Yomu::new(window, cx));
                     *yomu_view_setter.borrow_mut() = Some(view.clone());
-                    view.update(cx, |this, _| this.vim_cli_override = vim_cli_override);
+                    let paths = initial_paths.clone();
+                    view.update(cx, |this, cx| {
+                        this.vim_cli_override = vim_cli_override;
+                        if !paths.is_empty() {
+                            this.import_paths(paths, cx);
+                        }
+                    });
                     let focus = view.read(cx).focus_handle.clone();
                     window.focus(&focus, cx);
                     window.on_window_should_close(cx, {
@@ -1524,6 +1164,48 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cli_args_flags_and_paths() {
+        let opts = parse_cli_args([
+            "yomu".into(),
+            "--vim".into(),
+            "/tmp/a.cbz".into(),
+            "--".into(),
+            "--weird-name.cbz".into(),
+        ]);
+        assert!(opts.vim_override);
+        assert!(!opts.show_help);
+        assert!(!opts.show_version);
+        assert_eq!(
+            opts.open_paths,
+            vec![
+                PathBuf::from("/tmp/a.cbz"),
+                PathBuf::from("--weird-name.cbz")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_cli_args_desktop_commands() {
+        let install = parse_cli_args(["yomu".into(), "--install-desktop".into(), "--force".into()]);
+        assert!(install.install_desktop);
+        assert!(install.force);
+
+        let uninstall = parse_cli_args(["yomu".into(), "--uninstall-desktop".into()]);
+        assert!(uninstall.uninstall_desktop);
+
+        let version = parse_cli_args(["yomu".into(), "-V".into()]);
+        assert!(version.show_version);
+
+        let help = parse_cli_args(["yomu".into(), "-h".into()]);
+        assert!(help.show_help);
+    }
 }
 
 #[cfg(test)]

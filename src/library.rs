@@ -129,11 +129,6 @@ impl DataDirs {
         }
     }
 
-    #[inline]
-    pub fn cover_dir_for_size(&self, size: ThumbnailSize) -> PathBuf {
-        self.cover_dir(size).to_path_buf()
-    }
-
     pub fn cover(&self, id: &str) -> PathBuf {
         self.cover_for_size(id, ThumbnailSize::Medium)
     }
@@ -143,6 +138,14 @@ impl DataDirs {
             return self.covers_dir.join(format!("{id}.jpg"));
         }
         self.cover_dir(size).join(format!("{id}.jpg"))
+    }
+
+    /// Remove all sized and legacy cover files for a single book ID.
+    pub(crate) fn remove_book_covers(&self, id: &str) {
+        for size in ThumbnailSize::ALL {
+            let _ = fs::remove_file(self.cover_dir(size).join(format!("{id}.jpg")));
+        }
+        let _ = fs::remove_file(self.covers_dir.join(format!("{id}.jpg")));
     }
 
     /// Migrate legacy unsized covers in `covers/<id>.jpg` to sized directories (`covers/medium/`, etc.).
@@ -198,25 +201,34 @@ impl DataDirs {
         Ok(())
     }
 
+    pub fn try_cache_size_bytes(&self) -> Result<u64> {
+        try_dir_size_recursive(&self.covers_dir)
+    }
+
     pub fn cache_size_bytes(&self) -> u64 {
-        dir_size_recursive(&self.covers_dir)
+        self.try_cache_size_bytes().unwrap_or(0)
     }
 }
 
-fn dir_size_recursive(path: &Path) -> u64 {
-    let mut total = 0;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_dir() {
-                    total += dir_size_recursive(&entry.path());
-                } else {
-                    total += meta.len();
-                }
+fn try_dir_size_recursive(path: &Path) -> Result<u64> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading cover cache dir {}", path.display()));
+        }
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(try_dir_size_recursive(&entry.path())?);
+            } else {
+                total = total.saturating_add(meta.len());
             }
         }
     }
-    total
+    Ok(total)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +270,9 @@ pub enum ReadStatus {
 
 impl Book {
     pub fn insert_page_dimension(&mut self, name: String, dims: (u32, u32)) {
+        if self.page_dimensions.get(&name) == Some(&dims) {
+            return;
+        }
         Arc::make_mut(&mut self.page_dimensions).insert(name, dims);
     }
     pub fn status(&self) -> ReadStatus {
@@ -304,6 +319,15 @@ impl Book {
 
     pub fn is_finished(&self) -> bool {
         self.opened && self.page_count > 0 && self.current_page + 1 >= self.page_count
+    }
+
+    /// 1-based display page number clamped to `page_count`, or `0` if unopened.
+    pub fn display_page_number(&self) -> usize {
+        if self.opened {
+            self.current_page.saturating_add(1).min(self.page_count)
+        } else {
+            0
+        }
     }
 }
 
@@ -508,16 +532,6 @@ impl ThemeModePreference {
             Self::Dark => "Dark",
         }
     }
-}
-
-#[allow(dead_code)]
-fn default_color_scheme() -> String {
-    "Catppuccin".to_string()
-}
-
-#[allow(dead_code)]
-fn default_true() -> bool {
-    true
 }
 
 /// Library sort modes for All Manga and Downloads.
@@ -930,6 +944,8 @@ pub struct Library {
     pub favorites: HashSet<String>,
     #[serde(skip)]
     mutation_seq: u64,
+    #[serde(skip)]
+    verified_on_disk: crate::progress::VerifiedDiskFlag,
 }
 
 impl Default for Library {
@@ -940,8 +956,30 @@ impl Default for Library {
             settings: Settings::default(),
             favorites: HashSet::new(),
             mutation_seq: 0,
+            verified_on_disk: crate::progress::VerifiedDiskFlag::default(),
         }
     }
+}
+
+/// Detailed outcome of loading `library.json` during startup.
+#[derive(Debug)]
+pub enum LibraryLoadOutcome {
+    /// File loaded cleanly.
+    Loaded(Library),
+    /// File does not exist yet (first run).
+    Missing,
+    /// File was corrupt and safely backed up to `backup_path`.
+    CorruptedRecovered { backup_path: PathBuf, error: String },
+    /// File was corrupt, backup failed, and the original file was left untouched.
+    CorruptedBackupFailed {
+        file_path: PathBuf,
+        error: String,
+        backup_error: String,
+    },
+    /// File uses a newer schema version than this build supports.
+    UnsupportedVersion { found: u32, supported: u32 },
+    /// Underlying filesystem error reading the file.
+    IoError(String),
 }
 
 impl Library {
@@ -953,67 +991,118 @@ impl Library {
         self.version = LIBRARY_VERSION;
     }
 
-    pub fn load(dirs: &DataDirs) -> Result<Self> {
+    /// Load library metadata with an explicit recovery outcome.
+    pub fn load_metadata_with_outcome(dirs: &DataDirs) -> LibraryLoadOutcome {
         let file = dirs.library_file();
+        cleanup_stale_tmp_files(&file, "library.tmp.", "library.json.tmp");
 
-        // Clean up leftover temporary files from prior crashes or ungraceful shutdowns
-        if let Some(parent) = file.parent()
-            && let Ok(entries) = fs::read_dir(parent)
-        {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && (name.starts_with("library.tmp.") || name == "library.json.tmp")
-                {
-                    let _ = fs::remove_file(p);
-                }
+        let text = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return LibraryLoadOutcome::Missing;
             }
-        }
-
-        let mut lib = match fs::read_to_string(&file) {
-            Ok(text) => match serde_json::from_str::<Library>(&text) {
-                Ok(mut lib) => {
-                    lib.migrate();
-                    lib
-                }
-                Err(err) => {
-                    // Keep the unreadable file around instead of silently overwriting it.
-                    let backup = file.with_extension("json.corrupt");
-                    let _ = fs::rename(&file, &backup);
-                    bail!(
-                        "library.json was unreadable ({err}); moved it to {} and started fresh",
-                        backup.display()
-                    )
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(err) => return Err(err).with_context(|| format!("reading {}", file.display())),
+            Err(err) => return LibraryLoadOutcome::IoError(err.to_string()),
         };
 
-        if dirs.progress_file().exists()
-            && let Ok(progress) = crate::progress::ProgressStore::load(dirs)
-        {
-            progress.apply_to_library(&mut lib);
+        match serde_json::from_str::<Library>(&text) {
+            Ok(mut lib) => {
+                if lib.version > LIBRARY_VERSION {
+                    return LibraryLoadOutcome::UnsupportedVersion {
+                        found: lib.version,
+                        supported: LIBRARY_VERSION,
+                    };
+                }
+                lib.migrate();
+                lib.verified_on_disk
+                    .0
+                    .store(true, std::sync::atomic::Ordering::Release);
+                LibraryLoadOutcome::Loaded(lib)
+            }
+            Err(err) => match crate::progress::backup_corrupt_file(&file) {
+                Ok(backup_path) => LibraryLoadOutcome::CorruptedRecovered {
+                    backup_path,
+                    error: err.to_string(),
+                },
+                Err(backup_error) => LibraryLoadOutcome::CorruptedBackupFailed {
+                    file_path: file,
+                    error: err.to_string(),
+                    backup_error,
+                },
+            },
+        }
+    }
+
+    /// Load library metadata from `library.json` without overlaying the reading progress sidecar.
+    pub fn load_metadata(dirs: &DataDirs) -> Result<Self> {
+        match Self::load_metadata_with_outcome(dirs) {
+            LibraryLoadOutcome::Loaded(lib) => Ok(lib),
+            LibraryLoadOutcome::Missing => Ok(Self::default()),
+            LibraryLoadOutcome::CorruptedRecovered { backup_path, error } => bail!(
+                "library.json was unreadable ({error}); moved it to {} and started fresh",
+                backup_path.display()
+            ),
+            LibraryLoadOutcome::CorruptedBackupFailed {
+                file_path,
+                error,
+                backup_error,
+            } => bail!(
+                "library.json was unreadable ({error}); failed to back up to {} ({backup_error}), leaving original file in place",
+                file_path.display()
+            ),
+            LibraryLoadOutcome::UnsupportedVersion { found, supported } => bail!(
+                "library.json uses unsupported schema version {found} (supported up to v{supported}); original file preserved"
+            ),
+            LibraryLoadOutcome::IoError(err) => {
+                bail!("reading {}: {err}", dirs.library_file().display())
+            }
+        }
+    }
+
+    /// Load library metadata and overlay progress from `progress.json`.
+    ///
+    /// If `progress.json` is corrupted, resets in-memory progress so stale `library.json`
+    /// values do not masquerade as active progress.
+    pub fn load(dirs: &DataDirs) -> Result<Self> {
+        let mut lib = Self::load_metadata(dirs)?;
+
+        match crate::progress::ProgressStore::load_with_outcome(dirs) {
+            crate::progress::ProgressLoadOutcome::Loaded(progress) => {
+                progress.apply_to_library(&mut lib);
+            }
+            crate::progress::ProgressLoadOutcome::CorruptedRecovered { .. }
+            | crate::progress::ProgressLoadOutcome::CorruptedBackupFailed { .. } => {
+                lib.reset_reading_progress();
+            }
+            crate::progress::ProgressLoadOutcome::Missing
+            | crate::progress::ProgressLoadOutcome::IoError(_) => {}
         }
 
         Ok(lib)
     }
 
-    /// Write atomically (temp file + fsync + rename + parent sync) so a crash or power loss cannot corrupt the library.
-    pub fn save(&self, dirs: &DataDirs) -> Result<()> {
+    /// Reset reading progress across all books in memory.
+    ///
+    /// Used when the progress store is corrupt so stale `library.json` progress fields
+    /// do not masquerade as active reading progress.
+    pub fn reset_reading_progress(&mut self) {
+        for book in &mut self.books {
+            book.current_page = 0;
+            book.opened = false;
+            book.last_read = None;
+        }
+    }
+
+    /// Write `bytes` atomically to `dest` via a unique temporary file, `sync_all`,
+    /// bounded `atomic_replace`, and Unix parent-directory sync.
+    pub fn write_bytes_atomically(dest: &Path, tmp_prefix: &str, bytes: &[u8]) -> Result<()> {
         use std::io::Write as _;
 
-        let file = dirs.library_file();
-        let parent = file
+        let parent = dest
             .parent()
-            .context("library file destination has no parent directory")?;
+            .context("destination has no parent directory")?;
         fs::create_dir_all(parent)
             .with_context(|| format!("creating directory {}", parent.display()))?;
 
-        // 1. Serialize in-memory before touching any files on disk
-        let json = serde_json::to_vec_pretty(self)?;
-
-        // 2. Unique temporary file in the same directory (same filesystem mount)
         static TMP_SAVE_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let counter = TMP_SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1022,22 +1111,21 @@ impl Library {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp = parent.join(format!(
-            "library.tmp.{}.{}.{}",
+            "{tmp_prefix}.tmp.{}.{}.{}",
             std::process::id(),
             nanos,
             counter
         ));
 
-        // 3. Write and sync temporary file contents to disk
         let write_and_sync = || -> Result<()> {
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(&tmp)
-                .with_context(|| format!("opening temporary library file {}", tmp.display()))?;
+                .with_context(|| format!("opening temporary file {}", tmp.display()))?;
 
-            f.write_all(&json)
+            f.write_all(bytes)
                 .with_context(|| format!("writing to {}", tmp.display()))?;
             f.sync_all()
                 .with_context(|| format!("synchronizing {}", tmp.display()))?;
@@ -1049,13 +1137,11 @@ impl Library {
             return Err(err);
         }
 
-        // 4. Atomically replace destination with bounded retry for transient locks (antivirus/indexing)
-        if let Err(err) = atomic_replace(&tmp, &file) {
+        if let Err(err) = atomic_replace(&tmp, dest) {
             let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("replacing {}", file.display()));
+            return Err(err).with_context(|| format!("replacing {}", dest.display()));
         }
 
-        // 5. Synchronize parent directory where supported (Unix/Linux/macOS)
         #[cfg(unix)]
         {
             if let Ok(dir_file) = fs::File::open(parent) {
@@ -1064,6 +1150,72 @@ impl Library {
         }
 
         Ok(())
+    }
+
+    /// Write atomically (temp file + fsync + rename + parent sync) so a crash or power loss cannot corrupt the library.
+    pub fn save(&self, dirs: &DataDirs) -> Result<()> {
+        let file = dirs.library_file();
+
+        // Safety guard: if destination has not yet been verified clean in this session
+        // (e.g. failed backup, unsupported version, or transient I/O error on load),
+        // never silently overwrite valid/newer data and always back up corrupt data first.
+        if !self
+            .verified_on_disk
+            .0
+            .load(std::sync::atomic::Ordering::Acquire)
+            && file.exists()
+        {
+            let existing = fs::read_to_string(&file)
+                .with_context(|| format!("refusing to overwrite unverified {}", file.display()))?;
+            match serde_json::from_str::<Library>(&existing) {
+                Ok(existing_lib) => {
+                    if existing_lib.version > LIBRARY_VERSION {
+                        bail!(
+                            "refusing to overwrite newer-schema library.json (v{} > v{})",
+                            existing_lib.version,
+                            LIBRARY_VERSION
+                        );
+                    }
+                    if !existing_lib.books.is_empty() {
+                        bail!(
+                            "refusing to overwrite non-empty library.json at {} after an unverified load",
+                            file.display()
+                        );
+                    }
+                }
+                Err(_) => {
+                    crate::progress::backup_corrupt_file(&file).map_err(|backup_err| {
+                        anyhow::anyhow!(
+                            "refusing to overwrite corrupt {} before backup succeeds ({backup_err})",
+                            file.display()
+                        )
+                    })?;
+                }
+            }
+        }
+
+        let json = serde_json::to_vec_pretty(self)?;
+        Self::write_bytes_atomically(&file, "library", &json)?;
+        self.verified_on_disk
+            .0
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Removes leftover temporary files from prior crashes or ungraceful shutdowns.
+pub(crate) fn cleanup_stale_tmp_files(target_file: &Path, tmp_prefix: &str, legacy_tmp_name: &str) {
+    if let Some(parent) = target_file.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && (name.starts_with(tmp_prefix) || name == legacy_tmp_name)
+            {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
 }
 
@@ -1138,6 +1290,10 @@ impl Library {
         &self.books
     }
 
+    pub fn books_mut(&mut self) -> &mut [Book] {
+        &mut self.books
+    }
+
     /// Update reading progress fields in-memory without bumping library metadata mutation_seq.
     pub fn update_progress(
         &mut self,
@@ -1207,10 +1363,8 @@ impl Library {
     pub fn remove(&mut self, id: &str, dirs: &DataDirs) {
         self.bump_mutation_seq();
         self.books.retain(|b| b.id != id);
-        for size in ThumbnailSize::ALL {
-            let _ = fs::remove_file(dirs.cover_dir(size).join(format!("{id}.jpg")));
-        }
-        let _ = fs::remove_file(dirs.covers_dir().join(format!("{id}.jpg")));
+        self.favorites.remove(id);
+        dirs.remove_book_covers(id);
     }
 
     pub fn is_favorite(&self, id: &str) -> bool {
@@ -1284,8 +1438,12 @@ impl Library {
                     .cloned()
                     .unwrap_or(name)
             });
-        for id in ids {
-            if let Some(book) = self.get_mut(id) {
+        let target_ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if target_ids.is_empty() {
+            return;
+        }
+        for book in &mut self.books {
+            if target_ids.contains(book.id.as_str()) {
                 book.series = series.clone();
             }
         }
@@ -1420,6 +1578,7 @@ where
         match build_book(&path, kind, group, dirs, cancel) {
             Ok(book) => {
                 if is_cancelled(cancel) {
+                    dirs.remove_book_covers(&book.id);
                     return report;
                 }
                 on_book(&book);
@@ -1606,6 +1765,9 @@ fn build_book(
         }
     }
     if is_cancelled(cancel) {
+        if cover_written {
+            dirs.remove_book_covers(&id);
+        }
         bail!("import cancelled");
     }
     if !cover_written {
@@ -2916,5 +3078,252 @@ mod tests {
         // Permanent error aborts immediately on first try with 0 sleeps
         assert_eq!(*attempt_count.borrow(), 1);
         assert!(slept_delays.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_load_metadata_preserves_existing_corrupt_backup() {
+        let tmp = std::env::temp_dir().join("yomu_test_corrupt_backup_preserve");
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        fs::create_dir_all(dirs.library_file().parent().unwrap()).unwrap();
+
+        let existing_backup = dirs.library_file().with_file_name("library.json.corrupt");
+        fs::write(&existing_backup, b"first corrupt backup").unwrap();
+        fs::write(dirs.library_file(), b"{second invalid json").unwrap();
+
+        let err = Library::load_metadata(&dirs).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("moved it to"));
+        assert_eq!(fs::read(&existing_backup).unwrap(), b"first corrupt backup");
+
+        let mut found_second = false;
+        for entry in fs::read_dir(dirs.library_file().parent().unwrap())
+            .unwrap()
+            .flatten()
+        {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("library.json.corrupt.") {
+                assert_eq!(fs::read(&p).unwrap(), b"{second invalid json");
+                found_second = true;
+            }
+        }
+        assert!(
+            found_second,
+            "second corrupt file must be saved with a distinct backup name"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn test_load_metadata_reports_rename_failure_honestly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join("yomu_test_corrupt_rename_fail");
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let parent = dirs.library_file().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(dirs.library_file(), b"{bad json").unwrap();
+
+        // Make parent directory read-only so rename fails while file remains readable.
+        let mut perms = fs::metadata(&parent).unwrap().permissions();
+        let orig_mode = perms.mode();
+        perms.set_mode(0o555);
+        fs::set_permissions(&parent, perms).unwrap();
+
+        let err = Library::load_metadata(&dirs).unwrap_err();
+        let msg = format!("{err:#}");
+
+        // Restore permissions before asserting/cleaning up.
+        let mut restore = fs::metadata(&parent).unwrap().permissions();
+        restore.set_mode(orig_mode);
+        fs::set_permissions(&parent, restore).unwrap();
+
+        assert!(
+            msg.contains("failed to back up"),
+            "error message must not claim move succeeded: {msg}"
+        );
+        assert!(!msg.contains("moved it to"));
+        assert_eq!(fs::read(dirs.library_file()).unwrap(), b"{bad json");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn removing_favorited_book_clears_favorite_for_reimport() {
+        let tmp = temp_dir("remove-fav");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive_path = tmp.join("book.cbz");
+        write_cbz(&archive_path, &["01.png"]);
+
+        let mut lib = Library::default();
+        let book = build_book(&archive_path, SourceKind::Archive, None, &dirs, None).unwrap();
+        let id = book.id.clone();
+        assert!(lib.add(book));
+        assert!(lib.toggle_favorite(&id));
+        assert!(lib.is_favorite(&id));
+
+        lib.remove(&id, &dirs);
+        assert!(!lib.is_favorite(&id));
+
+        let reimported = build_book(&archive_path, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert_eq!(reimported.id, id);
+        assert!(lib.add(reimported));
+        assert!(
+            !lib.is_favorite(&id),
+            "re-importing a removed book must not restore stale favorite status"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_page_number_is_zero_when_unopened_and_clamped_when_opened() {
+        let mut book = Book {
+            id: "b1".into(),
+            title: "Test".into(),
+            series: None,
+            path: PathBuf::from("test.cbz"),
+            kind: SourceKind::Archive,
+            page_count: 10,
+            current_page: 4,
+            opened: false,
+            added_at: 0,
+            last_read: None,
+            marks: BTreeMap::new(),
+            page_dimensions: Arc::new(BTreeMap::new()),
+            spread_overrides: BTreeMap::new(),
+        };
+        assert_eq!(book.display_page_number(), 0);
+        book.opened = true;
+        assert_eq!(book.display_page_number(), 5);
+        book.current_page = 50;
+        assert_eq!(book.display_page_number(), 10);
+        book.page_count = 0;
+        assert_eq!(book.display_page_number(), 0);
+    }
+
+    #[test]
+    fn unsupported_schema_version_is_preserved_and_refuses_overwrite() {
+        let tmp = temp_dir("unsupported-schema");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let future_json = r#"{"version": 999, "books": [], "favorites": []}"#;
+        fs::write(dirs.library_file(), future_json).unwrap();
+
+        match Library::load_metadata_with_outcome(&dirs) {
+            LibraryLoadOutcome::UnsupportedVersion { found, supported } => {
+                assert_eq!(found, 999);
+                assert_eq!(supported, LIBRARY_VERSION);
+            }
+            other => panic!("expected UnsupportedVersion, got {other:?}"),
+        }
+
+        let err = Library::default().save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("newer-schema"));
+        assert_eq!(
+            fs::read_to_string(dirs.library_file()).unwrap(),
+            future_json
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unverified_empty_library_refuses_to_overwrite_non_empty_library() {
+        let tmp = temp_dir("unverified-empty");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive_path = tmp.join("book.cbz");
+        write_cbz(&archive_path, &["01.png"]);
+
+        let mut lib = Library::default();
+        let book = build_book(&archive_path, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(lib.add(book));
+        lib.save(&dirs).unwrap();
+        let original = fs::read_to_string(dirs.library_file()).unwrap();
+
+        // A fresh, unverified empty Library must not overwrite existing non-empty library.json.
+        let err = Library::default().save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("non-empty library.json"));
+        assert_eq!(fs::read_to_string(dirs.library_file()).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corrupt_library_save_backs_up_before_writing() {
+        let tmp = temp_dir("corrupt-save-backup");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let corrupt = b"{corrupted json bytes";
+        fs::write(dirs.library_file(), corrupt).unwrap();
+
+        Library::default().save(&dirs).unwrap();
+
+        let has_backup = fs::read_dir(dirs.root())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("library.json.corrupt")
+                    && fs::read(e.path()).ok().as_deref() == Some(corrupt)
+            });
+        assert!(
+            has_backup,
+            "corrupt library.json must be backed up before save"
+        );
+        assert!(Library::load_metadata(&dirs).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unverified_non_empty_library_refuses_to_overwrite_non_empty_library() {
+        let tmp = temp_dir("unverified-nonempty");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive_a = tmp.join("a.cbz");
+        let archive_b = tmp.join("b.cbz");
+        write_cbz(&archive_a, &["01.png"]);
+        write_cbz(&archive_b, &["01.png"]);
+
+        let mut on_disk = Library::default();
+        let book_a = build_book(&archive_a, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(on_disk.add(book_a));
+        on_disk.save(&dirs).unwrap();
+        let original = fs::read_to_string(dirs.library_file()).unwrap();
+
+        // Simulate a new unverified Library (e.g. after transient IoError) where user adds 1 book.
+        let mut unverified = Library::default();
+        let book_b = build_book(&archive_b, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(unverified.add(book_b));
+
+        let err = unverified.save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("non-empty library.json"));
+        assert_eq!(fs::read_to_string(dirs.library_file()).unwrap(), original);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repeated_saves_after_corrupt_recovery_preserve_backup() {
+        let tmp = temp_dir("repeat-after-recover");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let corrupt = b"{broken json";
+        fs::write(dirs.library_file(), corrupt).unwrap();
+
+        let backup_path = match Library::load_metadata_with_outcome(&dirs) {
+            LibraryLoadOutcome::CorruptedRecovered { backup_path, .. } => backup_path,
+            other => panic!("expected CorruptedRecovered, got {other:?}"),
+        };
+        assert_eq!(fs::read(&backup_path).unwrap(), corrupt);
+
+        let mut lib = Library::default();
+        let archive = tmp.join("new.cbz");
+        write_cbz(&archive, &["01.png"]);
+        let book = build_book(&archive, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(lib.add(book));
+        lib.save(&dirs).unwrap();
+        lib.settings_mut().continuous = true;
+        lib.save(&dirs).unwrap();
+
+        assert_eq!(fs::read(&backup_path).unwrap(), corrupt);
+        assert_eq!(Library::load_metadata(&dirs).unwrap().books().len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

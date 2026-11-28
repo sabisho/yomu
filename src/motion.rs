@@ -19,6 +19,8 @@ pub const SCROLL_TAU_SECS: f32 = 0.06;
 /// Frames that take longer than this (window dragged, system hiccup) are treated as this long so
 /// an animation never jumps.
 pub const MAX_FRAME_SECS: f32 = 0.05;
+/// Assumed baseline frame interval (16ms ~ 60Hz) for the first animated frame after idle.
+pub const DEFAULT_FRAME_DT: f32 = 0.016;
 /// A scroll closer than this (in logical pixels) to its target snaps to it.
 const SNAP_PX: f32 = 0.05;
 
@@ -39,6 +41,12 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 /// many small steps gives the same result as one big step of the same total duration: the glide
 /// is identical at any refresh rate.
 pub fn smooth_toward(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    if !target.is_finite() {
+        return 0.0;
+    }
+    if !current.is_finite() || !dt.is_finite() || !tau.is_finite() {
+        return target;
+    }
     let delta = target - current;
     if delta.abs() <= SNAP_PX {
         return target;
@@ -50,11 +58,15 @@ pub fn smooth_toward(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
 /// One frame of smooth scrolling for both axes. Returns the new offset and whether it is still
 /// moving (i.e. whether another frame is needed).
 pub fn step_scroll(current: (f32, f32), target: (f32, f32), dt: f32) -> ((f32, f32), bool) {
-    let next = (
-        smooth_toward(current.0, target.0, dt, SCROLL_TAU_SECS),
-        smooth_toward(current.1, target.1, dt, SCROLL_TAU_SECS),
+    let finite_target = (
+        if target.0.is_finite() { target.0 } else { 0.0 },
+        if target.1.is_finite() { target.1 } else { 0.0 },
     );
-    (next, next != target)
+    let next = (
+        smooth_toward(current.0, finite_target.0, dt, SCROLL_TAU_SECS),
+        smooth_toward(current.1, finite_target.1, dt, SCROLL_TAU_SECS),
+    );
+    (next, next != finite_target)
 }
 
 /// Time constant for inertial velocity decay (seconds).
@@ -237,6 +249,9 @@ impl KineticScroll {
 
     /// Record a motion displacement `(dx, dy)` at `now`.
     pub fn push_motion(&mut self, now: Instant, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         let is_new_gesture = self
             .last_motion_time
             .is_none_or(|t| now.duration_since(t) > INERTIA_GESTURE_TIMEOUT);
@@ -257,10 +272,9 @@ impl KineticScroll {
         self.tracker.push(dt, dx, dy);
     }
 
-    /// Handle gesture completion (touch lifted). Starts inertia if allowed by preferences.
+    /// Handle gesture completion (touch lifted) at `now`. Starts inertia if allowed by preferences.
     /// Returns true if inertia was successfully initiated.
-    pub fn end_touch(&mut self, allow_inertia: bool) -> bool {
-        let now = Instant::now();
+    pub fn end_touch(&mut self, now: Instant, allow_inertia: bool) -> bool {
         let was_recent = self
             .last_motion_time
             .is_some_and(|t| now.duration_since(t) <= INERTIA_MAX_RELEASE_GAP);
@@ -384,7 +398,7 @@ impl PageTransition {
         self.elapsed >= self.duration
     }
 
-    pub fn progress(&self) -> f32 {
+    fn progress(&self) -> f32 {
         self.elapsed / self.duration
     }
 
@@ -400,6 +414,85 @@ impl PageTransition {
     /// Horizontal shift of the page that is arriving, in viewport widths (0 once it has settled).
     pub fn incoming_shift(&self) -> f32 {
         -self.travel * (1.0 - self.eased())
+    }
+}
+
+/// Minimum accumulated horizontal trackpad delta (in logical pixels) to trigger a page turn.
+pub const SWIPE_TURN_THRESHOLD: f32 = 40.0;
+/// Inactivity gap after which a horizontal trackpad swipe is treated as a new gesture
+/// (fallback for platforms like Wayland/X11 where `TouchPhase::Ended` is not emitted).
+pub const SWIPE_GESTURE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// State machine for discrete page-turn detection from continuous trackpad horizontal swipes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HorizontalSwipe {
+    accum_x: f32,
+    locked: bool,
+    last_event: Option<Instant>,
+}
+
+impl HorizontalSwipe {
+    pub const fn new() -> Self {
+        Self {
+            accum_x: 0.0,
+            locked: false,
+            last_event: None,
+        }
+    }
+
+    /// Reset accumulator, gesture lock, and timestamp (e.g. on `TouchPhase::Started` or `Cancelled`).
+    pub fn reset(&mut self) {
+        self.accum_x = 0.0;
+        self.locked = false;
+        self.last_event = None;
+    }
+
+    /// Clear accumulated delta on `TouchPhase::Ended` while keeping `locked` so trailing
+    /// OS-level momentum events cannot trigger a second page turn.
+    pub fn end_gesture(&mut self) {
+        self.accum_x = 0.0;
+    }
+
+    /// Lock the current gesture after horizontal panning so hitting the pan boundary mid-swipe
+    /// does not immediately flip the page.
+    pub fn mark_locked(&mut self, now: Instant) {
+        self.accum_x = 0.0;
+        self.locked = true;
+        self.last_event = Some(now);
+    }
+
+    /// Ingest a pixel scroll delta `(dx, dy)` at `now`.
+    ///
+    /// Returns `Some(swiped_left)` once when the accumulated predominantly-horizontal delta
+    /// crosses [`SWIPE_TURN_THRESHOLD`], then locks until the gesture ends or times out.
+    pub fn feed(&mut self, now: Instant, dx: f32, dy: f32) -> Option<bool> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        if self
+            .last_event
+            .is_some_and(|t| now.saturating_duration_since(t) > SWIPE_GESTURE_TIMEOUT)
+        {
+            self.reset();
+        }
+        self.last_event = Some(now);
+        if self.locked {
+            return None;
+        }
+        if dx.abs() <= dy.abs() {
+            return None;
+        }
+        if self.accum_x != 0.0 && (self.accum_x > 0.0) != (dx > 0.0) {
+            self.accum_x = 0.0;
+        }
+        self.accum_x += dx;
+        if self.accum_x.abs() >= SWIPE_TURN_THRESHOLD {
+            let swiped_left = self.accum_x < 0.0;
+            self.accum_x = 0.0;
+            self.locked = true;
+            return Some(swiped_left);
+        }
+        None
     }
 }
 
@@ -688,5 +781,103 @@ mod tests {
                 "refresh rate {i} gave {d} vs {first}"
             );
         }
+    }
+
+    #[test]
+    fn non_finite_scroll_inputs_terminate_cleanly() {
+        assert_eq!(
+            smooth_toward(f32::NAN, 100.0, 0.016, SCROLL_TAU_SECS),
+            100.0
+        );
+        assert_eq!(smooth_toward(50.0, f32::NAN, 0.016, SCROLL_TAU_SECS), 0.0);
+        assert_eq!(smooth_toward(50.0, 100.0, f32::NAN, SCROLL_TAU_SECS), 100.0);
+
+        let (next, moving) = step_scroll((f32::NAN, 10.0), (100.0, f32::INFINITY), f32::NAN);
+        assert!(!moving);
+        assert_eq!(next, (100.0, 0.0));
+
+        let (next2, moving2) = step_scroll((f32::NAN, 10.0), (100.0, f32::INFINITY), 0.016);
+        assert!(next2.0.is_finite() && next2.1.is_finite());
+        assert_eq!(next2.0, 100.0);
+        assert!(moving2);
+    }
+
+    #[test]
+    fn kinetic_scroll_horizontal_diagonal_and_non_finite_safety() {
+        let mut kinetic = KineticScroll::new();
+        let t0 = Instant::now();
+
+        // Non-finite motion deltas must be ignored without entering awaiting_release.
+        kinetic.push_motion(t0, f32::NAN, 10.0);
+        kinetic.push_motion(t0, 10.0, f32::INFINITY);
+        assert!(!kinetic.is_awaiting_release());
+
+        // Horizontal-only fling decelerates and stops cleanly.
+        kinetic.push_motion(t0, -40.0, 0.0);
+        kinetic.push_motion(t0 + Duration::from_millis(16), -60.0, 0.0);
+        assert!(kinetic.end_touch(t0 + Duration::from_millis(16), true));
+        let mut total_x = 0.0;
+        let mut frames = 0;
+        while let Some((dx, dy)) = kinetic.step(0.016) {
+            assert_eq!(dy, 0.0);
+            total_x += dx;
+            frames += 1;
+            assert!(frames < 500, "horizontal inertia must terminate");
+        }
+        assert!(total_x < -100.0);
+        assert!(!kinetic.has_active_inertia());
+
+        // Diagonal fling preserves both axes and clamping one axis leaves the other intact.
+        let t1 = t0 + Duration::from_secs(1);
+        kinetic.push_motion(t1, -50.0, -50.0);
+        kinetic.push_motion(t1 + Duration::from_millis(16), -60.0, -60.0);
+        assert!(kinetic.end_touch(t1 + Duration::from_millis(16), true));
+        kinetic.clamp_velocity(false, true);
+        let (dx, dy) = kinetic.step(0.016).expect("horizontal axis still active");
+        assert!(dx < 0.0);
+        assert_eq!(dy, 0.0);
+    }
+
+    #[test]
+    fn horizontal_swipe_accumulates_locks_and_resets_across_platforms() {
+        let mut swipe = HorizontalSwipe::new();
+        let t0 = Instant::now();
+
+        // Predominantly vertical / diagonal deltas are ignored.
+        assert_eq!(swipe.feed(t0, -10.0, -20.0), None);
+        assert_eq!(swipe.feed(t0 + Duration::from_millis(8), -15.0, 15.0), None);
+
+        // Incremental horizontal deltas accumulate until SWIPE_TURN_THRESHOLD, then lock.
+        assert_eq!(swipe.feed(t0 + Duration::from_millis(16), -20.0, 0.0), None);
+        assert_eq!(
+            swipe.feed(t0 + Duration::from_millis(24), -25.0, 2.0),
+            Some(true)
+        );
+        // Further deltas or momentum after end_gesture stay locked within timeout.
+        assert_eq!(swipe.feed(t0 + Duration::from_millis(32), -60.0, 0.0), None);
+        swipe.end_gesture();
+        assert_eq!(swipe.feed(t0 + Duration::from_millis(48), -60.0, 0.0), None);
+
+        // Inactivity timeout unlocks for the next gesture (Wayland/X11 fallback).
+        let t1 = t0 + Duration::from_millis(48) + SWIPE_GESTURE_TIMEOUT + Duration::from_millis(5);
+        assert_eq!(swipe.feed(t1, 50.0, 0.0), Some(false));
+
+        // Explicit reset (TouchPhase::Started / Cancelled) unlocks immediately.
+        swipe.reset();
+        assert_eq!(swipe.feed(t1 + Duration::from_millis(8), -20.0, 0.0), None);
+        // Axis reversal before threshold resets accumulator.
+        assert_eq!(swipe.feed(t1 + Duration::from_millis(16), 25.0, 0.0), None);
+        assert_eq!(
+            swipe.feed(t1 + Duration::from_millis(24), 20.0, 0.0),
+            Some(false)
+        );
+
+        // mark_locked blocks turning after mid-gesture panning until timeout/reset.
+        swipe.reset();
+        swipe.mark_locked(t1 + Duration::from_millis(32));
+        assert_eq!(
+            swipe.feed(t1 + Duration::from_millis(40), -100.0, 0.0),
+            None
+        );
     }
 }

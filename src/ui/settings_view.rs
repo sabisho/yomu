@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
@@ -21,8 +22,7 @@ use gpui_kit::{
 };
 
 use super::components::{
-    CONTROL_HEIGHT_TOOLBAR, control_icon, open_shortcut_str, settings_shortcut_str, with_alpha,
-    zoom_shortcut_str,
+    CONTROL_HEIGHT_TOOLBAR, open_shortcut_str, settings_shortcut_str, with_alpha, zoom_shortcut_str,
 };
 use super::overlays::SettingsTab;
 use super::theme::{UiColors, is_standalone_scheme};
@@ -40,6 +40,7 @@ pub struct SettingsViewProps<'a> {
     pub vim_mode: bool,
     pub colors: UiColors,
     pub radius: Pixels,
+    pub logo: std::sync::Arc<gpui_kit::RenderImage>,
 }
 
 pub fn render_settings_view(
@@ -178,7 +179,7 @@ pub fn render_settings_view(
                             on_reset_settings,
                             on_reset_all_data,
                         ),
-                        SettingsTab::About => render_tab_about(colors),
+                        SettingsTab::About => render_tab_about(colors, props.logo),
                     };
 
                     let duration = std::time::Duration::from_millis(140);
@@ -291,7 +292,7 @@ fn render_tab_general(
                         .accessibility_label("Continuous vertical reading mode")
                         .small()
                         .checked(settings.continuous)
-                        .on_click(move |val, window, cx| on_toggle_continuous(*val, window, cx)),
+                        .on_change(move |val, window, cx| on_toggle_continuous(*val, window, cx)),
                 ),
             )
             .child(settings_divider(colors))
@@ -309,7 +310,7 @@ fn render_tab_general(
                                 .accessibility_label("Show status bar")
                                 .small()
                                 .checked(settings.show_status_bar)
-                                .on_click(move |val, window, cx| {
+                                .on_change(move |val, window, cx| {
                                     on_toggle_status_bar(*val, window, cx)
                                 }),
                         ),
@@ -327,7 +328,7 @@ fn render_tab_general(
                         .accessibility_label("Folder grouping")
                         .small()
                         .checked(settings.group_series)
-                        .on_click(move |val, window, cx| on_toggle_group_series(*val, window, cx)),
+                        .on_change(move |val, window, cx| on_toggle_group_series(*val, window, cx)),
                 ),
             )
             .child(settings_divider(colors))
@@ -550,7 +551,7 @@ fn render_tab_reader(
                         .accessibility_label("First page as cover")
                         .small()
                         .checked(settings.first_page_is_cover)
-                        .on_click(move |val, window, cx| {
+                        .on_change(move |val, window, cx| {
                             on_toggle_first_page_is_cover(*val, window, cx)
                         }),
                 ),
@@ -603,7 +604,7 @@ fn render_tab_reader(
                         .accessibility_label("Continuous vertical reading mode")
                         .small()
                         .checked(settings.continuous)
-                        .on_click(move |val, window, cx| {
+                        .on_change(move |val, window, cx| {
                             on_toggle_continuous(*val, window, cx)
                         }),
                 ),
@@ -620,7 +621,7 @@ fn render_tab_reader(
                         .accessibility_label("Webcomics zero-gap mode")
                         .small()
                         .checked(settings.webcomics)
-                        .on_click(move |val, window, cx| on_toggle_webcomics(*val, window, cx)),
+                        .on_change(move |val, window, cx| on_toggle_webcomics(*val, window, cx)),
                 ),
             )
             .child(settings_divider(colors))
@@ -635,7 +636,7 @@ fn render_tab_reader(
                         .accessibility_label("Remember per-book zoom")
                         .small()
                         .checked(settings.remember_zoom)
-                        .on_click(move |val, window, cx| {
+                        .on_change(move |val, window, cx| {
                             on_toggle_remember_zoom(*val, window, cx)
                         }),
                 ),
@@ -652,7 +653,7 @@ fn render_tab_reader(
                         .accessibility_label("Vim keyboard navigation")
                         .small()
                         .checked(settings.vim_mode)
-                        .on_click(move |val, window, cx| on_toggle_vim_mode(*val, window, cx)),
+                        .on_change(move |val, window, cx| on_toggle_vim_mode(*val, window, cx)),
                 ),
             ),
     )
@@ -705,10 +706,14 @@ fn render_tab_shortcuts(colors: UiColors, vim_mode: bool) -> Div {
         shortcuts.push(("First Page / Cover", "Home".to_string()));
         shortcuts.push(("Last Page", "End".to_string()));
     }
+    shortcuts.push(("Cycle Fit Mode", "Tab".to_string()));
     shortcuts.push(("Toggle Continuous Vertical", "v".to_string()));
     shortcuts.push(("Toggle Webcomics Mode", "w".to_string()));
     shortcuts.push(("Toggle Double Page", "d".to_string()));
-    shortcuts.push(("Cycle Spread Override", "s".to_string()));
+    shortcuts.push((
+        "Cycle Spread Override",
+        if vim_mode { "zs" } else { "s" }.to_string(),
+    ));
     if vim_mode {
         shortcuts.push(("Zoom In / Out", format!("{zoom_sc} or zi / zo")));
         shortcuts.push(("Reset Zoom", "0 or z0".to_string()));
@@ -859,7 +864,7 @@ fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiCol
         .child(action)
 }
 
-fn render_tab_about(colors: UiColors) -> Div {
+fn render_tab_about(colors: UiColors, logo: std::sync::Arc<gpui_kit::RenderImage>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -879,7 +884,7 @@ fn render_tab_about(colors: UiColors) -> Div {
                         .rounded(px(10.))
                         .overflow_hidden()
                         .child(
-                            img(crate::app::desktop::app_logo_image())
+                            img(logo)
                                 .size_full()
                                 .object_fit(gpui_kit::ObjectFit::Contain),
                         ),
@@ -944,33 +949,31 @@ fn render_tab_about(colors: UiColors) -> Div {
                 .child(settings_divider(colors))
                 .child(about_action_row(
                     "Developer",
-                    Button::new("about-author-link-btn")
-                        .secondary()
-                        .outline()
-                        .icon(control_icon(IconName::Github))
-                        .label("sabisho")
-                        .small()
-                        .rounded(ButtonRounded::Size(px(6.)))
-                        .tooltip("Open GitHub profile")
-                        .on_click(|_, _, cx| {
-                            cx.open_url("https://github.com/sabisho");
-                        }),
+                    Link::new("about-author-link-btn")
+                        .href("https://github.com/sabisho")
+                        .text_xs()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Icon::new(IconName::Github).size(px(14.)))
+                                .child("sabisho"),
+                        ),
                     colors,
                 ))
                 .child(settings_divider(colors))
                 .child(about_action_row(
                     "Repository",
-                    Button::new("about-repo-link-btn")
-                        .secondary()
-                        .outline()
-                        .icon(control_icon(IconName::ExternalLink))
-                        .label("sabisho/yomu")
-                        .small()
-                        .rounded(ButtonRounded::Size(px(6.)))
-                        .tooltip("Open GitHub repository")
-                        .on_click(|_, _, cx| {
-                            cx.open_url("https://github.com/sabisho/yomu");
-                        }),
+                    Link::new("about-repo-link-btn")
+                        .href("https://github.com/sabisho/yomu")
+                        .text_xs()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Icon::new(IconName::ExternalLink).size(px(14.)))
+                                .child("sabisho/yomu"),
+                        ),
                     colors,
                 ))
                 .child(settings_divider(colors))

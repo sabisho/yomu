@@ -32,7 +32,10 @@ impl Yomu {
             return menu;
         }
 
-        self.last_context_menu_book = Some(id.to_string());
+        #[cfg(test)]
+        {
+            self.last_context_menu_book = Some(id.to_string());
+        }
         let selected_ids = self.selected_ids();
         let (entries, target_ids) =
             if selected_ids.contains(&id.to_string()) && selected_ids.len() > 1 {
@@ -228,10 +231,11 @@ impl Yomu {
                 .close_button(true)
                 .centered()
                 .w(px(460.))
-                .on_close(move |_, _window, cx| {
+                .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Series(_))) {
                             this.dismiss();
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }
                     });
@@ -510,10 +514,11 @@ impl Yomu {
                 .close_button(true)
                 .centered()
                 .w(px(520.))
-                .on_close(move |_, _window, cx| {
+                .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Properties(_))) {
                             this.dismiss();
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }
                     });
@@ -545,6 +550,7 @@ impl Yomu {
         cx: &mut App,
         dialog: &ConfirmDialog,
         yomu: Entity<Self>,
+        was_in_settings: bool,
     ) {
         let title = dialog.title.clone();
         let message = dialog.message.clone();
@@ -578,21 +584,24 @@ impl Yomu {
                 .on_ok(move |_event, window, cx| {
                     yomu_ok.update(cx, |this, cx| {
                         this.confirm_accept(window, cx);
+                        window.focus(&this.focus_handle, cx);
                     });
                     true
                 })
-                .on_cancel(move |_event, _window, cx| {
+                .on_cancel(move |_event, window, cx| {
                     yomu_cancel.update(cx, |this, cx| {
-                        let back_to_settings = matches!(
-                            action_cancel,
-                            ConfirmAction::ResetSettings
-                                | ConfirmAction::ClearThumbnailCache
-                                | ConfirmAction::ClearAllData
-                        );
+                        let back_to_settings = was_in_settings
+                            && matches!(
+                                action_cancel,
+                                ConfirmAction::ResetSettings
+                                    | ConfirmAction::ClearThumbnailCache
+                                    | ConfirmAction::ClearAllData
+                            );
                         this.dismiss();
                         if back_to_settings {
                             this.overlay = Some(Overlay::Settings);
                         }
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     });
                     true
@@ -609,21 +618,23 @@ impl Yomu {
         if self.is_quitting && !matches!(dialog.action, ConfirmAction::ForceQuit) {
             return;
         }
+        let was_in_settings = matches!(self.overlay, Some(Overlay::Settings));
         self.overlay = Some(Overlay::Confirm(dialog.clone()));
         cx.notify();
         let entity = cx.entity().clone();
-        Self::show_confirm_alert_on_window(window, cx, &dialog, entity);
+        Self::show_confirm_alert_on_window(window, cx, &dialog, entity, was_in_settings);
     }
 
     pub(crate) fn prompt_confirm(&mut self, dialog: ConfirmDialog, cx: &mut Context<Self>) {
         if self.is_quitting && !matches!(dialog.action, ConfirmAction::ForceQuit) {
             return;
         }
+        let was_in_settings = matches!(self.overlay, Some(Overlay::Settings));
         self.overlay = Some(Overlay::Confirm(dialog.clone()));
         cx.notify();
         let entity = cx.entity().clone();
         let _ = self.window_handle.update(cx, |_, window, cx| {
-            Self::show_confirm_alert_on_window(window, cx, &dialog, entity);
+            Self::show_confirm_alert_on_window(window, cx, &dialog, entity, was_in_settings);
         });
     }
 
@@ -640,7 +651,7 @@ impl Yomu {
             ConfirmAction::ResetSettings
                 | ConfirmAction::ClearThumbnailCache
                 | ConfirmAction::ClearAllData
-        );
+        ) && window.has_active_dialog(cx);
         match dialog.action {
             ConfirmAction::Book(action, id) => self.perform_book_action(action, &id, window, cx),
             ConfirmAction::RemoveBooks(ids) => self.remove_books(&ids, cx),
@@ -655,7 +666,22 @@ impl Yomu {
         }
         if back_to_settings {
             self.overlay = Some(Overlay::Settings);
+            window.focus(&self.focus_handle, cx);
         }
+    }
+
+    /// Core domain cleanup when removing books from the library.
+    ///
+    /// Removes books from `Library` (and deletes cached covers), purges corresponding
+    /// progress records from `ProgressStore`, unselects removed books, and prunes empty groups.
+    fn remove_books_domain(&mut self, ids: &[String]) {
+        for id in ids {
+            self.library.remove(id, &self.dirs);
+            self.progress.remove(id);
+            self.selection.remove(id);
+        }
+        self.prune_selection();
+        self.prune_open_group();
     }
 
     pub(crate) fn remove_book(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -665,10 +691,7 @@ impl Yomu {
         let Some(title) = self.library.get(id).map(|b| b.title.clone()) else {
             return;
         };
-        self.library.remove(id, &self.dirs);
-        self.progress.remove(id);
-        self.prune_selection();
-        self.prune_open_group();
+        self.remove_books_domain(&[id.to_string()]);
         self.save_progress(cx);
         self.save_library(cx);
         self.show_toast(format!("Removed “{title}” from the library"), cx);
@@ -702,38 +725,18 @@ impl Yomu {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn prompt_remove_books(&mut self, ids: &[String], cx: &mut Context<Self>) {
-        let ids = ids.to_vec();
-        let entity = cx.entity().clone();
-        let _ = self.window_handle.update(cx, move |_, window, cx| {
-            entity.update(cx, |this, cx| {
-                this.request_remove_books(&ids, window, cx);
-            });
-        });
-    }
-
     pub(crate) fn request_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.selected_ids();
         self.request_remove_books(&ids, window, cx);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn prompt_remove_selected(&mut self, cx: &mut Context<Self>) {
-        let ids = self.selected_ids();
-        self.prompt_remove_books(&ids, cx);
-    }
-
     pub(crate) fn remove_books(&mut self, ids: &[String], cx: &mut Context<Self>) {
-        if self.is_quitting {
+        if self.is_quitting || ids.is_empty() {
             return;
         }
         self.dismiss();
-        for id in ids {
-            self.library.remove(id, &self.dirs);
-            self.selection.remove(id);
-        }
-        self.prune_open_group();
+        self.remove_books_domain(ids);
+        self.save_progress(cx);
         self.save_library(cx);
         let message = if ids.len() == 1 {
             "Removed 1 book from the library".to_string()

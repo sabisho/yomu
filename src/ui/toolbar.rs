@@ -137,7 +137,7 @@ pub fn render_main_toolbar(
                                             } else {
                                                 "ctrl-k"
                                             })
-                                            .unwrap(),
+                                            .expect("valid search shortcut keystroke"),
                                         ))
                                         .w_full(),
                                 ),
@@ -282,7 +282,7 @@ pub fn render_main_toolbar(
                                         .ghost()
                                         .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                         .rounded(ButtonRounded::Size(button_radius))
-                                        .icon(icon)
+                                        .icon(control_icon(icon))
                                         .tooltip(tooltip)
                                         .accessibility_label(tooltip)
                                         .on_click(move |_, window, cx| {

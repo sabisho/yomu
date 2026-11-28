@@ -18,7 +18,7 @@ let
   ];
 in
 {
-  # GPUI Kit 0.7.3 and its selected dependency graph require Rust 1.92+.
+  # GPUI Kit 0.11.0 and its selected dependency graph require Rust 1.92+.
   # Use the latest stable, matching flake.nix's dev shell.
   languages.rust = {
     enable = true;
@@ -40,6 +40,15 @@ in
     pkgs.pkg-config
     pkgs.cmake
     pkgs.cargo-audit
+    # Wayland runtime QA, input automation, screenshot, and test-fixture utilities
+    pkgs.grim
+    pkgs.slurp
+    pkgs.wtype
+    pkgs.ydotool
+    pkgs.wl-clipboard
+    pkgs.wayland-utils
+    pkgs.python3
+    pkgs.zip
   ] ++ runtimeLibs;
 
   # Without this, gpui cannot find libwayland / libvulkan at runtime on NixOS.

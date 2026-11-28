@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -10,13 +11,15 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement, Pixels,
-    ScrollHandle, SharedString, Styled, Window, div, img, px,
+    Anchor, AnyElement, App, Axis, ClickEvent, Context, FontWeight, InteractiveElement, Pixels,
+    ScrollHandle, Styled, Window, div, img, px,
 };
 use yomu::archive::SourceKind;
 use yomu::library::Book;
 
-use super::components::{control_icon, genre_tag, with_alpha};
+use super::components::{
+    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, with_alpha,
+};
 use super::theme::UiColors;
 
 pub struct MangaDetailsProps<'a> {
@@ -74,11 +77,7 @@ pub fn render_manga_details(
         format!("Imported local comic book. {} pages.", book.page_count)
     };
 
-    let current_pos = if book.opened {
-        (book.current_page + 1).min(book.page_count)
-    } else {
-        0
-    };
+    let current_pos = book.display_page_number();
     let progress_val = book.progress();
 
     div()
@@ -98,7 +97,8 @@ pub fn render_manga_details(
                 Button::new("details-back-btn")
                     .ghost()
                     .small()
-                    .label("← Back to Library")
+                    .icon(control_icon(IconName::ArrowLeft))
+                    .label("Back to Library")
                     .on_click(on_back),
             ),
         )
@@ -182,6 +182,7 @@ pub fn render_manga_details(
                                         .pt_2()
                                         .flex()
                                         .flex_col()
+                                        .items_start()
                                         .gap_1()
                                         .child(
                                             div()
@@ -192,18 +193,15 @@ pub fn render_manga_details(
                                                 .child(synopsis),
                                         )
                                         .child(
-                                            div()
-                                                .id("toggle-synopsis-btn")
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.accent)
-                                                .cursor_pointer()
-                                                .on_click(on_toggle_synopsis)
-                                                .child(if props.synopsis_expanded {
-                                                    "Read less ▴"
+                                            Button::new("toggle-synopsis-btn")
+                                                .ghost()
+                                                .small()
+                                                .label(if props.synopsis_expanded {
+                                                    "Read less"
                                                 } else {
-                                                    "Read more ⌵"
-                                                }),
+                                                    "Read more"
+                                                })
+                                                .on_click(on_toggle_synopsis),
                                         ),
                                 ),
                         )
@@ -219,8 +217,6 @@ pub fn render_manga_details(
                                         .primary()
                                         .label("Continue Reading")
                                         .rounded(ButtonRounded::Medium)
-                                        .bg(colors.accent)
-                                        .text_color(colors.accent_foreground)
                                         .tooltip("Start or resume reading")
                                         .on_click(move |_, window, cx| {
                                             on_continue_reading(&book_id, window, cx)
@@ -229,9 +225,13 @@ pub fn render_manga_details(
                                 .child(
                                     Button::new("details-more-menu-btn")
                                         .ghost()
-                                        .with_size(Size::Size(px(32.)))
-                                        .rounded(ButtonRounded::Size(props.radius))
+                                        .with_size(Size::Size(CONTROL_HEIGHT_ACTION))
+                                        .rounded(ButtonRounded::Size(button_radius(
+                                            props.radius,
+                                            CONTROL_HEIGHT_ACTION,
+                                        )))
                                         .tooltip("More options")
+                                        .accessibility_label("More options")
                                         .icon(control_icon(IconName::Ellipsis))
                                         .dropdown_menu_with_anchor(
                                             Anchor::TopRight,
@@ -252,126 +252,132 @@ pub fn render_manga_details(
                 .child(Tab::new().label("Overview"))
                 .child(Tab::new().label("Info")),
         )
-        // Tab Content: Overview Metadata Grid (4 cols x 1 row)
-        .child(
-            div()
-                .w_full()
-                .p_4()
-                .rounded(props.radius)
-                .bg(with_alpha(colors.surface, 0.5))
-                .border_1()
-                .border_color(colors.border)
+        .when(props.selected_tab != 1, |this| {
+            this
+                // Tab Content: Overview Metadata Grid (4 cols x 1 row)
                 .child(
                     div()
                         .w_full()
-                        .grid()
-                        .grid_cols(4u16)
-                        .gap_4()
-                        .child(metadata_cell(
-                            "Pages",
-                            format!("{}", book.page_count),
-                            colors,
-                        ))
-                        .child(metadata_cell("Status", status_str, colors))
-                        .child(metadata_cell(
-                            "Series",
-                            book.series.as_deref().unwrap_or("None"),
-                            colors,
-                        ))
-                        .child(metadata_cell("Format", kind_str, colors)),
-                ),
-        )
-        // Bottom Progress Card (Local Progress & Pages Read)
-        .child(
-            div()
-                .w_full()
-                .p_4()
-                .rounded(props.radius)
-                .bg(with_alpha(colors.surface, 0.6))
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_6()
-                // Left: Progress
+                        .p_4()
+                        .rounded(props.radius)
+                        .bg(with_alpha(colors.surface, 0.5))
+                        .border_1()
+                        .border_color(colors.border)
+                        .child(
+                            DescriptionList::new()
+                                .layout(Axis::Vertical)
+                                .columns(4)
+                                .bordered(false)
+                                .item("Pages", format!("{}", book.page_count), 1)
+                                .item("Status", status_str, 1)
+                                .item("Series", book.series.as_deref().unwrap_or("None"), 1)
+                                .item("Format", kind_str, 1),
+                        ),
+                )
+                // Bottom Progress Card (Local Progress & Pages Read)
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
+                        .p_4()
+                        .rounded(props.radius)
+                        .bg(with_alpha(colors.surface, 0.6))
+                        .border_1()
+                        .border_color(colors.border)
                         .flex()
-                        .flex_col()
-                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_6()
+                        // Left: Progress
                         .child(
                             div()
+                                .flex_1()
                                 .flex()
-                                .items_center()
-                                .justify_between()
+                                .flex_col()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.foreground)
-                                        .child("My Progress"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.foreground)
+                                                .child("My Progress"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.muted)
+                                                .child(format!("{:.0}%", progress_val * 100.0)),
+                                        ),
+                                )
+                                .child(
+                                    Progress::new("details-progress").value(progress_val * 100.0),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted)
-                                        .child(format!("{:.0}%", progress_val * 100.0)),
+                                        .child(format!("{current_pos} / {}", book.page_count)),
                                 ),
                         )
-                        .child(Progress::new("details-progress").value(progress_val * 100.0))
+                        // Right: Pages Read
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted)
-                                .child(format!("{current_pos} / {}", book.page_count)),
+                            div().flex().items_center().gap_3().child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.foreground)
+                                            .child("Pages Read"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.foreground)
+                                            .child(current_pos.to_string()),
+                                    ),
+                            ),
                         ),
                 )
-                // Right: Pages Read
-                .child(
-                    div().flex().items_center().gap_3().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.foreground)
-                                    .child("Pages Read"),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(colors.foreground)
-                                    .child(current_pos.to_string()),
-                            ),
+        })
+        .when(props.selected_tab == 1, |this| {
+            let added_str = yomu::util::format_date(book.added_at);
+            let last_read_str = book
+                .last_read
+                .map(yomu::util::format_date)
+                .unwrap_or_else(|| "Never".to_string());
+            let location_str = book.path.display().to_string();
+            this.child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded(props.radius)
+                    .bg(with_alpha(colors.surface, 0.5))
+                    .border_1()
+                    .border_color(colors.border)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        DescriptionList::new()
+                            .layout(Axis::Vertical)
+                            .columns(4)
+                            .bordered(false)
+                            .item("Added", added_str, 1)
+                            .item("Last Read", last_read_str, 1)
+                            .item("Marks", format!("{}", book.marks.len()), 1)
+                            .item("Source", kind_str, 1)
+                            .item("Location", location_str, 4),
                     ),
-                ),
-        )
+            )
+        })
         .into_any_element()
-}
-
-fn metadata_cell(label: &'static str, value: impl Into<SharedString>, colors: UiColors) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.muted)
-                .child(label),
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.foreground)
-                .child(value.into()),
-        )
 }

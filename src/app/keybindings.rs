@@ -2,6 +2,7 @@
 
 //! Keyboard shortcuts, Vim motions, and action dispatch.
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Context, KeyDownEvent, Window};
 
 use yomu::layout::{self, Arrive, FitMode, Viewport};
@@ -24,21 +25,47 @@ impl Yomu {
         }
         match self.overlay.as_mut() {
             Some(Overlay::Confirm(_)) => match token {
-                "enter" | "y" => self.confirm_accept(window, cx),
-                "escape" | "n" | "q" => self.close_overlay(cx),
+                "enter" | "y" => {
+                    let is_force_quit = matches!(
+                        &self.overlay,
+                        Some(Overlay::Confirm(dialog))
+                            if matches!(dialog.action, crate::ui::overlays::ConfirmAction::ForceQuit)
+                    );
+                    self.confirm_accept(window, cx);
+                    if !is_force_quit {
+                        window.close_dialog(cx);
+                    }
+                }
+                "escape" | "n" | "q" => self.close_overlay_window(window, cx),
                 _ => {}
             },
             Some(Overlay::Properties(_)) => {
                 if matches!(token, "escape" | "enter" | "space" | "q") {
-                    self.close_overlay(cx);
-                }
-            }
-            Some(Overlay::Series(_)) => {}
-            Some(Overlay::Settings) => {
-                if matches!(token, "escape" | "enter" | "q" | "C-,") {
                     self.close_overlay_window(window, cx);
                 }
             }
+            Some(Overlay::Series(_)) => {}
+            Some(Overlay::Settings) => match token {
+                "escape" | "q" | "C-," => self.close_overlay_window(window, cx),
+                "up" | "k" => {
+                    let idx = self.settings_tab.to_index();
+                    let next = if idx == 0 { 5 } else { idx - 1 };
+                    self.settings_tab = crate::ui::overlays::SettingsTab::from_index(next);
+                    cx.notify();
+                }
+                "down" | "j" => {
+                    let next = (self.settings_tab.to_index() + 1) % 6;
+                    self.settings_tab = crate::ui::overlays::SettingsTab::from_index(next);
+                    cx.notify();
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" => {
+                    if let Ok(n) = token.parse::<usize>() {
+                        self.settings_tab = crate::ui::overlays::SettingsTab::from_index(n - 1);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
             None => {}
         }
     }
@@ -55,31 +82,38 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        let is_library_view = matches!(self.active_view, crate::ui::sidebar::MainView::AllManga);
         if matches!(token, "C-f" | "/" | "slash" | "C-k") {
-            self.activate_search(window, cx);
+            if is_library_view {
+                self.activate_search(window, cx);
+            }
             return;
         }
         if self.search_active {
-            match token {
-                "escape" => {
-                    if self.search_query.is_empty() {
-                        self.deactivate_search(cx);
-                    } else {
-                        self.search_query.clear();
-                        if let Some(input) = &self.search_input {
-                            input.update(cx, |state, cx| {
-                                state.set_value("", window, cx);
-                            });
+            if !is_library_view {
+                self.search_active = false;
+            } else {
+                match token {
+                    "escape" => {
+                        if self.search_query.is_empty() {
+                            self.deactivate_search(window, cx);
+                        } else {
+                            self.search_query.clear();
+                            if let Some(input) = &self.search_input {
+                                input.update(cx, |state, cx| {
+                                    state.set_value("", window, cx);
+                                });
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                     }
+                    "enter" => {
+                        self.deactivate_search(window, cx);
+                    }
+                    _ => {}
                 }
-                "enter" => {
-                    self.deactivate_search(cx);
-                }
-                _ => {}
+                return;
             }
-            return;
         }
         match token {
             "C-a" => {
@@ -134,7 +168,7 @@ impl Yomu {
         if self.overlay.is_some() {
             if matches!(self.overlay, Some(Overlay::Series(_))) {
                 if token == "escape" {
-                    self.close_overlay(cx);
+                    self.close_overlay_window(window, cx);
                 }
                 return;
             }
@@ -155,9 +189,11 @@ impl Yomu {
             return;
         };
 
-        if reader.show_help && matches!(token.as_str(), "escape" | "?" | "q") {
-            reader.show_help = false;
-            cx.notify();
+        if reader.show_help {
+            if matches!(token.as_str(), "escape" | "?" | "q") {
+                reader.show_help = false;
+                cx.notify();
+            }
             return;
         }
 
@@ -186,20 +222,10 @@ impl Yomu {
                     self.turn_by(false, 1, Arrive::Start, cx);
                 }
                 "right" => {
-                    let is_rtl = self
-                        .reader
-                        .as_ref()
-                        .map(|r| r.reading_direction.is_rtl())
-                        .unwrap_or_else(|| self.library.settings().reading_direction.is_rtl());
-                    self.turn_by(!is_rtl, 1, Arrive::Start, cx);
+                    self.scroll(Dir::Right, Amount::Line, 1, vp, cx);
                 }
                 "left" => {
-                    let is_rtl = self
-                        .reader
-                        .as_ref()
-                        .map(|r| r.reading_direction.is_rtl())
-                        .unwrap_or_else(|| self.library.settings().reading_direction.is_rtl());
-                    self.turn_by(is_rtl, 1, Arrive::Start, cx);
+                    self.scroll(Dir::Left, Amount::Line, 1, vp, cx);
                 }
                 "d" => {
                     let next = self
@@ -244,10 +270,10 @@ impl Yomu {
                 "end" => {
                     self.jump_to(usize::MAX, cx);
                 }
-                "+" | "=" | "C-=" | "C-plus" => {
+                "+" | "=" | "C-=" | "C-+" | "C-S-=" => {
                     self.zoom_by(layout::ZOOM_STEP, anchor, vp, cx);
                 }
-                "-" | "C-minus" => {
+                "-" | "C--" => {
                     self.zoom_by(layout::ZOOM_STEP.recip(), anchor, vp, cx);
                 }
                 "0" | "C-0" => {
@@ -261,13 +287,16 @@ impl Yomu {
                     let next = !self.library.settings().webcomics;
                     self.set_webcomics(Some(next), cx);
                 }
-                "f" => {
+                "tab" => {
                     let next = self
                         .reader
                         .as_ref()
                         .map(|r| r.fit.next())
                         .unwrap_or(FitMode::Page);
                     self.set_fit(next, cx);
+                }
+                "f" => {
+                    window.toggle_fullscreen();
                 }
                 _ => {}
             }
@@ -452,7 +481,363 @@ impl Yomu {
                     }
                 }
             }
-            Action::Message(text) => self.show_hud(text, cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::test_dirs;
+    use gpui_kit::TestAppContext;
+    use std::sync::Arc;
+    use yomu::archive::SourceKind;
+    use yomu::library::Book;
+
+    #[gpui_kit::test]
+    fn test_search_shortcut_scoped_to_library_view_only(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("search-scope");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                for view_mode in [
+                    crate::ui::sidebar::MainView::ContinueReading,
+                    crate::ui::sidebar::MainView::Details("dummy".into()),
+                    crate::ui::sidebar::MainView::Settings,
+                ] {
+                    this.active_view = view_mode.clone();
+                    this.on_library_key("C-f", None, true, false, window, cx);
+                    assert!(
+                        !this.search_active,
+                        "C-f must not activate search in {view_mode:?}"
+                    );
+                    this.on_library_key("/", Some("/"), false, false, window, cx);
+                    assert!(
+                        !this.search_active,
+                        "/ must not activate search in {view_mode:?}"
+                    );
+                }
+
+                this.active_view = crate::ui::sidebar::MainView::AllManga;
+                this.on_library_key("C-f", None, true, false, window, cx);
+                assert!(this.search_active, "C-f must activate search in AllManga");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_settings_enter_does_not_close_and_escape_closes(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext;
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (root, dirs) = test_dirs("settings-enter");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let host: Rc<RefCell<Option<gpui_kit::Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.overlay = Some(Overlay::Settings);
+                this.on_overlay_key("enter", window, cx);
+                assert!(
+                    matches!(this.overlay, Some(Overlay::Settings)),
+                    "Enter must not close Settings overlay"
+                );
+                this.on_overlay_key("escape", window, cx);
+                assert!(this.overlay.is_none(), "Escape must close Settings overlay");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_reader_help_overlay_blocks_underlying_reader_actions(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("help-modal");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let book = Book {
+                    id: "h1".into(),
+                    title: "Help Test".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 1,
+                    opened: true,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                };
+                let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
+                reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 5];
+                reader.show_help = true;
+                let orig_layout = reader.page_layout;
+                let orig_zoom = reader.zoom;
+                let orig_page = reader.page;
+                this.reader = Some(reader);
+
+                // While help is open, reader keys must not leak through.
+                for key in ["space", "right", "d", "+"] {
+                    let ev = gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    this.on_key(&ev, window, cx);
+                }
+                let r = this.reader.as_ref().unwrap();
+                assert!(r.show_help);
+                assert_eq!(r.page, orig_page);
+                assert_eq!(r.page_layout, orig_layout);
+                assert!((r.zoom - orig_zoom).abs() < f32::EPSILON);
+
+                // Dismissing with '?' restores normal reader key handling.
+                let q_ev = gpui_kit::KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke::parse("?").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                this.on_key(&q_ev, window, cx);
+                assert!(!this.reader.as_ref().unwrap().show_help);
+
+                let d_ev = gpui_kit::KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke::parse("d").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                this.on_key(&d_ev, window, cx);
+                assert_ne!(this.reader.as_ref().unwrap().page_layout, orig_layout);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_non_vim_keyboard_consistency_and_zoomed_arrow_panning(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("non-vim-keys");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.library.settings_mut().vim_mode = false;
+                let book = Book {
+                    id: "k1".into(),
+                    title: "Key Test".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 1,
+                    opened: true,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                };
+                let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
+                reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 5];
+                this.reader = Some(reader);
+
+                let press = |this: &mut Yomu,
+                             key: &'static str,
+                             window: &mut Window,
+                             cx: &mut Context<Yomu>| {
+                    let ev = gpui_kit::KeyDownEvent {
+                        keystroke: gpui_kit::Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    this.on_key(&ev, window, cx);
+                };
+
+                // Tab cycles fit mode; 'f' does not cycle fit mode (toggles fullscreen instead).
+                let initial_fit = this.reader.as_ref().unwrap().fit;
+                press(this, "f", window, cx);
+                assert_eq!(this.reader.as_ref().unwrap().fit, initial_fit);
+                press(this, "tab", window, cx);
+                assert_eq!(this.reader.as_ref().unwrap().fit, initial_fit.next());
+
+                // Ctrl+= zooms in and Ctrl+- zooms out using vim::key_token ("C-=" / "C--").
+                this.zoom_to(1.0, (400.0, 300.0), viewport_of(window), cx);
+                press(this, "ctrl-=", window, cx);
+                assert!(this.reader.as_ref().unwrap().zoom > 1.0);
+                let zoomed = this.reader.as_ref().unwrap().zoom;
+                press(this, "ctrl--", window, cx);
+                assert!(this.reader.as_ref().unwrap().zoom < zoomed);
+
+                // Left/Right arrows pan horizontally when zoomed in before turning pages.
+                this.zoom_to(3.0, (400.0, 300.0), viewport_of(window), cx);
+                this.reader.as_mut().unwrap().set_scroll((0.0, 0.0));
+                press(this, "right", window, cx);
+                assert_eq!(this.reader.as_ref().unwrap().page, 1);
+                assert!(this.reader.as_ref().unwrap().scroll_target.0 > 0.0);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_help_overlay_blocks_pointer_and_scroll_events_on_reader(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("help-overlay-occlusion");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, _cx| {
+                let book = Book {
+                    id: "ho1".into(),
+                    title: "Occlusion".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 2,
+                    opened: true,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                };
+                let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
+                reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 5];
+                reader.show_help = true;
+                this.reader = Some(reader);
+            });
+        });
+
+        cx.simulate_mouse_move(
+            gpui_kit::point(gpui_kit::px(700.), gpui_kit::px(400.)),
+            None,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_down(
+            gpui_kit::point(gpui_kit::px(700.), gpui_kit::px(400.)),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            gpui_kit::point(gpui_kit::px(700.), gpui_kit::px(400.)),
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(gpui_kit::px(400.), gpui_kit::px(400.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(-100.),
+                gpui_kit::px(0.),
+            )),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: Default::default(),
+        });
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, _cx| {
+                let r = this.reader.as_ref().unwrap();
+                assert!(r.show_help);
+                assert_eq!(
+                    r.page, 2,
+                    "help overlay must block clicks and wheel from turning pages"
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_closing_series_dialog_restores_root_focus(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext;
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (root, dirs) = test_dirs("dialog-focus-restore");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let host: Rc<RefCell<Option<gpui_kit::Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let book = Book {
+                    id: "df1".into(),
+                    title: "Focus Book".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 0,
+                    opened: false,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                };
+                this.library.add(book);
+                this.open_series_dialog(vec!["df1".into()], window, cx);
+                assert!(matches!(this.overlay, Some(Overlay::Series(_))));
+                this.close_overlay_window(window, cx);
+                assert!(this.overlay.is_none());
+                assert!(this.focus_handle.is_focused(window));
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::progress::Progress;
@@ -14,7 +15,7 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement,
-    ObjectFit, Pixels, SharedString, Styled, Window, div, img, px, relative,
+    ObjectFit, Pixels, SharedString, Styled, Window, div, img, px,
 };
 
 use crate::library::{Book, SortBy, SortDirection, ThumbnailSize};
@@ -22,6 +23,15 @@ use crate::ui::components::{stat_badge, with_alpha};
 use crate::ui::theme::UiColors;
 use yomu::selection::Selection;
 use yomu::util::natural_cmp;
+
+/// Non-interactive visual selection checkbox for library cards and rows.
+fn selection_checkbox(id: impl Into<ElementId>, checked: bool, indeterminate: bool) -> Checkbox {
+    Checkbox::new(id)
+        .small()
+        .checked(checked)
+        .indeterminate(indeterminate)
+        .tab_stop(false)
+}
 
 /// Returns a concise uppercase archive format or source label (e.g. "CBZ", "CBR", "ZIP", "DIR").
 pub fn book_format_label(book: &Book) -> &'static str {
@@ -224,7 +234,9 @@ pub fn directory_groups<'a>(books: impl IntoIterator<Item = &'a Book>) -> Vec<Li
             let (key_str, name) = match &group_key {
                 GroupKey::Series(series) => (
                     format!("series:{series}"),
-                    manual_series.unwrap().to_string(),
+                    manual_series
+                        .map(str::to_string)
+                        .unwrap_or_else(|| series.clone().into_owned()),
                 ),
                 GroupKey::Directory(parent) => {
                     let key = format!("directory:{}", parent.display());
@@ -386,11 +398,7 @@ pub fn render_book_card(
     let inner_radius = (radius - px(border_px)).max(px(0.));
     let progress = book.progress();
     let total = book.page_count;
-    let current = if book.opened {
-        book.current_page + 1
-    } else {
-        0
-    };
+    let current = book.display_page_number();
     let format_label = book_format_label(book);
 
     library_grid_card(
@@ -455,21 +463,11 @@ pub fn render_book_card(
             )
             // 2. Selection indicator (top-right of cover)
             .children(is_selected.then(|| {
-                div()
-                    .absolute()
-                    .top_2()
-                    .right_2()
-                    .size(px(20.))
-                    .rounded(px(4.))
-                    .bg(colors.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Check)
-                            .size(px(12.))
-                            .text_color(colors.accent_foreground),
-                    )
+                div().absolute().top_2().right_2().child(selection_checkbox(
+                    (ElementId::from("card-check"), book.id.as_str()),
+                    true,
+                    false,
+                ))
             }))
             // 3. Selection tint over cover
             .children(is_selected.then(|| {
@@ -502,18 +500,6 @@ pub fn render_book_card(
                                 .child(format!("{current}/{total}")),
                         ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(3.))
-                            .bg(with_alpha(colors.background, 0.5))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(progress.clamp(0.0, 1.0)))
-                                    .bg(colors.accent),
-                            ),
-                    )
             })),
     )
     .child(
@@ -540,7 +526,7 @@ pub fn render_book_card(
                         if let Some(series) = book.series.as_deref() {
                             format!("{series} · {total} pages")
                         } else if book.opened {
-                            format!("Ch. {current} of {total}")
+                            format!("Page {current} of {total}")
                         } else {
                             format!("{total} pages")
                         },
@@ -584,11 +570,7 @@ pub fn render_book_list_row(
     let row_height = crate::ui::components::list_row_height(thumb_size);
     let progress = book.progress();
     let total = book.page_count;
-    let current = if book.opened {
-        book.current_page + 1
-    } else {
-        0
-    };
+    let current = book.display_page_number();
     let display_title = book.title.clone();
 
     ListItem::new((ElementId::from("manga-item"), book.id.as_str()))
@@ -628,18 +610,11 @@ pub fn render_book_list_row(
                         .min_w_0()
                         .flex_1()
                         .children(is_selected.then(|| {
-                            div()
-                                .size(px(18.))
-                                .rounded(px(4.))
-                                .bg(colors.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(px(12.))
-                                        .text_color(colors.accent_foreground),
-                                )
+                            selection_checkbox(
+                                (ElementId::from("row-check"), book.id.as_str()),
+                                true,
+                                false,
+                            )
                         }))
                         .child(
                             div()
@@ -689,7 +664,7 @@ pub fn render_book_list_row(
                                         )
                                         .child(div().truncate().child(if book.opened {
                                             format!(
-                                                "Ch. {current} of {total} · {:.0}%",
+                                                "Page {current} of {total} · {:.0}%",
                                                 progress * 100.0
                                             )
                                         } else {
@@ -858,34 +833,16 @@ pub fn render_folder_card(
                     .gap_1p5()
                     .child(stat_badge(count, false, colors, radius))
                     .children(match selection_state {
-                        GroupSelectionState::FullySelected => Some(
-                            div()
-                                .size(px(20.))
-                                .rounded(px(4.))
-                                .bg(colors.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(px(12.))
-                                        .text_color(colors.accent_foreground),
-                                ),
-                        ),
-                        GroupSelectionState::PartiallySelected => Some(
-                            div()
-                                .size(px(20.))
-                                .rounded(px(4.))
-                                .bg(colors.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Minus)
-                                        .size(px(12.))
-                                        .text_color(colors.accent_foreground),
-                                ),
-                        ),
+                        GroupSelectionState::FullySelected => Some(selection_checkbox(
+                            (ElementId::from("folder-card-check"), group_key),
+                            true,
+                            false,
+                        )),
+                        GroupSelectionState::PartiallySelected => Some(selection_checkbox(
+                            (ElementId::from("folder-card-check"), group_key),
+                            false,
+                            true,
+                        )),
                         GroupSelectionState::Unselected => None,
                     }),
             ),
@@ -910,7 +867,10 @@ pub fn render_folder_card(
                     .text_xs()
                     .text_color(colors.muted)
                     .truncate()
-                    .child(format!("{count} volumes · Series")),
+                    .child(format!(
+                        "{count} {} · Series",
+                        if count == 1 { "volume" } else { "volumes" }
+                    )),
             ),
     )
     .into_any_element()
@@ -970,34 +930,16 @@ pub fn render_folder_list_row(
                         .min_w_0()
                         .flex_1()
                         .children(match selection_state {
-                            GroupSelectionState::FullySelected => Some(
-                                div()
-                                    .size(px(18.))
-                                    .rounded(px(4.))
-                                    .bg(colors.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Check)
-                                            .size(px(12.))
-                                            .text_color(colors.accent_foreground),
-                                    ),
-                            ),
-                            GroupSelectionState::PartiallySelected => Some(
-                                div()
-                                    .size(px(18.))
-                                    .rounded(px(4.))
-                                    .bg(colors.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Minus)
-                                            .size(px(12.))
-                                            .text_color(colors.accent_foreground),
-                                    ),
-                            ),
+                            GroupSelectionState::FullySelected => Some(selection_checkbox(
+                                (ElementId::from("folder-row-check"), group_key),
+                                true,
+                                false,
+                            )),
+                            GroupSelectionState::PartiallySelected => Some(selection_checkbox(
+                                (ElementId::from("folder-row-check"), group_key),
+                                false,
+                                true,
+                            )),
                             GroupSelectionState::Unselected => None,
                         })
                         .child(

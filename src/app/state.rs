@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -36,9 +36,17 @@ use crate::ui::theme::{
 #[cfg(not(test))]
 use crate::ui::theme::{custom_theme_fingerprint, custom_theme_metadata};
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CoverSizeState {
+    pub(crate) cached_bytes: Option<u64>,
+    pub(crate) seq: u64,
+    pub(crate) scanning: bool,
+    pub(crate) error: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SortedBooksCache {
-    pub(crate) save_seq: u64,
+    pub(crate) mutation_seq: u64,
     pub(crate) progress_seq: u64,
     pub(crate) books_len: usize,
     pub(crate) sort_by: SortBy,
@@ -49,7 +57,6 @@ pub(crate) struct SortedBooksCache {
 #[derive(Debug, Clone)]
 pub(crate) struct CurrentViewOrderCache {
     pub(crate) mutation_seq: u64,
-    pub(crate) save_seq: u64,
     pub(crate) progress_seq: u64,
     pub(crate) books_len: usize,
     pub(crate) search_query: String,
@@ -59,6 +66,32 @@ pub(crate) struct CurrentViewOrderCache {
     pub(crate) open_group: Option<String>,
     pub(crate) ids: Rc<[String]>,
     pub(crate) group_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CachedContinueRecent {
+    Book {
+        index: usize,
+    },
+    Group {
+        key: String,
+        name: String,
+        count: usize,
+        cover_id: String,
+        member_ids: std::sync::Arc<[String]>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContinueReadingViewCache {
+    pub(crate) mutation_seq: u64,
+    pub(crate) progress_seq: u64,
+    pub(crate) books_len: usize,
+    pub(crate) group_series: bool,
+    pub(crate) cols: usize,
+    pub(crate) hero_idx: Option<usize>,
+    pub(crate) queue_indices: Vec<usize>,
+    pub(crate) recent: Vec<CachedContinueRecent>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,14 +111,6 @@ pub const EDGE_EPS: f32 = 1.0;
 /// Mouse travel before a press counts as a drag instead of a click.
 pub const DRAG_THRESHOLD: f32 = 4.0;
 pub const HUD_SECS: u64 = 2;
-
-/// Clicks this soon after a menu or dialog closes are ignored, so double-clicking a menu item
-/// cannot also click the book underneath it.
-#[allow(dead_code)]
-pub const CLICK_GUARD: Duration = Duration::from_millis(300);
-/// Clicks that caught / stopped an active inertial scroll glide are suppressed from opening cards.
-#[allow(dead_code)]
-pub const SCROLL_CATCH_GUARD: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 pub enum Side {
@@ -113,7 +138,9 @@ pub struct Yomu {
     pub(crate) library: Library,
     pub(crate) colors: UiColors,
     pub(crate) custom_themes: HashMap<String, Rc<ThemeConfig>>,
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) custom_theme_path: PathBuf,
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) theme_status: Option<String>,
     pub(crate) reader: Option<Reader>,
     /// Images that are no longer shown. Their GPU textures are freed on the next render,
@@ -121,6 +148,7 @@ pub struct Yomu {
     pub(crate) garbage: Vec<Arc<RenderImage>>,
     pub(crate) cover_cache: Entity<crate::ui::cover_cache::BoundedCoverCache>,
     pub(crate) toast: Option<SharedString>,
+    pub(crate) pending_startup_toast: Option<SharedString>,
     pub(crate) toast_seq: u64,
     pub(crate) hud: Option<SharedString>,
     pub(crate) hud_seq: u64,
@@ -147,16 +175,19 @@ pub struct Yomu {
     pub(crate) search_input: Option<Entity<InputState>>,
     pub(crate) open_group: Option<String>,
     /// Which background appearance the window currently has (`None` before the first frame).
+    pub(crate) decode_admission: Arc<yomu::pagecache::DecodeAdmissionController>,
     pub(crate) applied_opaque: Option<bool>,
     pub(crate) library_scroll: VirtualListScrollHandle,
     pub(crate) group_scroll: VirtualListScrollHandle,
     pub(crate) continue_reading_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
     pub(crate) settings_scroll: ScrollHandle,
-    pub(crate) sidebar_scroll: ScrollHandle,
     pub(crate) reader_scroll_sync: Rc<Cell<Option<f32>>>,
     pub(crate) library_scroll_controller: ui::scroll::PlatformScrollController,
-    #[allow(dead_code)]
+    pub(crate) library_stillness_seq: u64,
+    pub(crate) reader_stillness_seq: u64,
+    pub(crate) reader_header_menu_mask: u8,
+    #[cfg(test)]
     pub(crate) library_pinch_accum: f32,
     pub(crate) cursor_pos: Option<(f32, f32)>,
     pub(crate) save_seq: u64,
@@ -171,6 +202,7 @@ pub struct Yomu {
     pub(crate) progress_write_lock: Arc<Mutex<()>>,
     pub(crate) progress_save_pending: bool,
     pub(crate) progress_save_pending_since: Option<Instant>,
+    pub(crate) save_error_notified: bool,
     pub(crate) is_quitting: bool,
     // Two-pane redesign fields:
     pub(crate) active_section: ui::sidebar::SidebarSection,
@@ -186,10 +218,13 @@ pub struct Yomu {
     pub(crate) details_cover_checked: Option<String>,
     pub(crate) details_cover_available: bool,
     pub(crate) details_cover_seq: u64,
+    pub(crate) cover_size: CoverSizeState,
     pub(crate) sorted_books_cache: RefCell<Option<SortedBooksCache>>,
     pub(crate) current_view_order_cache: RefCell<Option<CurrentViewOrderCache>>,
     pub(crate) continue_reading_count_cache: RefCell<Option<ContinueReadingCountCache>>,
+    pub(crate) continue_reading_view_cache: RefCell<Option<ContinueReadingViewCache>>,
     pub(crate) library_row_cache: RefCell<ui::library_view::LibraryRowCache>,
+    #[cfg(test)]
     pub(crate) last_context_menu_book: Option<String>,
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
 }
@@ -203,28 +238,66 @@ impl Yomu {
     pub fn with_dirs(dirs: DataDirs, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _ = yomu::pagecache::system_memory_budget();
         let dirs = Arc::new(dirs);
-        let (mut library, toast) = match Library::load(&dirs) {
+        let (mut library, lib_toast) = match Library::load_metadata(&dirs) {
             Ok(library) => (library, None),
-            Err(err) => (
-                Library::default(),
-                Some(SharedString::from(format!("{err:#}"))),
-            ),
+            Err(err) => (Library::default(), Some(format!("{err:#}"))),
         };
-        let progress = match yomu::progress::ProgressStore::load(&dirs) {
-            Ok(mut store) => {
-                if store.is_empty() {
-                    store.harvest_from_library(&library);
-                    let _ = store.save(&dirs);
+        let (progress, prog_toast) = match yomu::progress::ProgressStore::load_with_outcome(&dirs) {
+            yomu::progress::ProgressLoadOutcome::Loaded(store) => {
+                store.apply_to_library(&mut library);
+                (store, None)
+            }
+            yomu::progress::ProgressLoadOutcome::Missing => {
+                let mut store = yomu::progress::ProgressStore::new();
+                let mut migration_toast = None;
+                if store.harvest_from_library(&library) > 0
+                    && let Err(err) = store.save(&dirs)
+                {
+                    migration_toast = Some(format!("Failed to save migrated progress: {err:#}"));
                 }
                 store.apply_to_library(&mut library);
-                store
+                (store, migration_toast)
             }
-            Err(_) => {
-                let mut store = yomu::progress::ProgressStore::new();
-                store.harvest_from_library(&library);
-                let _ = store.save(&dirs);
-                store
+            yomu::progress::ProgressLoadOutcome::CorruptedRecovered { backup_path, .. } => {
+                library.reset_reading_progress();
+                let store = yomu::progress::ProgressStore::new();
+                let backup_name = backup_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("backup");
+                let msg = format!(
+                    "Reading progress was corrupted and backed up to “{backup_name}”. Reading progress has been reset."
+                );
+                (store, Some(msg))
             }
+            yomu::progress::ProgressLoadOutcome::CorruptedBackupFailed {
+                file_path,
+                backup_error,
+                ..
+            } => {
+                library.reset_reading_progress();
+                let store = yomu::progress::ProgressStore::new();
+                let file_name = file_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("progress.json");
+                let msg = format!(
+                    "Reading progress was corrupted and could not be backed up ({backup_error}). Original preserved at “{file_name}”. Reading progress has been reset."
+                );
+                (store, Some(msg))
+            }
+            yomu::progress::ProgressLoadOutcome::IoError(err) => {
+                library.reset_reading_progress();
+                let store = yomu::progress::ProgressStore::new();
+                let msg = format!("Failed to read reading progress: {err}");
+                (store, Some(msg))
+            }
+        };
+        let toast = match (lib_toast, prog_toast) {
+            (Some(l), Some(p)) => Some(SharedString::from(format!("{l}\n{p}"))),
+            (Some(l), None) => Some(SharedString::from(l)),
+            (None, Some(p)) => Some(SharedString::from(p)),
+            (None, None) => None,
         };
         let custom_theme_path = custom_theme_path(&dirs).unwrap_or_else(|error| {
             eprintln!("yomu: cannot determine custom theme path: {error:#}");
@@ -285,7 +358,7 @@ impl Yomu {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.deactivate_search(cx);
+                    this.deactivate_search_without_window(cx);
                 }
                 _ => {}
             },
@@ -301,11 +374,13 @@ impl Yomu {
             custom_theme_path,
             theme_status,
             reader: None,
+            decode_admission: Arc::new(yomu::pagecache::DecodeAdmissionController::for_system()),
             garbage: Vec::new(),
             cover_cache: crate::ui::cover_cache::BoundedCoverCache::new(
                 crate::ui::cover_cache::DEFAULT_COVER_CACHE_CAPACITY,
                 cx,
             ),
+            pending_startup_toast: toast.clone(),
             toast,
             toast_seq: 0,
             hud: None,
@@ -333,9 +408,12 @@ impl Yomu {
             continue_reading_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
-            sidebar_scroll: ScrollHandle::new(),
             reader_scroll_sync: Rc::new(Cell::new(None)),
             library_scroll_controller: ui::scroll::PlatformScrollController::new(),
+            library_stillness_seq: 0,
+            reader_stillness_seq: 0,
+            reader_header_menu_mask: 0,
+            #[cfg(test)]
             library_pinch_accum: 0.0,
             cursor_pos: None,
             save_seq: 0,
@@ -350,6 +428,7 @@ impl Yomu {
             progress_write_lock: Arc::new(Mutex::new(())),
             progress_save_pending: false,
             progress_save_pending_since: None,
+            save_error_notified: false,
             is_quitting: false,
             active_section: ui::sidebar::SidebarSection::ContinueReading,
             active_view: ui::sidebar::MainView::ContinueReading,
@@ -366,10 +445,13 @@ impl Yomu {
             details_cover_checked: None,
             details_cover_available: true,
             details_cover_seq: 0,
+            cover_size: CoverSizeState::default(),
             sorted_books_cache: RefCell::new(None),
             current_view_order_cache: RefCell::new(None),
             continue_reading_count_cache: RefCell::new(None),
+            continue_reading_view_cache: RefCell::new(None),
             library_row_cache: RefCell::new(ui::library_view::LibraryRowCache::default()),
+            #[cfg(test)]
             last_context_menu_book: None,
             window_handle: window.window_handle(),
         };
@@ -395,19 +477,6 @@ impl Yomu {
             return true;
         }
         self.library.settings().vim_mode
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn with_window<R>(
-        &self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Window, &mut gpui_kit::App) -> R,
-    ) -> Option<R> {
-        let mut result = None;
-        let _ = self.window_handle.update(cx, |_, window, cx| {
-            result = Some(f(window, cx));
-        });
-        result
     }
 
     /// Check cover availability on disk for the manga details inspector off the UI thread.
@@ -468,11 +537,18 @@ impl Yomu {
             return all_books.iter().collect();
         }
 
+        let mutation_seq = self.library.mutation_seq();
+        let effective_progress_seq = if matches!(sort_by, SortBy::LastRead | SortBy::Progress) {
+            self.progress_seq
+        } else {
+            0
+        };
+
         let mut cache = self.sorted_books_cache.borrow_mut();
         let needs_recompute = match cache.as_ref() {
             Some(c) => {
-                c.save_seq != self.save_seq
-                    || c.progress_seq != self.progress_seq
+                c.mutation_seq != mutation_seq
+                    || c.progress_seq != effective_progress_seq
                     || c.books_len != all_books.len()
                     || c.sort_by != sort_by
                     || c.sort_direction != sort_direction
@@ -480,19 +556,22 @@ impl Yomu {
             None => true,
         };
 
-        if needs_recompute {
+        let cached = if needs_recompute {
             let indices = sort_book_indices(all_books, sort_by, sort_direction);
-            *cache = Some(SortedBooksCache {
-                save_seq: self.save_seq,
-                progress_seq: self.progress_seq,
+            cache.insert(SortedBooksCache {
+                mutation_seq,
+                progress_seq: effective_progress_seq,
                 books_len: all_books.len(),
                 sort_by,
                 sort_direction,
                 indices,
-            });
-        }
+            })
+        } else if let Some(cached) = cache.as_ref() {
+            cached
+        } else {
+            return Vec::new();
+        };
 
-        let cached = cache.as_ref().unwrap();
         cached.indices.iter().map(|&idx| &all_books[idx]).collect()
     }
 
@@ -505,8 +584,18 @@ impl Yomu {
         cx.notify();
     }
 
-    pub fn deactivate_search(&mut self, cx: &mut Context<Self>) {
+    pub fn deactivate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_active = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn deactivate_search_without_window(&mut self, cx: &mut Context<Self>) {
+        self.search_active = false;
+        let focus = self.focus_handle.clone();
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            window.focus(&focus, cx);
+        });
         cx.notify();
     }
 
@@ -609,22 +698,12 @@ impl Yomu {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if self.nav_history_idx + 1 < self.nav_history.len() {
             self.nav_history_idx += 1;
             let dest = self.nav_history[self.nav_history_idx].clone();
             self.apply_destination(&dest, cx);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn current_view_title(&self) -> &'static str {
-        match &self.active_view {
-            ui::sidebar::MainView::ContinueReading => "Continue Reading",
-            ui::sidebar::MainView::AllManga => "All Manga",
-            ui::sidebar::MainView::Details(_) => "Manga Details",
-            ui::sidebar::MainView::Settings => "Settings",
         }
     }
 
@@ -644,7 +723,7 @@ impl Yomu {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(1500))
+                    .timer(std::time::Duration::from_millis(1500))
                     .await;
 
                 let check_path = path.clone();
@@ -661,7 +740,7 @@ impl Yomu {
                 // Noctalia may replace the file atomically; debounce until the new contents
                 // remain stable so a partial write is never applied.
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(std::time::Duration::from_millis(200))
                     .await;
 
                 let check_path = path.clone();
@@ -693,6 +772,54 @@ impl Yomu {
                 last_hash = next_hash;
                 last_meta = stable_meta;
             }
+        })
+        .detach();
+    }
+
+    pub fn decode_admission(&self) -> &Arc<yomu::pagecache::DecodeAdmissionController> {
+        &self.decode_admission
+    }
+
+    pub(crate) fn invalidate_cover_cache_size(&mut self) {
+        self.cover_size.seq = self.cover_size.seq.wrapping_add(1);
+        self.cover_size.cached_bytes = None;
+        self.cover_size.scanning = false;
+        self.cover_size.error = false;
+    }
+
+    pub(crate) fn refresh_cover_cache_size(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting || self.cover_size.scanning {
+            return;
+        }
+        self.cover_size.seq = self.cover_size.seq.wrapping_add(1);
+        self.cover_size.scanning = true;
+        self.cover_size.error = false;
+        let seq = self.cover_size.seq;
+        let dirs = Arc::clone(&self.dirs);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { dirs.try_cache_size_bytes() })
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.cover_size.seq == seq && !this.is_quitting {
+                        this.cover_size.scanning = false;
+                        match result {
+                            Ok(bytes) => {
+                                this.cover_size.cached_bytes = Some(bytes);
+                                this.cover_size.error = false;
+                            }
+                            Err(err) => {
+                                eprintln!("yomu: failed to calculate cover cache size: {err:#}");
+                                this.cover_size.cached_bytes = None;
+                                this.cover_size.error = true;
+                            }
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
         })
         .detach();
     }
