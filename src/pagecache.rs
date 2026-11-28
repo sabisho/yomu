@@ -13,7 +13,8 @@ pub const PREFETCH_BEHIND: usize = 3;
 pub const KEEP_BEHIND: usize = 4;
 pub const KEEP_AHEAD: usize = PREFETCH_AHEAD;
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Upper bound on decoded page memory (BGRA bytes) held at once (1 GiB default).
 pub const BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
@@ -23,6 +24,374 @@ pub const MIN_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum upper bound for the adaptive memory budget on large workstations (3 GiB).
 pub const MAX_BUDGET_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Maximum pixel count permitted by the imaging pipeline before rejecting (decompression bomb guard).
+pub const MAX_SAFE_PIXELS: u64 = 120_000_000;
+
+/// Maximum safe memory bound permitted for a single oversized decoded page (480 MiB).
+pub const MAX_SAFE_PAGE_DECODE_BYTES: u64 = 480 * 1024 * 1024;
+
+/// Default conservative compressed buffer estimate before archive read has occurred (8 MiB).
+pub const DEFAULT_COMPRESSED_BUFFER_ESTIMATE: u64 = 8 * 1024 * 1024;
+
+/// Fallback pixel memory reservation for pages whose dimensions have not yet been probed (56 MiB).
+pub const UNPROBED_PIXEL_ESTIMATE_BYTES: u64 = 56 * 1024 * 1024;
+
+/// Fallback total memory reservation for pages whose dimensions and compressed bytes are unprobed (64 MiB).
+pub const UNPROBED_PAGE_RESERVATION_BYTES: u64 =
+    DEFAULT_COMPRESSED_BUFFER_ESTIMATE + UNPROBED_PIXEL_ESTIMATE_BYTES;
+
+/// Default maximum number of concurrent in-flight page decode tasks (active + prefetch).
+pub const DEFAULT_MAX_DECODE_CONCURRENCY: usize = 8;
+
+/// Default maximum number of concurrent active (visible) page decode tasks (dual spread = 2).
+pub const DEFAULT_MAX_ACTIVE_CONCURRENCY: usize = 2;
+
+/// Conservative estimation of peak transient memory required to read, decode, and resize a page.
+///
+/// Accounts for:
+/// 1. Archive compressed input stream buffer (actual `compressed_bytes` if known, or 8 MiB default)
+/// 2. Raw unscaled BGRA pixels in decoder working memory (4 bytes/pixel)
+/// 3. Scaled destination buffer for the target display tier (`nw * nh * 4`)
+/// 4. Intermediate scratch memory for separable convolution filters (`w * nh * 4`)
+/// 5. 15% safety margin for runtime heap allocator overhead
+pub fn estimate_decode_bytes(
+    orig: Option<(u32, u32)>,
+    tier: u32,
+    compressed_bytes: Option<u64>,
+) -> u64 {
+    let compressed_buffer = compressed_bytes.unwrap_or(DEFAULT_COMPRESSED_BUFFER_ESTIMATE);
+
+    let Some((w, h)) = orig else {
+        return compressed_buffer.saturating_add(UNPROBED_PIXEL_ESTIMATE_BYTES);
+    };
+
+    if w == 0 || h == 0 {
+        return compressed_buffer.saturating_add(UNPROBED_PIXEL_ESTIMATE_BYTES);
+    }
+
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_SAFE_PIXELS {
+        return compressed_buffer.saturating_add(MAX_SAFE_PAGE_DECODE_BYTES);
+    }
+
+    let raw_bytes = pixels.saturating_mul(4);
+
+    let scale = (tier as f32 / w as f32).min(tier as f32 / h as f32);
+    let (nw, nh) = if scale < 1.0 {
+        (
+            ((w as f32 * scale).round() as u64).max(1),
+            ((h as f32 * scale).round() as u64).max(1),
+        )
+    } else {
+        (u64::from(w), u64::from(h))
+    };
+    let scaled_bytes = nw.saturating_mul(nh).saturating_mul(4);
+
+    let intermediate_scratch = if scale < 1.0 {
+        (u64::from(w)).saturating_mul(nh).saturating_mul(4)
+    } else {
+        0
+    };
+
+    let total = compressed_buffer
+        .saturating_add(raw_bytes)
+        .saturating_add(scaled_bytes)
+        .saturating_add(intermediate_scratch);
+
+    total.saturating_mul(115) / 100
+}
+
+/// Tracks and bounds active in-flight image decoding reservations.
+///
+/// Prevents concurrent background decoders from exceeding the available host memory
+/// budget during rapid prefetching or when decoding high-resolution scans.
+#[derive(Debug)]
+pub struct DecodeAdmissionController {
+    budget: u64,
+    active_bytes: AtomicU64,
+    active_total_count: AtomicUsize,
+    active_visible_count: AtomicUsize,
+    max_total_concurrency: usize,
+    max_active_concurrency: usize,
+}
+
+impl DecodeAdmissionController {
+    /// Create an admission controller scaled to the host system memory budget.
+    pub fn for_system() -> Self {
+        let total_budget = system_memory_budget();
+        // Allocate 50% of the adaptive budget for in-flight decodes, reserving the other 50% for completed textures
+        let inflight_budget = (total_budget / 2).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
+        Self::with_budget(inflight_budget, DEFAULT_MAX_DECODE_CONCURRENCY)
+    }
+
+    /// Create an admission controller with an explicit byte budget and concurrency cap (for testing).
+    pub fn with_budget(budget: u64, max_total_concurrency: usize) -> Self {
+        Self::with_budget_and_active_cap(
+            budget,
+            max_total_concurrency,
+            DEFAULT_MAX_ACTIVE_CONCURRENCY,
+        )
+    }
+
+    /// Create an admission controller with explicit budget, total concurrency cap, and active concurrency cap.
+    pub fn with_budget_and_active_cap(
+        budget: u64,
+        max_total_concurrency: usize,
+        max_active_concurrency: usize,
+    ) -> Self {
+        Self {
+            budget,
+            active_bytes: AtomicU64::new(0),
+            active_total_count: AtomicUsize::new(0),
+            active_visible_count: AtomicUsize::new(0),
+            max_total_concurrency,
+            max_active_concurrency,
+        }
+    }
+
+    /// Attempt to acquire a reservation for opportunistic prefetching.
+    ///
+    /// Prefetch is admitted only when:
+    /// 1. Total active task count < max_total_concurrency
+    /// 2. Total active bytes + estimated <= prefetch_budget_cap (75% of budget), reserving headroom for visible pages.
+    pub fn try_admit_prefetch(self: &Arc<Self>, estimated_bytes: u64) -> Option<DecodeReservation> {
+        let prefetch_cap = (self.budget * 3) / 4;
+        let mut current = self.active_bytes.load(Ordering::Acquire);
+        loop {
+            let new_total = current.saturating_add(estimated_bytes);
+            if new_total > prefetch_cap {
+                return None;
+            }
+            match self.active_bytes.compare_exchange_weak(
+                current,
+                new_total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+
+        let mut total_count = self.active_total_count.load(Ordering::Acquire);
+        loop {
+            if total_count >= self.max_total_concurrency {
+                self.active_bytes
+                    .fetch_sub(estimated_bytes, Ordering::AcqRel);
+                return None;
+            }
+            match self.active_total_count.compare_exchange_weak(
+                total_count,
+                total_count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(DecodeReservation {
+                        admission: Arc::clone(self),
+                        reserved_bytes: estimated_bytes,
+                        is_active_visible: false,
+                    });
+                }
+                Err(actual) => total_count = actual,
+            }
+        }
+    }
+
+    /// Attempt to acquire admission for an actively visible page.
+    ///
+    /// Active admission guarantees visible-page priority over prefetch while strictly
+    /// bounding concurrent active decode tasks and preventing rapid scrubbing accumulation:
+    ///
+    /// 1. Active concurrency is capped at `max_active_concurrency` (default 2 for dual spreads).
+    ///    If 2 active tasks are already in flight, new active requests are rejected until
+    ///    one finishes or bails out, preventing scrubbing from spawning unbounded workers.
+    /// 2. Total active bytes are bounded to `budget`. If `active_bytes + estimated <= budget`,
+    ///    admission is granted immediately.
+    /// 3. Oversized page exception: If no other tasks are currently running (`total_count == 0`),
+    ///    a single oversized active page is admitted up to `MAX_SAFE_PAGE_DECODE_BYTES` (480 MiB),
+    ///    ensuring large pages can always be viewed without starvation or deadlock.
+    pub fn try_admit_active(self: &Arc<Self>, estimated_bytes: u64) -> Option<DecodeReservation> {
+        let mut active_count = self.active_visible_count.load(Ordering::Acquire);
+        loop {
+            if active_count >= self.max_active_concurrency {
+                return None;
+            }
+            match self.active_visible_count.compare_exchange_weak(
+                active_count,
+                active_count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => active_count = actual,
+            }
+        }
+
+        let mut total_count = self.active_total_count.load(Ordering::Acquire);
+        loop {
+            if total_count >= self.max_total_concurrency {
+                self.active_visible_count.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            match self.active_total_count.compare_exchange_weak(
+                total_count,
+                total_count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => total_count = actual,
+            }
+        }
+
+        let mut current_bytes = self.active_bytes.load(Ordering::Acquire);
+        loop {
+            let new_total = current_bytes.saturating_add(estimated_bytes);
+            let allowed = if new_total <= self.budget {
+                true
+            } else {
+                total_count == 0
+                    && current_bytes == 0
+                    && self.active_total_count.load(Ordering::Acquire) == 1
+                    && estimated_bytes <= MAX_SAFE_PAGE_DECODE_BYTES
+            };
+
+            if !allowed {
+                self.active_visible_count.fetch_sub(1, Ordering::AcqRel);
+                self.active_total_count.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+
+            match self.active_bytes.compare_exchange_weak(
+                current_bytes,
+                new_total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(DecodeReservation {
+                        admission: Arc::clone(self),
+                        reserved_bytes: estimated_bytes,
+                        is_active_visible: true,
+                    });
+                }
+                Err(actual) => current_bytes = actual,
+            }
+        }
+    }
+
+    /// Attempt to acquire a reservation for opportunistic prefetching (compatibility alias).
+    pub fn try_admit(self: &Arc<Self>, estimated_bytes: u64) -> Option<DecodeReservation> {
+        self.try_admit_prefetch(estimated_bytes)
+    }
+
+    /// Total reservation budget in bytes.
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Current active reserved bytes in flight across all decoders.
+    pub fn active_bytes(&self) -> u64 {
+        self.active_bytes.load(Ordering::Acquire)
+    }
+
+    /// Current number of active decode tasks (active visible + prefetch).
+    pub fn active_count(&self) -> usize {
+        self.active_total_count.load(Ordering::Acquire)
+    }
+
+    /// Current number of active visible page decode tasks.
+    pub fn active_visible_count(&self) -> usize {
+        self.active_visible_count.load(Ordering::Acquire)
+    }
+
+    /// Available unreserved budget in bytes.
+    pub fn available_bytes(&self) -> u64 {
+        self.budget.saturating_sub(self.active_bytes())
+    }
+}
+
+/// RAII reservation guard for in-flight image decoding memory.
+///
+/// Automatically releases its reserved memory and decrements the active task count
+/// on drop across every terminal path (success, failure, cancellation, panic, or stale completion).
+#[derive(Debug)]
+pub struct DecodeReservation {
+    admission: Arc<DecodeAdmissionController>,
+    reserved_bytes: u64,
+    is_active_visible: bool,
+}
+
+impl DecodeReservation {
+    /// The currently reserved byte count.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Whether this reservation was issued for an active visible page.
+    pub fn is_active_visible(&self) -> bool {
+        self.is_active_visible
+    }
+
+    /// Adjust the reservation once exact dimensions or compressed byte count are known.
+    ///
+    /// Returns `true` if the adjustment succeeded within budget invariants, or `false` if
+    /// increasing the reservation would exceed the allowed budget (leaving the reservation unchanged).
+    pub fn adjust(&mut self, new_bytes: u64) -> bool {
+        if new_bytes > self.reserved_bytes {
+            let diff = new_bytes - self.reserved_bytes;
+            let mut current = self.admission.active_bytes.load(Ordering::Acquire);
+            loop {
+                let new_total = current.saturating_add(diff);
+                let allowed = if new_total <= self.admission.budget {
+                    true
+                } else {
+                    self.is_active_visible
+                        && current == self.reserved_bytes
+                        && self.admission.active_total_count.load(Ordering::Acquire) == 1
+                        && new_bytes <= MAX_SAFE_PAGE_DECODE_BYTES
+                };
+                if !allowed {
+                    return false;
+                }
+                match self.admission.active_bytes.compare_exchange_weak(
+                    current,
+                    new_total,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        } else if new_bytes < self.reserved_bytes {
+            let diff = self.reserved_bytes - new_bytes;
+            self.admission
+                .active_bytes
+                .fetch_sub(diff, Ordering::AcqRel);
+        }
+        self.reserved_bytes = new_bytes;
+        true
+    }
+}
+
+impl Drop for DecodeReservation {
+    fn drop(&mut self) {
+        self.admission
+            .active_bytes
+            .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        self.admission
+            .active_total_count
+            .fetch_sub(1, Ordering::AcqRel);
+        if self.is_active_visible {
+            self.admission
+                .active_visible_count
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
 
 static CACHED_MEMORY_BUDGET: OnceLock<u64> = OnceLock::new();
 
@@ -87,7 +456,7 @@ pub fn prefetch_order(current: usize, total: usize) -> Vec<usize> {
 /// Which cached pages to drop: everything outside the keep window, then (if still over `budget`)
 /// the pages furthest from `current`. The current page is never dropped.
 pub fn plan_eviction(entries: &[Entry], current: usize, budget: u64) -> Vec<usize> {
-    let keep = current.saturating_sub(KEEP_BEHIND)..=current + KEEP_AHEAD;
+    let keep = current.saturating_sub(KEEP_BEHIND)..=current.saturating_add(KEEP_AHEAD);
     plan_eviction_with_keep(entries, current, budget, &keep)
 }
 
@@ -267,5 +636,189 @@ mod tests {
         let b2 = system_memory_budget();
         assert_eq!(b1, b2);
         assert!((MIN_BUDGET_BYTES..=MAX_BUDGET_BYTES).contains(&b1));
+    }
+
+    #[test]
+    fn test_decode_admission_budget_and_reservation_lifecycle() {
+        let budget = 100 * 1024 * 1024; // 100 MiB
+        let controller = Arc::new(DecodeAdmissionController::with_budget_and_active_cap(
+            budget, 4, 2,
+        ));
+
+        assert_eq!(controller.active_bytes(), 0);
+        assert_eq!(controller.active_count(), 0);
+        assert_eq!(controller.active_visible_count(), 0);
+        assert_eq!(controller.available_bytes(), budget);
+
+        // Prefetch is capped at 75% of budget (75 MiB).
+        // Admit first prefetch request (40 MiB)
+        let res1 = controller
+            .try_admit_prefetch(40 * 1024 * 1024)
+            .expect("must admit 40 MiB prefetch");
+        assert_eq!(controller.active_bytes(), 40 * 1024 * 1024);
+        assert_eq!(controller.active_count(), 1);
+        assert_eq!(controller.active_visible_count(), 0);
+
+        // Second prefetch for 40 MiB would reach 80 MiB > 75 MiB cap -> rejected
+        assert!(controller.try_admit_prefetch(40 * 1024 * 1024).is_none());
+
+        // Second prefetch for 30 MiB reaches 70 MiB <= 75 MiB cap -> admitted
+        let mut res2 = controller
+            .try_admit_prefetch(30 * 1024 * 1024)
+            .expect("must admit 30 MiB prefetch");
+        assert_eq!(controller.active_bytes(), 70 * 1024 * 1024);
+        assert_eq!(controller.active_count(), 2);
+
+        // Active visible page can use the reserved 25% headroom up to 100% budget.
+        // Admit active visible page for 25 MiB (70 + 25 = 95 <= 100 MiB)
+        let active1 = controller
+            .try_admit_active(25 * 1024 * 1024)
+            .expect("must admit 25 MiB active visible");
+        assert_eq!(controller.active_bytes(), 95 * 1024 * 1024);
+        assert_eq!(controller.active_count(), 3);
+        assert_eq!(controller.active_visible_count(), 1);
+
+        // Active visible page exceeding remaining 5 MiB is rejected (not allowed to exceed budget)
+        assert!(controller.try_admit_active(10 * 1024 * 1024).is_none());
+
+        // Adjust res2 down to 10 MiB (active_bytes becomes 75 MiB)
+        res2.adjust(10 * 1024 * 1024);
+        assert_eq!(controller.active_bytes(), 75 * 1024 * 1024);
+
+        // Second active visible page for 20 MiB fits (75 + 20 = 95 <= 100 MiB)
+        let active2 = controller
+            .try_admit_active(20 * 1024 * 1024)
+            .expect("must admit second active visible");
+        assert_eq!(controller.active_bytes(), 95 * 1024 * 1024);
+        assert_eq!(controller.active_count(), 4);
+        assert_eq!(controller.active_visible_count(), 2);
+
+        // Third active visible page is rejected because max_active_concurrency is 2
+        assert!(controller.try_admit_active(1).is_none());
+
+        // Drops release reservations cleanly across counts and bytes
+        drop(res1);
+        drop(res2);
+        assert_eq!(controller.active_bytes(), 45 * 1024 * 1024);
+        assert_eq!(controller.active_count(), 2);
+        assert_eq!(controller.active_visible_count(), 2);
+
+        drop(active1);
+        drop(active2);
+        assert_eq!(controller.active_bytes(), 0);
+        assert_eq!(controller.active_count(), 0);
+        assert_eq!(controller.active_visible_count(), 0);
+        assert_eq!(controller.available_bytes(), budget);
+    }
+
+    #[test]
+    fn test_estimate_decode_bytes() {
+        // Fallback for unprobed without compressed byte info returns UNPROBED_PAGE_RESERVATION_BYTES (64 MiB)
+        assert_eq!(
+            estimate_decode_bytes(None, 1920, None),
+            UNPROBED_PAGE_RESERVATION_BYTES
+        );
+
+        // Unprobed with explicit 20 MiB compressed bytes read from archive (20 MiB + 56 MiB = 76 MiB)
+        let compressed = 20 * 1024 * 1024;
+        assert_eq!(
+            estimate_decode_bytes(None, 1920, Some(compressed)),
+            compressed + UNPROBED_PIXEL_ESTIMATE_BYTES
+        );
+
+        // 2000x3000 image scaled down to tier 1920 with 4 MiB compressed buffer
+        let estimate = estimate_decode_bytes(Some((2000, 3000)), 1920, Some(4 * 1024 * 1024));
+        assert!(estimate > 0);
+        assert!(estimate < 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_oversized_active_page_admission_and_concurrent_budget_safety() {
+        let budget = 100 * 1024 * 1024; // 100 MiB
+        let oversized = 200 * 1024 * 1024; // 200 MiB (> budget, <= MAX_SAFE_PAGE_DECODE_BYTES)
+        let controller = Arc::new(DecodeAdmissionController::with_budget_and_active_cap(
+            budget, 8, 4,
+        ));
+
+        // 1. Oversized active page is admitted when idle.
+        let res = controller
+            .try_admit_active(oversized)
+            .expect("oversized active page must be admitted when idle");
+        assert_eq!(controller.active_bytes(), oversized);
+        // While oversized page is active, prefetch and additional active requests must be rejected.
+        assert!(controller.try_admit_prefetch(1024).is_none());
+        assert!(controller.try_admit_active(1024).is_none());
+        drop(res);
+        assert_eq!(controller.active_bytes(), 0);
+
+        // 2. High-contention concurrent stress: active_bytes must never exceed budget
+        //    when combined with other tasks, and never exceed MAX_SAFE_PAGE_DECODE_BYTES.
+        let max_observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let ctrl = Arc::clone(&controller);
+            let max_obs = Arc::clone(&max_observed);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..500 {
+                    let r = if (t + i) % 3 == 0 {
+                        ctrl.try_admit_active(oversized)
+                    } else if (t + i) % 3 == 1 {
+                        ctrl.try_admit_active(30 * 1024 * 1024)
+                    } else {
+                        ctrl.try_admit_prefetch(25 * 1024 * 1024)
+                    };
+                    if let Some(guard) = r {
+                        let cur = ctrl.active_bytes();
+                        assert!(
+                            cur <= oversized,
+                            "active_bytes ({cur}) exceeded single oversized limit ({oversized}); concurrent task bypassed budget"
+                        );
+                        max_obs.fetch_max(cur, Ordering::Relaxed);
+                        std::thread::yield_now();
+                        drop(guard);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(controller.active_bytes(), 0);
+        assert_eq!(controller.active_count(), 0);
+        assert_eq!(controller.active_visible_count(), 0);
+    }
+
+    #[test]
+    fn reservation_adjust_enforces_budget_and_eviction_avoids_overflow() {
+        let controller = Arc::new(DecodeAdmissionController::with_budget_and_active_cap(
+            100 * 1024 * 1024,
+            4,
+            2,
+        ));
+        let mut r1 = controller.try_admit_prefetch(40 * 1024 * 1024).unwrap();
+        let r2 = controller.try_admit_active(40 * 1024 * 1024).unwrap();
+        assert_eq!(controller.active_bytes(), 80 * 1024 * 1024);
+
+        // Increasing r1 beyond remaining budget must be rejected without mutating active_bytes.
+        assert!(!r1.adjust(70 * 1024 * 1024));
+        assert_eq!(r1.reserved_bytes(), 40 * 1024 * 1024);
+        assert_eq!(controller.active_bytes(), 80 * 1024 * 1024);
+
+        // Increasing r1 within remaining budget succeeds.
+        assert!(r1.adjust(55 * 1024 * 1024));
+        assert_eq!(r1.reserved_bytes(), 55 * 1024 * 1024);
+        assert_eq!(controller.active_bytes(), 95 * 1024 * 1024);
+
+        drop(r1);
+        drop(r2);
+        assert_eq!(controller.active_bytes(), 0);
+
+        // Eviction near usize::MAX must not overflow.
+        let entries = vec![Entry {
+            index: 0,
+            bytes: 1024,
+        }];
+        let evict = plan_eviction(&entries, usize::MAX, 1024);
+        assert_eq!(evict, vec![0]);
     }
 }

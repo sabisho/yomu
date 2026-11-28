@@ -5,7 +5,7 @@
 Yomu is structured into three clean architectural tiers:
 
 1. **Core Domain Layer (`src/lib.rs` / `yomu` crate):** GUI-independent Rust (`#![forbid(unsafe_code)]`), decoupled from GPUI, windowing, and presentation frameworks. Combines pure algorithms (geometry calculations, cache eviction planning, Vim grammar parsing, search filtering, selection state machines) with filesystem and persistence operations (archive enumeration, SIMD image decoding and scaling, atomic JSON persistence). Fully testable without a window or graphics compositor.
-2. **UI Presentation Layer (`src/ui/`):** Built on GPUI Kit 0.9.0 (`gpui-fast = 0.1.13` runtime via feature `gpui-fast`). Encapsulates views, components, dialogs, theme loading, and platform-adaptive momentum scrolling adapters (`ui::scroll`).
+2. **UI Presentation Layer (`src/ui/`):** Built on GPUI Kit 0.11.0 (`gpui-fast = 0.1.19` runtime via feature `gpui-fast`). Encapsulates views, components, dialogs, theme loading, reader state (`ui::reader_state`), and platform-adaptive momentum scrolling adapters (`ui::scroll`).
 3. **Application Orchestration (`src/app/` & `src/main.rs`):** Manages the application window lifecycle, top-level state routing, input dispatch, background decode task scheduling, GPU texture garbage collection, and debounced persistence.
 
 ```text
@@ -16,7 +16,9 @@ GPUI Kit Window / Yomu Application (src/main.rs / src/app/)
   │    ├─ Keybindings (`src/app/keybindings.rs`) ── keyboard event routing, Vim tokens, action execution
   │    ├─ Persistence (`src/app/persistence.rs`) ── debounced autosave, atomic writes, background flush coordination
   │    ├─ Actions & Menus (`src/app/actions.rs`) ── context menus, action dispatch, confirmations, removal workflows
-  │    ├─ View Adapters (`src/app/views/`) ── shell, library, continue reading, collections, history, details, settings
+  │    ├─ Import (`src/app/import.rs`) ── background import pipeline, thumbnail cache clearing, data reset
+  │    ├─ Theme Controller (`src/app/theme_controller.rs`) ── theme, appearance, border, and corner-rounding orchestration
+  │    ├─ View Adapters (`src/app/views/`) ── shell, library, continue reading, details, settings
   │    ├─ Desktop (`src/app/desktop.rs`) ── desktop entry generation, icon installation, XDG integration
   │    └─ Main (`src/main.rs`) ── entry point, window setup, and event dispatch
   ├─ Presentation Shell (`src/ui/`)
@@ -25,13 +27,12 @@ GPUI Kit Window / Yomu Application (src/main.rs / src/app/)
   │    ├─ Library View (src/ui/library_view.rs) ── cards, folders, list rows
   │    ├─ Continue Reading (src/ui/continue_reading.rs) ── hero banner & queue
   │    ├─ Manga Details (src/ui/details.rs) ── metadata matrix & synopsis
-  │    ├─ Collections (src/ui/collections_view.rs) ── smart & custom folders
-  │    ├─ History (src/ui/history_view.rs) ── in-progress & completed manga
+  │    ├─ Cover Cache (src/ui/cover_cache.rs) ── bounded 256-entry LRU cover texture cache
   │    ├─ Settings (src/ui/settings_view.rs) ── 6-tab split-pane preferences
   │    ├─ Overlays (src/ui/overlays.rs) ── dialogs, menus, help
   │    ├─ Reader (src/ui/reader.rs) ── edge-to-edge canvas with autohiding HUD
   │    └─ Momentum Controller (src/ui/scroll.rs) ── platform momentum adapter
-  ├─ Core Library (src/library.rs) ── JSON persistence & XDG data management
+  ├─ Core Library (src/library.rs, src/progress.rs) ── JSON persistence, progress sidecar & XDG data management
   └─ Background Executors ── multithreaded decode, resize, and import pipeline
 ```
 
@@ -46,7 +47,7 @@ GPUI Kit Window / Yomu Application (src/main.rs / src/app/)
 | `archive.rs` | Enumerate and read CBZ/CBR/ZIP/RAR pages and image folders | Natural-sorts entries; filters hidden/system files; enforces bounded allocation caps against archive bombs. Never mutates source archives on disk. |
 | `imaging.rs` | Decode supported image formats (JPEG, PNG, WebP, GIF), SIMD scaling, JPEG cover generation | Strictly decoupled from GPUI. Pixel buffers are BGRA for GPUI textures. Large images decode and scale off the UI thread via `zune-jpeg` and `fast_image_resize`. |
 | `library.rs` | Book models, reading progress, marks, user settings, JSON persistence, and import pipeline | Format version 3. Backwards-compatible and lenient with missing fields. Deleting books or collections never deletes original comic files. |
-| `collections.rs` | Smart categories (Favorites, Reading, Want to Read, Completed) and custom user collections | Grouping metadata only; decoupled from book archive storage. |
+| `progress.rs` | Dedicated reading-progress sidecar (`progress.json`, v1) | Decouples frequent page-turn/opened/last-read writes from `library.json` with monotonic dirty tracking and atomic writes. |
 | `layout.rs` | Fit modes (Page, Width, Height, Original), zoom calculation, viewport geometry, decode tiers, dual-page spreads, and mixed-source SpreadPlan | Pure math. Page indices are strictly zero-based and ordered in reading sequence regardless of RTL display travel. Spread plans precalculate single-image vs two-image spreads with zero per-frame allocation. |
 | `motion.rs` | Frame-time scroll easing, page-turn transitions, reduced-motion detection | Driven by delta time ($dt$), not frame counts. Pure analytical decay; zero UI dependencies. |
 | `pagecache.rs` | Prefetch order and texture eviction planning | Pure policy. Preserves current page texture even if it exceeds budget. Adaptive decoded image budget: defaults to 1.0 GiB (`BUDGET_BYTES`) and scales between 512 MiB and 3.0 GiB based on 1/8th of detected host RAM. Static metrics cached to prevent UI-thread I/O. |
@@ -66,11 +67,11 @@ GPUI Kit Window / Yomu Application (src/main.rs / src/app/)
 | `library_view.rs` | Book cards, folder cards, and list rows | Responsive card sizing from `ThumbnailSize`. Selection highlights, hover states, and drag/click handling. |
 | `continue_reading.rs`| Continue reading dashboard | Hero featured manga banner, Up Next queue column, and Recently Added responsive cover grid. |
 | `details.rs` | Dedicated manga inspector screen | High-resolution cover, romaji/native titles, expandable synopsis, underline tabs, and 4x2 metadata matrix. |
-| `collections_view.rs`| Smart and custom collections screen | 2x2 smart collection cards with accent icons; custom collection folder grid with management menus. |
-| `history_view.rs` | Reading history screen | Chronological reading log of in-progress and completed books with progress bars and quick navigation. |
+| `cover_cache.rs` | Bounded LRU cover image cache (`BoundedCoverCache`) | Implements `gpui_kit::ImageCache` with a 256-entry capacity cap and explicit `cx.drop_image()` eviction. |
 | `settings_view.rs` | Split-pane macOS preferences | 6 dedicated categories (General, Appearance, Reader, Library, Shortcuts, Advanced) with native GPUI Kit switches, dropdowns, and tables. |
 | `overlays.rs` | Modal dialogs, menus, help | Consolidated modal layer. Uses native GPUI Kit components; shortcuts modal. |
-| `reader.rs` | Reader viewport state, continuous strip, and visual presentation | Edge-to-edge canvas with decoded page layers (`page_layer`); autohiding header with fit mode and window controls (`reader_header`); lateral turn chevrons (`lateral_turners`); and continuous vertical scrollbar integration (`ReaderScrollHandle`). |
+| `reader.rs` | Reader visual presentation | Edge-to-edge canvas with decoded page layers (`page_layer`); autohiding header with fit mode and window controls (`reader_header`); lateral turn chevrons (`lateral_turners`); and continuous vertical scrollbar integration (`ReaderScrollHandle`). |
+| `reader_state.rs` | Reader runtime state & continuous layout cache | Holds `Reader`, `ContinuousLayoutCache`, and `CachedPageCounter` separated cleanly from presentation rendering. |
 | `components.rs` | Shared atomic visual primitives | Window controls, responsive grid math, status badges, and genre tags. |
 | `theme.rs` | Theme management and TOML loader | Bridges GPUI Kit themes and custom `themes.toml` files with automatic content-fingerprint reloading. |
 
@@ -78,12 +79,14 @@ GPUI Kit Window / Yomu Application (src/main.rs / src/app/)
 
 | Module | Responsibility | Invariants & Boundaries |
 |---|---|---|
-| `state.rs` | Root application state (`struct Yomu`), navigation history, and lifecycle initialization | Holds `pub(crate)` fields for `Yomu` across binary crate modules; implements `new`, `with_dirs`, navigation router (`navigate_to`, `navigate_to_dest`, `apply_destination`, `navigate_back`, `navigate_forward`), search activation, and theme file watcher. |
+| `state.rs` | Root application state (`struct Yomu`), `CoverSizeState`, navigation history, and lifecycle initialization | Holds `pub(crate)` fields for `Yomu` across binary crate modules; implements `new`, `with_dirs`, navigation router (`navigate_to`, `navigate_to_dest`, `apply_destination`, `navigate_back`, `navigate_forward`), search activation, cover-size refresh, and theme file watcher. |
+| `import.rs` | Library import pipeline, thumbnail cache clearing, and data reset orchestration | Encapsulates `import_dialog`, batched `import_paths`, `set_thumbnail_size`, `clear_thumbnail_cache`, and `clear_all_data` off the UI thread. |
+| `theme_controller.rs` | Theme, appearance, border, and corner-rounding orchestration | Encapsulates `apply_theme`, `cycle_theme`, `set_theme_mode`, `set_color_scheme`, `reload_custom_themes`, `reset_settings`, `sync_appearance`, and layout-token helpers (`border_px`, `radius_px`). |
 | `reader_controller.rs` | Reader lifecycle, background decoding queue, prefetch planning, zoom/fit/continuous modes, and gestures | Decoupled from GPUI presentation views; coordinates async archive decoding and prefetch scheduling off UI thread; strictly preserves Phase 1 task identity and cancellation invariants. |
 | `keybindings.rs` | Keyboard event routing, Vim token translation, overlay shortcuts, and action execution | Implements `on_key`, `apply`, `on_library_key`, and `on_overlay_key` on `Yomu`; respects Vim-mode settings, overlay priority, and platform modifier standards. |
 | `persistence.rs` | Application persistence, debounced autosave, atomic filesystem synchronization, and graceful shutdown flush | Manages `save_library` (immediate non-blocking background dispatch), `save_library_debounced` (500ms trailing timer for page turns/scrolling), `flush_save_background`, `request_quit` (async wait on in-flight saves before exiting), non-blocking zero-I/O `Drop for Yomu`, full-window native GPUI pointer occlusion barrier, and error recovery confirmation dialog with `ForceQuit`; enforces monotonic `save_seq` ordering via `Arc<AtomicU64>`, background-only `write_lock: Arc<Mutex<()>>`, and 4-tier shutdown mutation isolation; guarantees zero synchronous filesystem I/O or mutex contention on the UI thread during rendering, scrolling, or user interaction. |
 | `actions.rs` | Context menu generation, action dispatch, confirmation dialog routing, and removal workflows | Encapsulates book/group/library context menus (`open_book_menu`, `open_context_menu`, `open_group_context_menu`, `open_library_menu`), menu hover tracking (`menu_hover`), action routing (`run_book_action`, `perform_book_action`, `run_library_menu_action`), confirmation routing (`confirm_accept`), series dialog handling (`open_series_dialog`, `save_series_dialog`), and book/selection removal pipelines (`request_remove_books`, `remove_books`, `request_remove_selected`, `remove_selected`, `remove_book`); strictly enforces shutdown `is_quitting` guards and delegates persistence to `persistence.rs`. |
-| `views/` | View presentation adapters bridging application state and presentation modules | Subdivided into focused adapters: `shell.rs` (two-pane shell, sidebar/toolbar adapters), `library.rs` (grid/list rows, cards, all manga, downloads), `continue_reading.rs` (continue reading dashboard), `collections.rs` (smart and custom collection views), `history.rs` (reading history log), `details.rs` (manga inspector details), and `settings.rs` (settings modal view and tab callback wiring). |
+| `views/` | View presentation adapters bridging application state and presentation modules | Subdivided into focused adapters: `shell.rs` (two-pane shell, sidebar/toolbar adapters), `library.rs` (grid/list rows, cards, all manga, downloads), `continue_reading.rs` (continue reading dashboard), `details.rs` (manga inspector details), and `settings.rs` (settings modal view and tab callback wiring). |
 | `desktop.rs` | Desktop environment integration, application icons, and XDG desktop entry installation | Implements `desktop_entry_content`, `app_icon`, `install_desktop_integration_to`, and `install_desktop_integration`; embeds logo and hicolor icons across standard desktop resolutions; preserves user customizations when `--force` is omitted; platform-gated for Linux with graceful non-Linux bails. |
 | `main.rs` | Executable entry point, window initialization, GPUI lifecycle, event dispatch, and frame coordination | Focused on top-level runtime startup, action dispatch, window event handlers, reader adapter, and `Render` trait implementation (frame timing, texture GC, shutdown barrier). |
 

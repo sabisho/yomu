@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Icon, Selectable, Sizable, Size};
+use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Styled, Window, px};
 
@@ -17,16 +17,10 @@ use crate::library::ThumbnailSize;
 /// Standard height for toolbar actions, search fields, and top-level icon buttons (28px).
 pub const CONTROL_HEIGHT_TOOLBAR: Pixels = px(28.);
 
-/// Compact height for segmented control options and inline toggle buttons (24px).
-#[allow(dead_code)]
-pub const CONTROL_HEIGHT_SEGMENT: Pixels = px(24.);
-
 /// Standard height for action buttons, dialog buttons, and sidebar nav rows (32px).
-#[allow(dead_code)]
 pub const CONTROL_HEIGHT_ACTION: Pixels = px(32.);
 
 /// Prominent height for primary call-to-action buttons (hero continue reading, large imports) (36px).
-#[allow(dead_code)]
 pub const CONTROL_HEIGHT_PRIMARY: Pixels = px(36.);
 
 /// Fixed height for application top toolbar and floating reader header (52px).
@@ -40,20 +34,10 @@ pub const TOOLBAR_HEIGHT: Pixels = px(52.);
 pub const ICON_SIZE_COMPACT: Pixels = px(14.);
 
 /// Standard icon size for toolbar buttons, navigation rows, and dropdown items (16px).
-#[allow(dead_code)]
 pub const ICON_SIZE_STANDARD: Pixels = px(16.);
 
-/// Action icon size for branding, headers, and dialogs (18px).
-#[allow(dead_code)]
-pub const ICON_SIZE_ACTION: Pixels = px(18.);
-
 /// Large icon size for lateral controls, floating chevrons, and hero actions (20px).
-#[allow(dead_code)]
 pub const ICON_SIZE_LARGE: Pixels = px(20.);
-
-/// Display icon size for empty-state illustrations and placeholders (48px).
-#[allow(dead_code)]
-pub const ICON_SIZE_EMPTY: Pixels = px(48.);
 
 /// Standard icon for buttons and controls, independent of the button's outer size.
 #[inline]
@@ -65,53 +49,11 @@ pub fn control_icon(icon: impl Into<IconName>) -> Icon {
 // 3. Desktop Semantic Spacing Scale
 // ============================================================================
 
-/// 2px: Micro gaps, optical adjustments, segmented container insets.
-#[allow(dead_code)]
-pub const SPACE_2XS: Pixels = px(2.);
-
-/// 4px: Tight gaps, icon-to-label spacing, title-to-subtitle spacing.
-#[allow(dead_code)]
-pub const SPACE_XS: Pixels = px(4.);
-
 /// 8px: Standard gap between related buttons and controls.
-#[allow(dead_code)]
 pub const SPACE_SM: Pixels = px(8.);
 
 /// 12px: Medium gap between content items, compact container padding.
-#[allow(dead_code)]
 pub const SPACE_MD: Pixels = px(12.);
-
-/// 16px: Standard container padding, panel insets, section gaps.
-#[allow(dead_code)]
-pub const SPACE_LG: Pixels = px(16.);
-
-/// 24px: Major section separation, view-level breathing room.
-#[allow(dead_code)]
-pub const SPACE_XL: Pixels = px(24.);
-
-/// 32px: Large surface breathing room, empty-state padding.
-#[allow(dead_code)]
-pub const SPACE_2XL: Pixels = px(32.);
-
-// ============================================================================
-// 4. Geometry & Radius Helpers
-// ============================================================================
-
-/// Fixed corner radius tier for micro elements (3px).
-#[allow(dead_code)]
-pub const RADIUS_XS: Pixels = px(3.);
-/// Fixed corner radius tier for compact elements (4px).
-#[allow(dead_code)]
-pub const RADIUS_SM: Pixels = px(4.);
-/// Fixed corner radius tier for standard controls (6px).
-#[allow(dead_code)]
-pub const RADIUS_MD: Pixels = px(6.);
-/// Fixed corner radius tier for large containers and cards (8px).
-#[allow(dead_code)]
-pub const RADIUS_LG: Pixels = px(8.);
-/// Fixed corner radius tier for modal panels and dialogs (12px).
-#[allow(dead_code)]
-pub const RADIUS_XL: Pixels = px(12.);
 
 /// Calculates a proportional button radius based on the configured application radius,
 /// clamping to at most 25% of the button height (e.g. 7px for a 28px button, 6px for 24px)
@@ -124,8 +66,8 @@ pub fn button_radius(app_radius: Pixels, control_height: Pixels) -> Pixels {
 
 /// Calculates an inner nested corner radius ensuring concentric geometry:
 /// `inner ≈ max(2.0, outer - gap)`
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn inner_radius(outer_radius: Pixels, gap: Pixels) -> Pixels {
     px((f32::from(outer_radius) - f32::from(gap)).max(2.0))
 }
@@ -156,7 +98,7 @@ pub fn toolbar_icon_button(
 }
 
 /// Creates a compact segmented toggle button (24x24px) for view mode or grouping switches.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn segmented_button(
     id: impl Into<ElementId>,
     icon: IconName,
@@ -165,10 +107,11 @@ pub fn segmented_button(
     inner_radius: Pixels,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
+    use gpui_kit::component::{Selectable, Size};
     let tooltip: SharedString = tooltip.into();
     Button::new(id)
         .ghost()
-        .with_size(Size::Size(CONTROL_HEIGHT_SEGMENT))
+        .with_size(Size::Size(px(24.)))
         .rounded(ButtonRounded::Size(inner_radius))
         .tooltip(tooltip.clone())
         .accessibility_label(tooltip)
@@ -180,7 +123,6 @@ pub fn segmented_button(
 #[derive(Clone, Copy, Debug)]
 pub struct ResponsiveGrid {
     pub content_w: f32,
-    #[allow(dead_code)]
     pub cols: usize,
     pub card_w: f32,
     pub cover_h: f32,
@@ -243,7 +185,7 @@ pub fn with_alpha(color: gpui_kit::Hsla, alpha: f32) -> Rgba {
 
 /// Returns the search shortcut for the current OS.
 /// On macOS: "⌘K", on Linux / Windows: "Ctrl+K"
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn search_shortcut_str() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘K"
@@ -279,25 +221,6 @@ pub fn zoom_shortcut_str() -> &'static str {
         "+ / - or Cmd+Wheel"
     } else {
         "+ / - or Ctrl+Wheel"
-    }
-}
-
-/// Computes macOS-style sidebar background with refined subtle contrast relative to main content pane.
-/// Preserves previous contrast reference for easy revert if requested:
-///   Previous Dark:  with_alpha(colors.surface, 0.45)
-///   Previous Light: with_alpha(colors.surface, 0.85)
-#[allow(dead_code)]
-pub fn macos_sidebar_bg(colors: UiColors) -> Rgba {
-    if colors.is_dark() {
-        // Refined Dark mode: subtle deeper tone for the macOS navigation pane
-        let mut hsla = colors.background;
-        hsla.l = (hsla.l * 0.78).clamp(0.04, 0.35);
-        hsla.into()
-    } else {
-        // Refined Light mode: soft macOS subtle warm/cool gray tint
-        let mut hsla = colors.background;
-        hsla.l = (hsla.l * 0.95).clamp(0.85, 0.97);
-        hsla.into()
     }
 }
 
@@ -345,26 +268,13 @@ mod tests {
 
     #[test]
     fn test_sizing_scale_hierarchy() {
-        assert!(CONTROL_HEIGHT_SEGMENT < CONTROL_HEIGHT_TOOLBAR);
         assert!(CONTROL_HEIGHT_TOOLBAR < CONTROL_HEIGHT_ACTION);
         assert!(CONTROL_HEIGHT_ACTION < CONTROL_HEIGHT_PRIMARY);
 
-        assert!(SPACE_2XS < SPACE_XS);
-        assert!(SPACE_XS < SPACE_SM);
         assert!(SPACE_SM < SPACE_MD);
-        assert!(SPACE_MD < SPACE_LG);
-        assert!(SPACE_LG < SPACE_XL);
-        assert!(SPACE_XL < SPACE_2XL);
 
         assert!(ICON_SIZE_COMPACT < ICON_SIZE_STANDARD);
-        assert!(ICON_SIZE_STANDARD < ICON_SIZE_ACTION);
-        assert!(ICON_SIZE_ACTION < ICON_SIZE_LARGE);
-        assert!(ICON_SIZE_LARGE < ICON_SIZE_EMPTY);
-
-        assert!(RADIUS_XS < RADIUS_SM);
-        assert!(RADIUS_SM < RADIUS_MD);
-        assert!(RADIUS_MD < RADIUS_LG);
-        assert!(RADIUS_LG < RADIUS_XL);
+        assert!(ICON_SIZE_STANDARD < ICON_SIZE_LARGE);
     }
 
     #[test]
@@ -377,10 +287,10 @@ mod tests {
         assert_eq!(button_radius(px(999.), CONTROL_HEIGHT_TOOLBAR), px(7.));
 
         // For a 24px button, max radius is 24 * 0.25 = 6.0px
-        assert_eq!(button_radius(px(0.), CONTROL_HEIGHT_SEGMENT), px(0.));
-        assert_eq!(button_radius(px(4.), CONTROL_HEIGHT_SEGMENT), px(4.));
-        assert_eq!(button_radius(px(6.), CONTROL_HEIGHT_SEGMENT), px(6.));
-        assert_eq!(button_radius(px(12.), CONTROL_HEIGHT_SEGMENT), px(6.));
+        assert_eq!(button_radius(px(0.), px(24.)), px(0.));
+        assert_eq!(button_radius(px(4.), px(24.)), px(4.));
+        assert_eq!(button_radius(px(6.), px(24.)), px(6.));
+        assert_eq!(button_radius(px(12.), px(24.)), px(6.));
     }
 
     #[test]

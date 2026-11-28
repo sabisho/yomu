@@ -82,12 +82,6 @@ pub fn is_archive_name(name: &str) -> bool {
     })
 }
 
-/// Hidden files and macOS resource-fork folders are never pages.
-fn is_junk(name: &str) -> bool {
-    name.split('/')
-        .any(|part| part.starts_with('.') || part == "__MACOSX")
-}
-
 /// Reject path traversal, absolute paths, null bytes, Windows drive specifications, and hidden junk.
 pub fn is_safe_archive_entry_name(name: &str) -> bool {
     if name.is_empty()
@@ -113,16 +107,27 @@ pub fn is_safe_archive_entry_name(name: &str) -> bool {
 
 struct CachedArchive {
     path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
     archive: zip::ZipArchive<BufReader<File>>,
 }
 
 static ARCHIVE_POOL: Mutex<Vec<CachedArchive>> = Mutex::new(Vec::new());
 
+fn file_stamp(meta: &fs::Metadata) -> (u64, Option<std::time::SystemTime>) {
+    (meta.len(), meta.modified().ok())
+}
+
 fn checkout_archive(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
+    let meta = fs::metadata(path).with_context(|| format!("opening {}", path.display()))?;
+    let (len, modified) = file_stamp(&meta);
     if let Ok(mut pool) = ARCHIVE_POOL.lock()
         && let Some(idx) = pool.iter().position(|c| c.path == path)
     {
-        return Ok(pool.swap_remove(idx).archive);
+        let cached = pool.swap_remove(idx);
+        if cached.len == len && cached.modified == modified {
+            return Ok(cached.archive);
+        }
     }
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = BufReader::with_capacity(64 * 1024, file);
@@ -131,11 +136,20 @@ fn checkout_archive(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
 }
 
 fn checkin_archive(path: PathBuf, archive: zip::ZipArchive<BufReader<File>>) {
+    let Ok(meta) = fs::metadata(&path) else {
+        return;
+    };
+    let (len, modified) = file_stamp(&meta);
     if let Ok(mut pool) = ARCHIVE_POOL.lock() {
         if pool.len() >= 8 {
             pool.remove(0);
         }
-        pool.push(CachedArchive { path, archive });
+        pool.push(CachedArchive {
+            path,
+            len,
+            modified,
+            archive,
+        });
     }
 }
 
@@ -143,13 +157,11 @@ fn list_zip_pages(path: &Path) -> Result<Vec<String>> {
     let archive = checkout_archive(path)?;
     let pages: Vec<String> = archive
         .file_names()
+        .filter_map(std::result::Result::ok)
         .filter(|name| {
-            !name.ends_with('/')
-                && is_safe_archive_entry_name(name)
-                && is_image_name(name)
-                && !is_junk(name)
+            !name.ends_with('/') && is_safe_archive_entry_name(name) && is_image_name(name)
         })
-        .map(str::to_owned)
+        .map(std::borrow::Cow::into_owned)
         .collect();
     checkin_archive(path.to_path_buf(), archive);
     Ok(pages)
@@ -172,10 +184,7 @@ fn list_rar_pages(path: &Path) -> Result<Vec<String>> {
         } else {
             name_str.into_owned()
         };
-        if is_safe_archive_entry_name(&normalized)
-            && is_image_name(&normalized)
-            && !is_junk(&normalized)
-        {
+        if is_safe_archive_entry_name(&normalized) && is_image_name(&normalized) {
             pages.push(normalized);
         }
     }
@@ -188,8 +197,20 @@ pub fn list_pages(path: &Path, kind: SourceKind) -> Result<Vec<String>> {
         SourceKind::Archive => {
             let format = detect_archive_format(path);
             match format {
-                ArchiveFormat::Zip => list_zip_pages(path).or_else(|_| list_rar_pages(path))?,
-                ArchiveFormat::Rar => list_rar_pages(path).or_else(|_| list_zip_pages(path))?,
+                ArchiveFormat::Zip => match list_zip_pages(path) {
+                    Ok(pages) => pages,
+                    Err(primary_err) => match list_rar_pages(path) {
+                        Ok(pages) => pages,
+                        Err(_) => return Err(primary_err),
+                    },
+                },
+                ArchiveFormat::Rar => match list_rar_pages(path) {
+                    Ok(pages) => pages,
+                    Err(primary_err) => match list_zip_pages(path) {
+                        Ok(pages) => pages,
+                        Err(_) => return Err(primary_err),
+                    },
+                },
             }
         }
         SourceKind::Folder => {
@@ -268,7 +289,9 @@ fn read_zip_page(path: &Path, name: &str) -> Result<Vec<u8>> {
         Ok(buf)
     })();
 
-    checkin_archive(path.to_path_buf(), archive);
+    if read_res.is_ok() {
+        checkin_archive(path.to_path_buf(), archive);
+    }
     read_res
 }
 
@@ -578,6 +601,26 @@ fn read_rar_page(path: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 /// Raw (still encoded) bytes of one page, optionally reusing a worker-confined `RarSession`.
+fn resolve_safe_folder_entry(root: &Path, name: &str) -> Result<PathBuf> {
+    if !is_safe_archive_entry_name(name) {
+        bail!("unsafe page entry name: {name}");
+    }
+    let full = root.join(name);
+    let canon_root = root
+        .canonicalize()
+        .with_context(|| format!("canonicalizing source folder {}", root.display()))?;
+    let canon_full = full
+        .canonicalize()
+        .with_context(|| format!("resolving page entry {name} in {}", root.display()))?;
+    if !canon_full.starts_with(&canon_root) {
+        bail!(
+            "page entry {name} resolves outside source folder {}",
+            root.display()
+        );
+    }
+    Ok(full)
+}
+
 pub fn read_page_with_session(
     path: &Path,
     kind: SourceKind,
@@ -626,8 +669,30 @@ pub fn read_page_with_session(
             }
         }
         SourceKind::Folder => {
-            let full = path.join(name);
-            fs::read(&full).with_context(|| format!("reading {}", full.display()))
+            let full = resolve_safe_folder_entry(path, name)?;
+            let file = File::open(&full).with_context(|| format!("opening {}", full.display()))?;
+            let meta_len = file
+                .metadata()
+                .with_context(|| format!("stat {}", full.display()))?
+                .len();
+            if meta_len > MAX_PAGE_BYTES {
+                bail!(
+                    "page {name} in {} exceeds maximum allowed size ({MAX_PAGE_BYTES} bytes)",
+                    path.display()
+                );
+            }
+            let cap = (meta_len as usize).min(INITIAL_PAGE_BUF_CAPACITY);
+            let mut buf = Vec::with_capacity(cap);
+            file.take(MAX_PAGE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .with_context(|| format!("reading {}", full.display()))?;
+            if buf.len() as u64 > MAX_PAGE_BYTES {
+                bail!(
+                    "page {name} in {} exceeds maximum allowed size ({MAX_PAGE_BYTES} bytes)",
+                    path.display()
+                );
+            }
+            Ok(buf)
         }
     }
 }
@@ -642,7 +707,7 @@ pub fn read_page(path: &Path, kind: SourceKind, name: &str) -> Result<Vec<u8>> {
 pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Result<(u32, u32)> {
     match kind {
         SourceKind::Folder => {
-            let full = path.join(name);
+            let full = resolve_safe_folder_entry(path, name)?;
             let file = File::open(&full).with_context(|| format!("opening {}", full.display()))?;
             let mut buf = Vec::with_capacity(64 * 1024);
             file.take(64 * 1024).read_to_end(&mut buf)?;
@@ -652,6 +717,9 @@ pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Resul
             let format = detect_archive_format(path);
             match format {
                 ArchiveFormat::Zip => {
+                    if !is_safe_archive_entry_name(name) {
+                        bail!("unsafe page entry name: {name}");
+                    }
                     let mut archive = checkout_archive(path)?;
                     let res = (|| -> Result<(u32, u32)> {
                         let entry = archive
@@ -661,7 +729,9 @@ pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Resul
                         entry.take(64 * 1024).read_to_end(&mut buf)?;
                         crate::imaging::probe_dimensions(&buf)
                     })();
-                    checkin_archive(path.to_path_buf(), archive);
+                    if res.is_ok() {
+                        checkin_archive(path.to_path_buf(), archive);
+                    }
                     res
                 }
                 ArchiveFormat::Rar => {
@@ -707,6 +777,9 @@ pub fn probe_pages_dimensions(
                                 && c.load(Ordering::Relaxed)
                             {
                                 break;
+                            }
+                            if !is_safe_archive_entry_name(name) {
+                                continue;
                             }
                             if let Ok(entry) = archive.by_name(name) {
                                 let mut buf = Vec::with_capacity(64 * 1024);
@@ -1506,8 +1579,9 @@ mod tests {
         assert!(res.is_err(), "decompression bomb must be rejected");
         let err_msg = format!("{:#}", res.unwrap_err());
         assert!(
-            err_msg.contains("is unreasonably large"),
-            "expected 'is unreasonably large', got: {err_msg}"
+            err_msg.contains("is unreasonably large")
+                || err_msg.contains("larger than its declared uncompressed size"),
+            "expected zip bomb rejection message, got: {err_msg}"
         );
 
         let _ = fs::remove_file(&tmp);
@@ -1786,5 +1860,166 @@ mod tests {
         // Verify process_chunk correctly rejects when checked_add fails
         let checked = current_len.checked_add(usize::MAX);
         assert!(checked.is_none());
+    }
+
+    #[test]
+    fn test_folder_and_zip_reject_traversal_and_oversized_folder_page() {
+        let tmp = std::env::temp_dir().join("yomu_test_archive_sec");
+        let _ = fs::remove_dir_all(&tmp);
+        let folder = tmp.join("manga");
+        fs::create_dir_all(&folder).unwrap();
+        let outside = tmp.join("secret.png");
+        fs::write(&outside, b"secret").unwrap();
+
+        // 1. Folder traversal attempts rejected on read and probe
+        assert!(read_page(&folder, SourceKind::Folder, "../secret.png").is_err());
+        assert!(probe_page_dimensions(&folder, SourceKind::Folder, "../secret.png").is_err());
+        assert!(read_page(&folder, SourceKind::Folder, "/etc/passwd").is_err());
+        assert!(probe_page_dimensions(&folder, SourceKind::Folder, "/etc/passwd").is_err());
+
+        // 2. Symlink escape rejected on read and probe
+        #[cfg(unix)]
+        {
+            let link_path = folder.join("escape.png");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(read_page(&folder, SourceKind::Folder, "escape.png").is_err());
+            assert!(probe_page_dimensions(&folder, SourceKind::Folder, "escape.png").is_err());
+        }
+
+        // 3. Oversized folder image (> MAX_PAGE_BYTES) rejected via sparse file
+        let huge_path = folder.join("huge.png");
+        let huge_file = fs::File::create(&huge_path).unwrap();
+        huge_file.set_len(MAX_PAGE_BYTES + 1).unwrap();
+        drop(huge_file);
+        assert!(read_page(&folder, SourceKind::Folder, "huge.png").is_err());
+
+        // 4. ZIP traversal rejected in probe_page_dimensions
+        let zip_path = tmp.join("test.cbz");
+        let zf = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(zf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("../escape.png", opts).unwrap();
+        zw.write_all(b"not an image").unwrap();
+        zw.finish().unwrap();
+        assert!(probe_page_dimensions(&zip_path, SourceKind::Archive, "../escape.png").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_list_pages_preserves_primary_error_for_invalid_missing_and_permission() {
+        let tmp = std::env::temp_dir().join("yomu_test_list_pages_errors");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Missing .cbz preserves opening/NotFound error instead of "not a valid rar/cbr"
+        let missing_cbz = tmp.join("missing.cbz");
+        let err = list_pages(&missing_cbz, SourceKind::Archive).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("opening"),
+            "expected primary open error, got: {msg}"
+        );
+        assert!(!msg.contains("rar/cbr"));
+
+        // 2. Invalid .cbz preserves ZIP error instead of masking with RAR fallback error
+        let invalid_cbz = tmp.join("corrupt.cbz");
+        fs::write(&invalid_cbz, b"not a zip or rar archive").unwrap();
+        let err = list_pages(&invalid_cbz, SourceKind::Archive).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not a valid zip/cbz"),
+            "expected primary zip error, got: {msg}"
+        );
+
+        // 3. Invalid .cbr preserves RAR error instead of masking with ZIP fallback error
+        let invalid_cbr = tmp.join("corrupt.cbr");
+        fs::write(&invalid_cbr, b"not a rar or zip archive").unwrap();
+        let err = list_pages(&invalid_cbr, SourceKind::Archive).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("not a valid rar/cbr"),
+            "expected primary rar error, got: {msg}"
+        );
+
+        // 4. Permission denied preserves primary open error
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_cbz = tmp.join("locked.cbz");
+            fs::write(&locked_cbz, b"PK\x03\x04dummy").unwrap();
+            let mut perms = fs::metadata(&locked_cbz).unwrap().permissions();
+            let orig_mode = perms.mode();
+            perms.set_mode(0o000);
+            fs::set_permissions(&locked_cbz, perms).unwrap();
+
+            let err = list_pages(&locked_cbz, SourceKind::Archive).unwrap_err();
+            let msg = format!("{err:#}");
+
+            let mut restore = fs::metadata(&locked_cbz).unwrap().permissions();
+            restore.set_mode(orig_mode);
+            fs::set_permissions(&locked_cbz, restore).unwrap();
+
+            assert!(
+                msg.contains("opening"),
+                "expected permission open error, got: {msg}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn folder_containment_rejects_escaping_and_broken_symlinks_and_zip_probe_skips_unsafe_names() {
+        let tmp = std::env::temp_dir().join(format!("yomu-arch-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("book");
+        let outside = tmp.join("outside.png");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape.png")).unwrap();
+            std::os::unix::fs::symlink(tmp.join("does-not-exist.png"), root.join("broken.png"))
+                .unwrap();
+            assert!(resolve_safe_folder_entry(&root, "escape.png").is_err());
+            assert!(resolve_safe_folder_entry(&root, "broken.png").is_err());
+        }
+
+        // Unsafe entry names in probe_pages_dimensions for ZIP must be skipped cleanly.
+        let cbz = tmp.join("probe.cbz");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&cbz).unwrap());
+        zip.start_file("../evil.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89,
+        ])
+        .unwrap();
+        zip.finish().unwrap();
+
+        let probed = probe_pages_dimensions(
+            &cbz,
+            SourceKind::Archive,
+            &[(0, "../evil.png".to_string())],
+            None,
+        );
+        assert!(
+            probed.is_empty(),
+            "unsafe ZIP entry name must not be probed"
+        );
+
+        // Modified archive on disk must not serve stale pooled ZIP handle.
+        let mut zip2 = zip::ZipWriter::new(fs::File::create(&cbz).unwrap());
+        zip2.start_file("01.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip2.write_all(b"new-bytes").unwrap();
+        zip2.finish().unwrap();
+        let pages = list_pages(&cbz, SourceKind::Archive).unwrap();
+        assert_eq!(pages, vec!["01.png".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

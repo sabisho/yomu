@@ -218,8 +218,10 @@ pub struct TableState<D: TableDelegate> {
     pub(super) options: TableOptions,
     /// The bounds of the table container.
     bounds: Bounds<Pixels>,
-    /// The bounds of the fixed head cols.
+    /// The bounds of the left fixed head cols.
     fixed_head_cols_bounds: Bounds<Pixels>,
+    /// The bounds of the right fixed head cols.
+    fixed_right_head_cols_bounds: Bounds<Pixels>,
 
     col_groups: Vec<ColGroup>,
     header_layout: Vec<Vec<HeaderCell>>,
@@ -329,6 +331,7 @@ where
             col_drag_gap: None,
             bounds: Bounds::default(),
             fixed_head_cols_bounds: Bounds::default(),
+            fixed_right_head_cols_bounds: Bounds::default(),
             visible_range: TableVisibleRange::default(),
             loop_selection: true,
             col_selectable: true,
@@ -452,7 +455,12 @@ where
 
     // Scroll to the column at the given index.
     pub fn scroll_to_col(&mut self, col_ix: usize, cx: &mut Context<Self>) {
-        let col_ix = col_ix.saturating_sub(self.fixed_left_cols_count());
+        let scrollable_cols = self.scrollable_cols();
+        // Right-fixed columns are always in view.
+        if col_ix >= scrollable_cols.end {
+            return;
+        }
+        let col_ix = col_ix.saturating_sub(scrollable_cols.start);
 
         // Resolve the offset here instead of deferring it to the virtual list.
         //
@@ -494,7 +502,7 @@ where
             return None;
         }
 
-        let cols = self.col_groups.get(self.fixed_left_cols_count()..)?;
+        let cols = self.col_groups.get(self.scrollable_cols())?;
         let col_left: Pixels = cols.get(..col_ix)?.iter().map(|col| col.width).sum();
         let col_right = col_left + cols.get(col_ix)?.width;
         let offset_x = self.horizontal_scroll_handle.offset().x;
@@ -533,7 +541,14 @@ where
     }
 
     /// Sets the selected row to the given index.
+    ///
+    /// This does not scroll; call [`TableState::scroll_to_row`] to reveal the
+    /// row. Clicks and keyboard navigation still scroll the selection into view.
     pub fn set_selected_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        self.select_row(row_ix, false, cx);
+    }
+
+    pub(super) fn select_row(&mut self, row_ix: usize, scroll: bool, cx: &mut Context<Self>) {
         let is_down = match self.selected_row {
             Some(selected_row) => row_ix > selected_row,
             None => true,
@@ -542,7 +557,7 @@ where
         self.selection_mode = SelectionMode::Row;
         self.right_clicked_row = None;
         self.selected_row = Some(row_ix);
-        if let Some(row_ix) = self.selected_row {
+        if scroll {
             self.vertical_scroll_handle.scroll_to_item(
                 row_ix,
                 if is_down {
@@ -586,10 +601,17 @@ where
     }
 
     /// Sets the selected col to the given index.
+    ///
+    /// This does not scroll; call [`TableState::scroll_to_col`] to reveal the
+    /// column. Clicks and keyboard navigation still scroll the selection into view.
     pub fn set_selected_col(&mut self, col_ix: usize, cx: &mut Context<Self>) {
+        self.select_col(col_ix, false, cx);
+    }
+
+    fn select_col(&mut self, col_ix: usize, scroll: bool, cx: &mut Context<Self>) {
         self.selection_mode = SelectionMode::Column;
         self.selected_col = Some(col_ix);
-        if let Some(col_ix) = self.selected_col {
+        if scroll {
             self.scroll_to_col(col_ix, cx);
         }
         cx.emit(TableEvent::SelectColumn(col_ix));
@@ -615,7 +637,8 @@ where
     ///
     /// This method:
     /// - Switches the table to cell selection mode
-    /// - Scrolls to make the cell visible (centered vertically)
+    /// - Does not scroll; call [`TableState::scroll_to_row`] and
+    ///   [`TableState::scroll_to_col`] to reveal the cell
     /// - Emits a [`TableEvent::SelectCell`] event
     ///
     /// # Example
@@ -627,14 +650,19 @@ where
     /// });
     /// ```
     pub fn set_selected_cell(&mut self, row_ix: usize, col_ix: usize, cx: &mut Context<Self>) {
+        self.select_cell(row_ix, col_ix, false, cx);
+    }
+
+    fn select_cell(&mut self, row_ix: usize, col_ix: usize, scroll: bool, cx: &mut Context<Self>) {
         self.selection_mode = SelectionMode::Cell;
         self.selected_cell = Some((row_ix, col_ix));
         self.right_clicked_cell = None;
 
-        // Scroll to the cell
-        self.vertical_scroll_handle
-            .scroll_to_item(row_ix, ScrollStrategy::Center);
-        self.scroll_to_col(col_ix, cx);
+        if scroll {
+            self.vertical_scroll_handle
+                .scroll_to_item(row_ix, ScrollStrategy::Center);
+            self.scroll_to_col(col_ix, cx);
+        }
 
         cx.emit(TableEvent::SelectCell(row_ix, col_ix));
         cx.notify();
@@ -642,7 +670,7 @@ where
 
     /// Sets the selection as one value; [`TableSelection::None`] clears it.
     ///
-    /// Scrolls and emits exactly as the matching `set_selected_*` or
+    /// Like the matching `set_selected_*` it does not scroll, and emits as the matching `set_selected_*` or
     /// [`TableState::clear_selection`] call would.
     pub fn set_selection(&mut self, selection: TableSelection, cx: &mut Context<Self>) {
         match selection {
@@ -793,15 +821,39 @@ where
         self.header_layout = layout;
     }
 
-    fn fixed_left_cols_count(&self) -> usize {
+    fn fixed_cols_count(&self, side: ColumnFixed) -> usize {
         if !self.col_fixed {
             return 0;
         }
 
         self.col_groups
             .iter()
-            .filter(|col| col.column.fixed == Some(ColumnFixed::Left))
+            .filter(|col| col.column.fixed == Some(side))
             .count()
+    }
+
+    /// The columns between the left and right fixed columns, which scroll
+    /// horizontally.
+    ///
+    /// Left-fixed columns are the leading ones and right-fixed columns the
+    /// trailing ones, so this is everything in between.
+    fn scrollable_cols(&self) -> Range<usize> {
+        let total = self.col_groups.len();
+        let left = self.fixed_cols_count(ColumnFixed::Left).min(total);
+        let right = self.fixed_cols_count(ColumnFixed::Right).min(total - left);
+        left..total - right
+    }
+
+    /// The fixed side of the column at `col_ix`, `None` for a scrollable column.
+    fn col_fixed_side(&self, col_ix: usize) -> Option<ColumnFixed> {
+        let scrollable_cols = self.scrollable_cols();
+        if col_ix < scrollable_cols.start {
+            Some(ColumnFixed::Left)
+        } else if col_ix >= scrollable_cols.end {
+            Some(ColumnFixed::Right)
+        } else {
+            None
+        }
     }
 
     /// One header row. An unset header height matches the body rows.
@@ -867,7 +919,7 @@ where
 
         cx.stop_propagation();
         if self.selects_row_on_click(e, cx) {
-            self.set_selected_row(row_ix, cx);
+            self.select_row(row_ix, true, cx);
         }
 
         if e.click_count() == 2 {
@@ -894,7 +946,7 @@ where
             return;
         }
 
-        self.set_selected_col(col_ix, cx)
+        self.select_col(col_ix, true, cx)
     }
 
     fn on_cell_click(
@@ -925,11 +977,11 @@ where
             && !is_double_click
             && self.selects_row_on_click(e, cx);
         if should_escalate_to_row {
-            self.set_selected_row(row_ix, cx);
+            self.select_row(row_ix, true, cx);
             return;
         }
 
-        self.set_selected_cell(row_ix, col_ix, cx);
+        self.select_cell(row_ix, col_ix, true, cx);
 
         if is_double_click {
             cx.emit(TableEvent::DoubleClickedCell(row_ix, col_ix));
@@ -969,10 +1021,10 @@ where
                 } else {
                     row_ix
                 };
-                self.set_selected_cell(new_row, col_ix, cx);
+                self.select_cell(new_row, col_ix, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -990,7 +1042,7 @@ where
             }
         }
 
-        self.set_selected_row(selected_row, cx);
+        self.select_row(selected_row, true, cx);
     }
 
     pub(super) fn action_select_next(
@@ -1014,10 +1066,10 @@ where
                 } else {
                     row_ix
                 };
-                self.set_selected_cell(new_row, col_ix, cx);
+                self.select_cell(new_row, col_ix, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1038,7 +1090,7 @@ where
             _ => 0,
         };
 
-        self.set_selected_row(selected_row, cx);
+        self.select_row(selected_row, true, cx);
     }
 
     pub(super) fn action_select_first_column(
@@ -1050,10 +1102,10 @@ where
         // Cell selection mode: move to first cell in current row
         if self.selection_mode.is_cell() {
             if let Some((row_ix, _)) = self.selected_cell {
-                self.set_selected_cell(row_ix, 0, cx);
+                self.select_cell(row_ix, 0, true, cx);
             } else {
                 // No cell selected, select first cell of first row
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1061,13 +1113,13 @@ where
         // Row selection mode: Home goes to the first row, as in a list
         if self.selection_mode.is_row() && self.row_selectable {
             if self.delegate.rows_count(cx) > 0 {
-                self.set_selected_row(0, cx);
+                self.select_row(0, true, cx);
             }
             return;
         }
 
         // Column selection mode
-        self.set_selected_col(0, cx);
+        self.select_col(0, true, cx);
     }
 
     pub(super) fn action_select_last_column(
@@ -1081,10 +1133,10 @@ where
         // Cell selection mode: move to last cell in current row
         if self.selection_mode.is_cell() {
             if let Some((row_ix, _)) = self.selected_cell {
-                self.set_selected_cell(row_ix, columns_count.saturating_sub(1), cx);
+                self.select_cell(row_ix, columns_count.saturating_sub(1), true, cx);
             } else {
                 // No cell selected, select last cell of first row
-                self.set_selected_cell(0, columns_count.saturating_sub(1), cx);
+                self.select_cell(0, columns_count.saturating_sub(1), true, cx);
             }
             return;
         }
@@ -1093,13 +1145,13 @@ where
         if self.selection_mode.is_row() && self.row_selectable {
             let rows_count = self.delegate.rows_count(cx);
             if rows_count > 0 {
-                self.set_selected_row(rows_count - 1, cx);
+                self.select_row(rows_count - 1, true, cx);
             }
             return;
         }
 
         // Column selection mode
-        self.set_selected_col(columns_count.saturating_sub(1), cx);
+        self.select_col(columns_count.saturating_sub(1), true, cx);
     }
 
     pub(super) fn action_select_page_up(
@@ -1114,10 +1166,10 @@ where
         if self.selection_mode.is_cell() {
             if let Some((row_ix, col_ix)) = self.selected_cell {
                 let target = row_ix.saturating_sub(step);
-                self.set_selected_cell(target, col_ix, cx);
+                self.select_cell(target, col_ix, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1128,7 +1180,7 @@ where
         }
         let current = self.selected_row.unwrap_or(0);
         let target = current.saturating_sub(step);
-        self.set_selected_row(target, cx);
+        self.select_row(target, true, cx);
     }
 
     pub(super) fn action_select_page_down(
@@ -1149,10 +1201,10 @@ where
             if let Some((row_ix, col_ix)) = self.selected_cell {
                 let max_row = rows_count.saturating_sub(1);
                 let target = (row_ix + step).min(max_row);
-                self.set_selected_cell(target, col_ix, cx);
+                self.select_cell(target, col_ix, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1164,7 +1216,7 @@ where
         let current = self.selected_row.unwrap_or(0);
         let max_row = rows_count.saturating_sub(1);
         let target = (current + step).min(max_row);
-        self.set_selected_row(target, cx);
+        self.select_row(target, true, cx);
     }
 
     pub(super) fn action_select_prev_col(
@@ -1185,10 +1237,10 @@ where
                 } else {
                     col_ix
                 };
-                self.set_selected_cell(row_ix, new_col, cx);
+                self.select_cell(row_ix, new_col, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1202,7 +1254,7 @@ where
                 selected_col = columns_count.saturating_sub(1);
             }
         }
-        self.set_selected_col(selected_col, cx);
+        self.select_col(selected_col, true, cx);
     }
 
     pub(super) fn action_select_next_col(
@@ -1223,10 +1275,10 @@ where
                 } else {
                     col_ix
                 };
-                self.set_selected_cell(row_ix, new_col, cx);
+                self.select_cell(row_ix, new_col, true, cx);
             } else {
                 // No cell selected, select first cell
-                self.set_selected_cell(0, 0, cx);
+                self.select_cell(0, 0, true, cx);
             }
             return;
         }
@@ -1241,7 +1293,7 @@ where
             }
         }
 
-        self.set_selected_col(selected_col, cx);
+        self.select_col(selected_col, true, cx);
     }
 
     /// Scroll table when mouse position is near the edge of the table bounds.
@@ -1410,25 +1462,32 @@ where
     /// coordinate `x`, or `None` when dropping there would not move the
     /// dragged column at `drag_col_ix`.
     fn drag_gap_at(&self, x: Pixels, drag_col_ix: usize) -> Option<usize> {
-        let fixed_count = self.fixed_left_cols_count();
+        let scrollable_cols = self.scrollable_cols();
 
         // A column can only be reordered within its own region: rendering
-        // pins the first `fixed_count` columns, so a cross-region move would
-        // change which columns are pinned without updating their `fixed`
-        // flags.
-        let drag_in_fixed = drag_col_ix < fixed_count;
-        let pointer_in_fixed = fixed_count > 0 && x < self.fixed_head_cols_bounds.right();
-        if drag_in_fixed != pointer_in_fixed {
+        // pins the leading and trailing columns by count, so a cross-region
+        // move would change which columns are pinned without updating their
+        // `fixed` flags.
+        let pointer_side = if scrollable_cols.start > 0 && x < self.fixed_head_cols_bounds.right() {
+            Some(ColumnFixed::Left)
+        } else if scrollable_cols.end < self.col_groups.len()
+            && x >= self.fixed_right_head_cols_bounds.left()
+        {
+            Some(ColumnFixed::Right)
+        } else {
+            None
+        };
+        if self.col_fixed_side(drag_col_ix) != pointer_side {
             return None;
         }
 
-        // Columns scrolled beneath the fixed region keep stale bounds, so
-        // resolve `x` against the fixed columns alone when it falls in that
+        // Columns scrolled beneath the fixed regions keep stale bounds, so
+        // resolve `x` against the fixed columns alone when it falls in either
         // region, and against the visible scrollable columns otherwise.
-        let candidates = if pointer_in_fixed {
-            0..fixed_count
-        } else {
-            self.calculate_visible_leaf_col_range(fixed_count).0
+        let candidates = match pointer_side {
+            Some(ColumnFixed::Left) => 0..scrollable_cols.start,
+            Some(ColumnFixed::Right) => scrollable_cols.end..self.col_groups.len(),
+            None => self.calculate_visible_leaf_col_range(scrollable_cols).0,
         };
 
         // The gap sits after the last candidate column whose center is left of `x`.
@@ -1516,11 +1575,12 @@ where
         _row_ix: Option<usize>,
         col_ix: usize,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
         let Some(col_group) = self.col_groups.get(col_ix) else {
             return div();
         };
+        let is_rtl = gpui_base::LayoutDirection::global(cx).is_rtl();
 
         let col_width = col_group.width;
         let col_padding = col_group.column.paddings;
@@ -1534,9 +1594,11 @@ where
             .table_cell_size(self.options.size)
             // Text alignment is inherited, so this aligns the header name and
             // the delegate's cell text without changing how cells lay out.
-            .map(|this| match col_group.column.align {
-                TextAlign::Center => this.text_center(),
-                TextAlign::Right => this.text_right(),
+            // `Left`/`Right` read as start/end, so they swap right to left.
+            .map(|this| match (col_group.column.align, is_rtl) {
+                (TextAlign::Center, _) => this.text_center(),
+                (TextAlign::Right, false) | (TextAlign::Left, true) => this.text_right(),
+                (TextAlign::Right, true) => this.text_left(),
                 _ => this,
             })
             .map(|this| match col_padding {
@@ -1621,7 +1683,17 @@ where
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(prev) = ix.checked_sub(1).filter(|ix| self.is_col_resizable(*ix)) else {
+        // The first right-fixed column stays put while the column before it
+        // resizes, so its edge would not follow the pointer; that column's
+        // own handle remains.
+        let is_fixed_right = |ix: usize| {
+            self.col_fixed
+                && self.col_groups.get(ix).and_then(|col| col.column.fixed)
+                    == Some(ColumnFixed::Right)
+        };
+        let Some(prev) = ix.checked_sub(1).filter(|prev| {
+            self.is_col_resizable(*prev) && (!is_fixed_right(ix) || is_fixed_right(*prev))
+        }) else {
             return div().into_any_element();
         };
 
@@ -1781,19 +1853,21 @@ where
             )
     }
 
-    /// The border on the right edge of the fixed columns, unless turned off
-    /// with [`DataTable::fixed_cols_border`].
-    fn render_fixed_cols_border(&self, cx: &App) -> Option<Div> {
+    /// The border on the inner edge of the fixed columns pinned to `side`,
+    /// unless turned off with [`DataTable::fixed_cols_border`].
+    fn render_fixed_cols_border(&self, side: ColumnFixed, cx: &App) -> Option<Div> {
         self.options.fixed_cols_border.then(|| {
             div()
                 .absolute()
                 .top_0()
-                .right_0()
                 .bottom_0()
                 .w_0()
                 .flex_shrink_0()
-                .border_r_1()
                 .border_color(cx.theme().border)
+                .map(|this| match side {
+                    ColumnFixed::Left => this.right_0().border_r_1(),
+                    ColumnFixed::Right => this.left_0().border_l_1(),
+                })
         })
     }
 
@@ -1818,7 +1892,7 @@ where
                     this.on_click(cx.listener(move |table, e: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                         if table.selects_row_on_click(e, cx) {
-                            table.set_selected_row(row_ix, cx);
+                            table.select_row(row_ix, true, cx);
                         }
                     }))
                 })
@@ -1887,6 +1961,14 @@ where
             .h_full()
             .child(
                 self.render_cell(None, col_ix, window, cx)
+                    // A header given its own height may be shorter than a
+                    // row, with no room for a row's padding above and below
+                    // the name, so the name centres in it instead. A column's
+                    // own paddings still apply.
+                    .when(
+                        self.options.header_row_height.is_some() && paddings.is_none(),
+                        |this| this.py_0(),
+                    )
                     .id(("col-header", col_ix))
                     .role(gpui::Role::ColumnHeader)
                     .aria_label(name.clone())
@@ -1955,7 +2037,7 @@ where
             .child(self.render_leading_resize_handle(col_ix, window, cx))
             // to save the bounds of this col.
             .on_prepaint({
-                let view = cx.entity().clone();
+                let view = cx.entity();
                 move |bounds, _, cx| view.update(cx, |r, _| r.col_groups[col_ix].bounds = bounds)
             })
     }
@@ -1971,15 +2053,16 @@ where
     /// columns is returned to avoid a blank header on initial paint.
     fn calculate_visible_leaf_col_range(
         &self,
-        left_columns_count: usize,
+        scrollable_cols: Range<usize>,
     ) -> (Range<usize>, Pixels) {
-        let total_cols = self.col_groups.len();
+        let (left_columns_count, total_cols) = (scrollable_cols.start, scrollable_cols.end);
 
         if self.bounds.size.width == px(0.) {
-            return (left_columns_count..total_cols, px(0.));
+            return (scrollable_cols, px(0.));
         }
 
-        let fixed_width = self.fixed_head_cols_bounds.size.width;
+        let fixed_width =
+            self.fixed_head_cols_bounds.size.width + self.fixed_right_head_cols_bounds.size.width;
         let available_width = (self.bounds.size.width - fixed_width).max(px(0.));
         // The scroll handle offset is negative when scrolled right; negate it
         // to obtain a positive distance from the left edge of the scroll area.
@@ -2020,11 +2103,10 @@ where
 
     fn render_table_header(
         &mut self,
-        left_columns_count: usize,
+        scrollable_cols: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let view = cx.entity().clone();
         let horizontal_scroll_handle = self.horizontal_scroll_handle.clone();
 
         // Header leaf-column virtualization.
@@ -2041,8 +2123,10 @@ where
         // The spacers preserve the flex container's total content width so that
         // the scrollbar range stays correct.
         let total_cols = self.col_groups.len();
+        let left_columns_count = scrollable_cols.start;
+        let right_columns_start = scrollable_cols.end;
         let (visible_col_range, left_spacer) =
-            self.calculate_visible_leaf_col_range(left_columns_count);
+            self.calculate_visible_leaf_col_range(scrollable_cols.clone());
 
         let layout_len = self.header_layout.len();
         let header_row_height = self.header_row_height();
@@ -2050,6 +2134,9 @@ where
         // Reset fixed head columns bounds, if no fixed columns are present
         if left_columns_count == 0 {
             self.fixed_head_cols_bounds = Bounds::default();
+        }
+        if right_columns_start == total_cols {
+            self.fixed_right_head_cols_bounds = Bounds::default();
         }
 
         let mut header = self.delegate_mut().render_header(window, cx);
@@ -2099,52 +2186,12 @@ where
                 this.child(self.render_row_header_cell(0, true, cx))
             })
             .when(left_columns_count > 0, |this| {
-                let view = view.clone();
-                // Render left fixed columns
-                this.child(
-                    h_flex()
-                        .relative()
-                        .h_full()
-                        .bg(cx.theme().tokens.table_head)
-                        .child(v_flex().min_w_full().flex_shrink_0().children(
-                            layout.iter().enumerate().map(|(_row_ix, row_cells)| {
-                                h_flex()
-                                    .min_w_full()
-                                    .h(header_row_height)
-                                    .border_b_1()
-                                    .border_color(cx.theme().border)
-                                    .children(row_cells.iter().filter_map(|cell| {
-                                        if cell.start_leaf_col_ix < left_columns_count {
-                                            if cell.is_leaf {
-                                                if let Some(ix) = cell.leaf_col_ix {
-                                                    return Some(
-                                                        self.render_th(ix, window, cx)
-                                                            .into_any_element(),
-                                                    );
-                                                }
-                                            } else {
-                                                return Some(
-                                                    self.delegate_mut()
-                                                        .render_group_th(
-                                                            &cell.label,
-                                                            cell.col_span,
-                                                            cell.width,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                        }
-                                        None
-                                    }))
-                            }),
-                        ))
-                        .children(self.render_fixed_cols_border(cx))
-                        .on_prepaint(move |bounds, _, cx| {
-                            view.update(cx, |r, _| r.fixed_head_cols_bounds = bounds)
-                        }),
-                )
+                this.child(self.render_fixed_head_cols(
+                    0..left_columns_count,
+                    ColumnFixed::Left,
+                    window,
+                    cx,
+                ))
             })
             .child(
                 // Columns
@@ -2186,9 +2233,9 @@ where
                                                 None
                                             }
                                         }))
-                                        .when(visible_col_range.end < total_cols, |r| {
+                                        .when(visible_col_range.end < right_columns_start, |r| {
                                             let right_spacer: Pixels = self.col_groups
-                                                [visible_col_range.end..total_cols]
+                                                [visible_col_range.end..right_columns_start]
                                                 .iter()
                                                 .map(|g| g.width)
                                                 .sum();
@@ -2199,7 +2246,7 @@ where
                                         // Group header rows have far fewer cells (one per group),
                                         // so the cost of rendering all of them is negligible.
                                         this.children(row_cells.iter().filter_map(|cell| {
-                                            if cell.start_leaf_col_ix >= left_columns_count {
+                                            if scrollable_cols.contains(&cell.start_leaf_col_ix) {
                                                 if cell.is_leaf {
                                                     if let Some(ix) = cell.leaf_col_ix {
                                                         return Some(
@@ -2229,6 +2276,75 @@ where
                         }),
                     )),
             )
+            .when(right_columns_start < total_cols, |this| {
+                this.child(self.render_fixed_head_cols(
+                    right_columns_start..total_cols,
+                    ColumnFixed::Right,
+                    window,
+                    cx,
+                ))
+            })
+    }
+
+    /// Render the header cells of the fixed columns `cols` pinned to `side`,
+    /// including group header cells that start in `cols`.
+    fn render_fixed_head_cols(
+        &mut self,
+        cols: Range<usize>,
+        side: ColumnFixed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = cx.entity();
+        let header_row_height = self.header_row_height();
+        let layout = self.header_layout.clone();
+
+        h_flex()
+            .relative()
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().tokens.table_head)
+            .child(
+                v_flex()
+                    .min_w_full()
+                    .flex_shrink_0()
+                    .children(layout.iter().map(|row_cells| {
+                        h_flex()
+                            .min_w_full()
+                            .h(header_row_height)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .children(row_cells.iter().filter_map(|cell| {
+                                if !cols.contains(&cell.start_leaf_col_ix) {
+                                    return None;
+                                }
+
+                                if cell.is_leaf {
+                                    let ix = cell.leaf_col_ix?;
+                                    Some(self.render_th(ix, window, cx).into_any_element())
+                                } else {
+                                    Some(
+                                        self.delegate_mut()
+                                            .render_group_th(
+                                                &cell.label,
+                                                cell.col_span,
+                                                cell.width,
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                    )
+                                }
+                            }))
+                    })),
+            )
+            .children(self.render_fixed_cols_border(side, cx))
+            .on_prepaint(move |bounds, _, cx| {
+                view.update(cx, |table, _| match side {
+                    ColumnFixed::Left => table.fixed_head_cols_bounds = bounds,
+                    ColumnFixed::Right => table.fixed_right_head_cols_bounds = bounds,
+                })
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2236,7 +2352,7 @@ where
         &mut self,
         row_ix: usize,
         rows_count: usize,
-        left_columns_count: usize,
+        scrollable_cols: Range<usize>,
         col_sizes: Rc<Vec<gpui::Size<Pixels>>>,
         columns_count: usize,
         is_filled: bool,
@@ -2247,7 +2363,7 @@ where
         // `selected_row()` is `None` outside row mode, so a selected cell or
         // column never highlights its row.
         let is_selected = self.selected_row() == Some(row_ix);
-        let view = cx.entity().clone();
+        let view = cx.entity();
         let row_height = self.options.size.table_row_height();
 
         if row_ix < rows_count {
@@ -2256,11 +2372,18 @@ where
 
             let mut tr = self.delegate.render_tr(row_ix, window, cx);
             let style = tr.style().clone();
+            // As with cell labels, only build the name when it can be read.
+            let label = if window.is_a11y_active() || cfg!(feature = "test-support") {
+                self.delegate.row_label(row_ix, cx)
+            } else {
+                None
+            };
 
             tr.test_support()
                 .role(gpui::Role::Row)
                 // Row 0 is the header row.
                 .aria_row_index(row_ix + 1)
+                .when_some(label, |this, label| this.aria_label(label))
                 .aria_selected(is_selected)
                 // While the table has focus, the selected row is the focused
                 // node for assistive technology.
@@ -2286,93 +2409,14 @@ where
                 .when(self.cell_selectable && self.row_header, |this| {
                     this.child(self.render_row_header_cell(row_ix, false, cx))
                 })
-                .when(left_columns_count > 0, |this| {
-                    // Left fixed columns
-                    this.child(
-                        h_flex()
-                            .relative()
-                            .h_full()
-                            .children({
-                                let mut items = Vec::with_capacity(left_columns_count);
-
-                                (0..left_columns_count).for_each(|col_ix| {
-                                    let is_cell_selected =
-                                        self.selected_cell() == Some((row_ix, col_ix));
-                                    let is_cell_right_clicked =
-                                        self.right_clicked_cell == Some((row_ix, col_ix));
-
-                                    items.push(
-                                        self.render_col_wrap(Some(row_ix), col_ix, window, cx)
-                                            .child(
-                                                self.a11y_cell(
-                                                    self.render_cell(
-                                                        Some(row_ix),
-                                                        col_ix,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .id(format!("table-cell:{}:{}", row_ix, col_ix))
-                                                    .test_support(),
-                                                    row_ix,
-                                                    col_ix,
-                                                    window,
-                                                    cx,
-                                                )
-                                                .relative()
-                                                .child(
-                                                    self.measure_render_td(
-                                                        row_ix, col_ix, window, cx,
-                                                    ),
-                                                )
-                                                .when(is_cell_selected, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .absolute()
-                                                            .inset_0()
-                                                            .bg(cx.theme().tokens.table_active),
-                                                    )
-                                                })
-                                                .when(
-                                                    is_cell_right_clicked && !is_cell_selected,
-                                                    |this| {
-                                                        this.child(
-                                                            div()
-                                                                .absolute()
-                                                                .inset_0()
-                                                                .border_1()
-                                                                .border_color(
-                                                                    cx.theme()
-                                                                        .table_active_border
-                                                                        .opacity(0.5),
-                                                                ),
-                                                        )
-                                                    },
-                                                )
-                                                .when(self.cell_selectable, |this| {
-                                                    this.on_click(cx.listener(
-                                                        move |table, e, window, cx| {
-                                                            table.on_cell_click(
-                                                                e, row_ix, col_ix, window, cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .on_mouse_down(
-                                                        MouseButton::Right,
-                                                        cx.listener(move |table, e, window, cx| {
-                                                            table.on_cell_right_click(
-                                                                e, row_ix, col_ix, window, cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                }),
-                                            ),
-                                    );
-                                });
-
-                                items
-                            })
-                            .children(self.render_fixed_cols_border(cx)),
-                    )
+                .when(scrollable_cols.start > 0, |this| {
+                    this.child(self.render_fixed_cells(
+                        row_ix,
+                        0..scrollable_cols.start,
+                        ColumnFixed::Left,
+                        window,
+                        cx,
+                    ))
                 })
                 .child(
                     h_flex()
@@ -2387,10 +2431,11 @@ where
                                 Axis::Horizontal,
                                 col_sizes,
                                 {
+                                    let scrollable_cols = scrollable_cols.clone();
                                     move |table, visible_range: Range<usize>, window, cx| {
                                         table.update_visible_range_if_need(
                                             visible_range.clone(),
-                                            columns_count.saturating_sub(left_columns_count),
+                                            scrollable_cols.len(),
                                             Axis::Horizontal,
                                             window,
                                             cx,
@@ -2401,7 +2446,7 @@ where
                                         );
 
                                         visible_range.for_each(|col_ix| {
-                                            let col_ix = col_ix + left_columns_count;
+                                            let col_ix = col_ix + scrollable_cols.start;
                                             let is_cell_selected =
                                                 table.selected_cell() == Some((row_ix, col_ix));
                                             let is_cell_right_clicked =
@@ -2435,10 +2480,18 @@ where
                                                         ))
                                                         .when(is_cell_selected, |this| {
                                                             this.child(
-                                                                div().absolute().inset_0().bg(cx
-                                                                    .theme()
-                                                                    .tokens
-                                                                    .table_active),
+                                                                div()
+                                                                    .absolute()
+                                                                    .inset_0()
+                                                                    .bg(cx
+                                                                        .theme()
+                                                                        .tokens
+                                                                        .table_active)
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        cx.theme()
+                                                                            .table_active_border,
+                                                                    ),
                                                             )
                                                         })
                                                         .when(
@@ -2493,6 +2546,15 @@ where
                         )
                         .child(self.delegate.render_last_empty_col(window, cx)),
                 )
+                .when(scrollable_cols.end < self.col_groups.len(), |this| {
+                    this.child(self.render_fixed_cells(
+                        row_ix,
+                        scrollable_cols.end..self.col_groups.len(),
+                        ColumnFixed::Right,
+                        window,
+                        cx,
+                    ))
+                })
                 // Row selected style
                 .when(is_selected, |this| {
                     let bg = if cx.theme().list.active_highlight {
@@ -2559,6 +2621,75 @@ where
                 .child(self.delegate.render_last_empty_col(window, cx))
                 .into_any_element()
         }
+    }
+
+    /// Render the body cells of the fixed columns `cols` pinned to `side`.
+    fn render_fixed_cells(
+        &mut self,
+        row_ix: usize,
+        cols: Range<usize>,
+        side: ColumnFixed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items: Vec<_> = cols
+            .map(|col_ix| {
+                let is_cell_selected = self.selected_cell() == Some((row_ix, col_ix));
+                let is_cell_right_clicked = self.right_clicked_cell == Some((row_ix, col_ix));
+
+                self.render_col_wrap(Some(row_ix), col_ix, window, cx)
+                    .child(
+                        self.a11y_cell(
+                            self.render_cell(Some(row_ix), col_ix, window, cx)
+                                .id(format!("table-cell:{}:{}", row_ix, col_ix))
+                                .test_support(),
+                            row_ix,
+                            col_ix,
+                            window,
+                            cx,
+                        )
+                        .relative()
+                        .child(self.measure_render_td(row_ix, col_ix, window, cx))
+                        .when(is_cell_selected, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(cx.theme().tokens.table_active)
+                                    .border_1()
+                                    .border_color(cx.theme().table_active_border),
+                            )
+                        })
+                        .when(is_cell_right_clicked && !is_cell_selected, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_1()
+                                    .border_color(cx.theme().table_active_border.opacity(0.5)),
+                            )
+                        })
+                        .when(self.cell_selectable, |this| {
+                            this.on_click(cx.listener(move |table, e, window, cx| {
+                                table.on_cell_click(e, row_ix, col_ix, window, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |table, e, window, cx| {
+                                    table.on_cell_right_click(e, row_ix, col_ix, window, cx);
+                                }),
+                            )
+                        }),
+                    )
+            })
+            .collect();
+
+        h_flex()
+            .relative()
+            .h_full()
+            .flex_shrink_0()
+            .children(items)
+            .children(self.render_fixed_cols_border(side, cx))
     }
 
     /// Calculate the extra rows needed to fill the table empty space when `stripe` is true.
@@ -2636,6 +2767,7 @@ where
                 .child(
                     Scrollbar::vertical(&self.vertical_scroll_handle)
                         .viewport_from_layout()
+                        .when_some(self.options.scrollbar_mode, |this, mode| this.mode(mode))
                         .max_fps(60),
                 ),
         )
@@ -2649,10 +2781,14 @@ where
         div()
             .absolute()
             .left(self.fixed_head_cols_bounds.size.width)
-            .right_0()
+            .right(self.fixed_right_head_cols_bounds.size.width)
             .bottom_0()
             .h(Scrollbar::width())
-            .child(Scrollbar::horizontal(&self.horizontal_scroll_handle).viewport_from_layout())
+            .child(
+                Scrollbar::horizontal(&self.horizontal_scroll_handle)
+                    .viewport_from_layout()
+                    .when_some(self.options.scrollbar_mode, |this, mode| this.mode(mode)),
+            )
     }
 }
 
@@ -2674,11 +2810,7 @@ where
         self.measure(window, cx);
 
         let columns_count = self.delegate.columns_count(cx);
-        let left_columns_count = self
-            .col_groups
-            .iter()
-            .filter(|col| self.col_fixed && col.column.fixed == Some(ColumnFixed::Left))
-            .count();
+        let scrollable_cols = self.scrollable_cols();
         let rows_count = self.delegate.rows_count(cx);
         let loading = self.delegate.loading(cx);
 
@@ -2730,9 +2862,9 @@ where
             .test_support()
             .size_full()
             .overflow_hidden()
-            .child(self.render_table_header(left_columns_count, window, cx))
+            .child(self.render_table_header(scrollable_cols.clone(), window, cx))
             .context_menu({
-                let view = cx.entity().clone();
+                let view = cx.entity();
                 move |this, window: &mut Window, cx: &mut Context<PopupMenu>| {
                     if let Some(row_ix) = view.read(cx).right_clicked_row {
                         view.update(cx, |menu, cx| {
@@ -2760,8 +2892,9 @@ where
                                         let col_sizes: Rc<Vec<gpui::Size<Pixels>>> = Rc::new(
                                             table
                                                 .col_groups
+                                                .get(scrollable_cols.clone())
+                                                .unwrap_or_default()
                                                 .iter()
-                                                .skip(left_columns_count)
                                                 .map(|col| gpui::Size {
                                                     width: col.width,
                                                     height: px(0.),
@@ -2783,14 +2916,8 @@ where
                                             cx,
                                         );
 
-                                        if visible_range.end > rows_count {
-                                            table.scroll_to_row(
-                                                std::cmp::min(
-                                                    visible_range.start,
-                                                    rows_count.saturating_sub(1),
-                                                ),
-                                                cx,
-                                            );
+                                        if visible_range.start >= rows_count {
+                                            table.scroll_to_row(rows_count.saturating_sub(1), cx);
                                         }
 
                                         let mut items = Vec::with_capacity(
@@ -2803,7 +2930,7 @@ where
                                             items.push(table.render_table_row(
                                                 row_ix,
                                                 rows_count,
-                                                left_columns_count,
+                                                scrollable_cols.clone(),
                                                 col_sizes.clone(),
                                                 columns_count,
                                                 is_filled,
@@ -2886,7 +3013,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use gpui::{App, Entity, TestAppContext};
+    use gpui::{AnyView, App, Entity, StyleRefinement, TestAppContext};
 
     use super::*;
 
@@ -2983,6 +3110,135 @@ mod tests {
                 .y)
                 > end
         );
+    }
+
+    #[gpui::test]
+    fn programmatic_selection_keeps_the_viewport_but_keyboard_reveals(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            BounceTable(cx.new(|cx| TableState::new(BounceDelegate, window, cx)))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let state = view.read_with(cx, |view, _| view.0.clone());
+        let offset = |cx: &mut gpui::VisualTestContext| {
+            state.read_with(cx, |state, _| {
+                state
+                    .vertical_scroll_handle
+                    .0
+                    .borrow()
+                    .base_handle
+                    .offset()
+                    .y
+            })
+        };
+
+        // Select row 0, then scroll far away from it.
+        state.update(cx, |state, cx| state.set_selected_row(0, cx));
+        state.update(cx, |state, cx| state.scroll_to_row(39, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let scrolled = offset(cx);
+        assert!(scrolled < px(0.));
+
+        // A refresh re-asserts the selection on another off-screen row.
+        state.update(cx, |state, cx| state.set_selected_row(2, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(offset(cx), scrolled);
+        state.update(cx, |state, cx| state.set_selected_cell(1, 0, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(offset(cx), scrolled);
+        state.update(cx, |state, cx| {
+            state.set_selection(TableSelection::Row(3), cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(offset(cx), scrolled);
+
+        // Keyboard navigation still brings the selection into view.
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.action_select_next(&SelectDown, window, cx)
+            })
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_row()),
+            Some(4)
+        );
+        assert!(offset(cx) > scrolled);
+    }
+
+    struct ThreeRowsDelegate;
+
+    impl TableDelegate for ThreeRowsDelegate {
+        fn columns_count(&self, _: &App) -> usize {
+            1
+        }
+        fn rows_count(&self, _: &App) -> usize {
+            3
+        }
+        fn column(&self, _: usize, _: &App) -> Column {
+            Column::new("value", "Value")
+        }
+        fn render_td(
+            &mut self,
+            row: usize,
+            _: usize,
+            _: &mut Window,
+            _: &mut Context<TableState<Self>>,
+        ) -> impl IntoElement {
+            div().child(row.to_string())
+        }
+    }
+
+    /// Holds the table, and counts how often it is drawn.
+    struct StripedPanel {
+        table: Entity<TableState<ThreeRowsDelegate>>,
+        renders: usize,
+    }
+
+    impl Render for StripedPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div()
+                .size_full()
+                .child(DataTable::new(&self.table).stripe(true))
+        }
+    }
+
+    /// Draws the panel as a cached view, the way `TabPanel` draws a dock panel.
+    struct CachedPanel(Entity<StripedPanel>);
+
+    impl Render for CachedPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(240.))
+                .h(px(400.))
+                .child(AnyView::from(self.0.clone()).cached(StyleRefinement::default().size_full()))
+        }
+    }
+
+    /// The filler rows a striped table adds below its last row must not make
+    /// it scroll, and so notify, every time it is drawn. That kept a cached
+    /// view holding the table from ever being reused.
+    #[gpui::test]
+    fn striped_table_with_few_rows_lets_a_cached_view_be_reused(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let table = cx.new(|cx| TableState::new(ThreeRowsDelegate, window, cx));
+            CachedPanel(cx.new(|_| StripedPanel { table, renders: 0 }))
+        });
+        let panel = view.read_with(cx, |view, _| view.0.clone());
+        let table = panel.read_with(cx, |panel, _| panel.table.clone());
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        // Drawn again now that it knows its height, with the filler rows.
+        table.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        let renders = panel.read_with(cx, |panel, _| panel.renders);
+        draw(cx);
+        draw(cx);
+        assert_eq!(panel.read_with(cx, |panel, _| panel.renders), renders);
     }
 
     impl TableDelegate for WidthsDelegate {

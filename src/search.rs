@@ -7,12 +7,12 @@ pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if haystack.len() < needle.len() {
-        return false;
-    }
 
     // Fast-path: ASCII matching does zero heap allocations.
     if haystack.is_ascii() && needle.is_ascii() {
+        if haystack.len() < needle.len() {
+            return false;
+        }
         let n = needle.as_bytes();
         let h = haystack.as_bytes();
         return h
@@ -87,5 +87,21 @@ mod tests {
         assert!(matches("Chapter 1", path, Some("Bleach"), "bleach"));
         assert!(matches("Chapter 1", path, None, "manga"));
         assert!(matches("Chapter 1", path, None, "ch01"));
+    }
+
+    #[test]
+    fn matches_unicode_case_folding_changing_byte_length() {
+        // Kelvin sign U+212A (3 UTF-8 bytes) folds to 'k' (1 byte).
+        assert!(contains_ignore_case("k", "\u{212A}"));
+        assert!(contains_ignore_case("kelvin", "\u{212A}elvin"));
+        assert!(contains_ignore_case("\u{212A}elvin", "kelvin"));
+
+        // Turkish capital I with dot U+0130 (2 bytes) folds to "i\u{0307}" (3 bytes).
+        assert!(contains_ignore_case("\u{0130}stanbul", "i\u{0307}stanbul"));
+        assert!(contains_ignore_case("i\u{0307}stanbul", "\u{0130}stanbul"));
+
+        // Capital sharp S U+1E9E (3 bytes) folds to 'ß' U+00DF (2 bytes).
+        assert!(contains_ignore_case("ß", "\u{1E9E}"));
+        assert!(contains_ignore_case("\u{1E9E}", "ß"));
     }
 }

@@ -224,6 +224,9 @@ pub fn arrival_offset(arrive: Arrive, max: (f32, f32)) -> (f32, f32) {
 }
 
 pub fn clamp_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
     zoom.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
@@ -260,7 +263,7 @@ pub fn classify_image_aspect_ratio(
     threshold: f32,
     typical_portrait: bool,
 ) -> PageClassification {
-    if width < MIN_SPREAD_DIMENSION || height < MIN_SPREAD_DIMENSION {
+    if width < MIN_SPREAD_DIMENSION || height < MIN_SPREAD_DIMENSION || !threshold.is_finite() {
         return PageClassification::Single;
     }
     if width <= height {
@@ -467,101 +470,6 @@ pub fn visual_spread(spread: SpreadPages, direction: ReadingDirection) -> Visual
     }
 }
 
-/// Total number of spreads for a book with `total_pages`.
-pub fn total_spreads(total_pages: usize, layout: PageLayout, first_page_is_cover: bool) -> usize {
-    if total_pages == 0 {
-        return 0;
-    }
-    match layout {
-        PageLayout::Single => total_pages,
-        PageLayout::Double => {
-            if first_page_is_cover {
-                if total_pages == 1 {
-                    1
-                } else {
-                    1 + (total_pages - 1).div_ceil(2)
-                }
-            } else {
-                total_pages.div_ceil(2)
-            }
-        }
-    }
-}
-
-/// Computes the spread index for a given `page_index`.
-pub fn spread_index_for_page(
-    page_index: usize,
-    total_pages: usize,
-    layout: PageLayout,
-    first_page_is_cover: bool,
-) -> usize {
-    if total_pages == 0 || page_index >= total_pages {
-        return 0;
-    }
-    match layout {
-        PageLayout::Single => page_index,
-        PageLayout::Double => {
-            if first_page_is_cover {
-                if page_index == 0 {
-                    0
-                } else {
-                    1 + (page_index - 1) / 2
-                }
-            } else {
-                page_index / 2
-            }
-        }
-    }
-}
-
-/// Retrieves the logical `SpreadPages` for a given `spread_index`.
-pub fn pages_for_spread(
-    spread_index: usize,
-    total_pages: usize,
-    layout: PageLayout,
-    first_page_is_cover: bool,
-) -> Option<SpreadPages> {
-    if total_pages == 0 {
-        return None;
-    }
-    match layout {
-        PageLayout::Single => {
-            if spread_index < total_pages {
-                Some(SpreadPages::new(spread_index, None))
-            } else {
-                None
-            }
-        }
-        PageLayout::Double => {
-            let total_s = total_spreads(total_pages, layout, first_page_is_cover);
-            if spread_index >= total_s {
-                return None;
-            }
-            if first_page_is_cover {
-                if spread_index == 0 {
-                    Some(SpreadPages::new(0, None))
-                } else {
-                    let p1 = 1 + (spread_index - 1) * 2;
-                    let p2 = if p1 + 1 < total_pages {
-                        Some(p1 + 1)
-                    } else {
-                        None
-                    };
-                    Some(SpreadPages::new(p1, p2))
-                }
-            } else {
-                let p1 = spread_index * 2;
-                let p2 = if p1 + 1 < total_pages {
-                    Some(p1 + 1)
-                } else {
-                    None
-                };
-                Some(SpreadPages::new(p1, p2))
-            }
-        }
-    }
-}
-
 /// Whether the viewport is suitable for dual-page presentation.
 /// Narrow portrait windows fall back to single page so text remains legible.
 pub fn is_dual_spread_effective(vp: &Viewport) -> bool {
@@ -652,6 +560,37 @@ pub fn spread_max_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn total_spreads(total_pages: usize, layout: PageLayout, first_page_is_cover: bool) -> usize {
+        SpreadPlan::new(total_pages, layout, first_page_is_cover, |_| {
+            PageClassification::Single
+        })
+        .total_spreads()
+    }
+
+    fn spread_index_for_page(
+        page_index: usize,
+        total_pages: usize,
+        layout: PageLayout,
+        first_page_is_cover: bool,
+    ) -> usize {
+        SpreadPlan::new(total_pages, layout, first_page_is_cover, |_| {
+            PageClassification::Single
+        })
+        .spread_index_for_page(page_index)
+    }
+
+    fn pages_for_spread(
+        spread_index: usize,
+        total_pages: usize,
+        layout: PageLayout,
+        first_page_is_cover: bool,
+    ) -> Option<SpreadPages> {
+        SpreadPlan::new(total_pages, layout, first_page_is_cover, |_| {
+            PageClassification::Single
+        })
+        .pages_for_spread(spread_index)
+    }
 
     const VP: Viewport = Viewport {
         width: 800.0,
@@ -1031,5 +970,21 @@ mod tests {
             Some(SpreadPages::single_image_spread(1))
         );
         assert_eq!(plan.pages_for_spread(2), Some(SpreadPages::new(2, None)));
+    }
+
+    #[test]
+    fn non_finite_zoom_and_threshold_are_handled_safely() {
+        assert_eq!(clamp_zoom(f32::NAN), 1.0);
+        assert_eq!(clamp_zoom(f32::INFINITY), 1.0);
+        assert_eq!(clamp_zoom(f32::NEG_INFINITY), 1.0);
+
+        assert_eq!(
+            classify_image_aspect_ratio(2000, 1000, f32::NAN, true),
+            PageClassification::Single
+        );
+        assert_eq!(
+            classify_image_aspect_ratio(2000, 1000, f32::INFINITY, true),
+            PageClassification::Single
+        );
     }
 }

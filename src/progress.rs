@@ -6,11 +6,12 @@
 //! from static library collection metadata, eliminating full-library serialization and SSD write
 //! amplification on page turns.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::library::{DataDirs, Library};
 
@@ -31,6 +32,25 @@ pub struct BookProgress {
     pub last_read: Option<u64>,
 }
 
+/// Tracks whether `progress.json` on disk has already been verified or written
+/// cleanly in this session, avoiding redundant read+parse checks on every save.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedDiskFlag(pub(crate) Arc<AtomicBool>);
+
+impl Default for VerifiedDiskFlag {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl PartialEq for VerifiedDiskFlag {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifiedDiskFlag {}
+
 /// Bounded collection of reading progress records, stored in `progress.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressStore {
@@ -40,6 +60,8 @@ pub struct ProgressStore {
     pub entries: BTreeMap<String, BookProgress>,
     #[serde(skip)]
     pub mutation_seq: u64,
+    #[serde(skip)]
+    verified_on_disk: VerifiedDiskFlag,
 }
 
 impl Default for ProgressStore {
@@ -48,6 +70,7 @@ impl Default for ProgressStore {
             version: PROGRESS_VERSION,
             entries: BTreeMap::new(),
             mutation_seq: 0,
+            verified_on_disk: VerifiedDiskFlag::default(),
         }
     }
 }
@@ -119,6 +142,25 @@ impl ProgressStore {
         }
     }
 
+    /// Remove progress records for a batch of book identifiers.
+    ///
+    /// Returns the number of records actually removed.
+    pub fn remove_batch<'a, I>(&mut self, book_ids: I) -> usize
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut count = 0;
+        for id in book_ids {
+            if self.entries.remove(id).is_some() {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        }
+        count
+    }
+
     /// Reset all progress entries (e.g. clear all data).
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
@@ -128,7 +170,15 @@ impl ProgressStore {
     }
 
     /// Populate progress records from a `Library` snapshot (used for migration from `library.json`).
+    ///
+    /// Also prunes progress records for books that are no longer present in the library,
+    /// preventing stale progress resurrection when a canonical path is re-imported.
     pub fn harvest_from_library(&mut self, library: &Library) -> usize {
+        let valid_ids: HashSet<&str> = library.books().iter().map(|b| b.id.as_str()).collect();
+        let initial_len = self.entries.len();
+        self.entries.retain(|id, _| valid_ids.contains(id.as_str()));
+        let pruned = initial_len.saturating_sub(self.entries.len());
+
         let mut count = 0;
         for book in library.books() {
             if book.opened || book.current_page > 0 || book.last_read.is_some() {
@@ -143,7 +193,7 @@ impl ProgressStore {
                 count += 1;
             }
         }
-        if count > 0 {
+        if count > 0 || pruned > 0 {
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
         }
         count
@@ -151,122 +201,228 @@ impl ProgressStore {
 
     /// Overlay all tracked progress records onto the books in `library`.
     pub fn apply_to_library(&self, library: &mut Library) {
-        for (id, progress) in &self.entries {
-            library.update_progress(
-                id,
-                progress.current_page,
-                progress.opened,
-                progress.last_read,
-            );
+        if self.entries.is_empty() {
+            return;
+        }
+        for book in library.books_mut() {
+            if let Some(progress) = self.entries.get(&book.id) {
+                book.current_page = progress.current_page;
+                book.opened = progress.opened;
+                book.last_read = progress.last_read;
+            }
+        }
+    }
+}
+
+/// Detailed outcome of loading `progress.json` during startup.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProgressLoadOutcome {
+    /// File loaded cleanly.
+    Loaded(ProgressStore),
+    /// File does not exist (first run or clean state).
+    Missing,
+    /// Progress file was corrupted; safely renamed/backed up to `backup_path`.
+    CorruptedRecovered {
+        backup_path: std::path::PathBuf,
+        error: String,
+    },
+    /// Progress file was corrupted; backup rename failed, original preserved at `file_path`.
+    CorruptedBackupFailed {
+        file_path: std::path::PathBuf,
+        error: String,
+        backup_error: String,
+    },
+    /// Genuine I/O error reading the progress file (e.g. permission denied).
+    IoError(String),
+}
+
+/// Find a safe backup path that does not collide with existing backup files.
+pub fn find_safe_corrupt_backup_path(file: &std::path::Path) -> std::path::PathBuf {
+    let parent = file.parent().unwrap_or(std::path::Path::new("."));
+    let stem = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("progress.json");
+    let primary = parent.join(format!("{stem}.corrupt"));
+    if !primary.exists() {
+        return primary;
+    }
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts_path = parent.join(format!("{stem}.corrupt.{timestamp}"));
+    if !ts_path.exists() {
+        return ts_path;
+    }
+
+    for seq in 1..=1000 {
+        let seq_path = parent.join(format!("{stem}.corrupt.{timestamp}.{seq}"));
+        if !seq_path.exists() {
+            return seq_path;
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!("{stem}.corrupt.{nanos}"))
+}
+
+/// Safely move a corrupted file to a non-colliding `.corrupt` backup path.
+///
+/// Prefers atomic `fs::rename`. If `rename` fails, falls back to `fs::copy` +
+/// byte-length verification before removing the original file. Any partial or
+/// unverified backup is cleaned up before returning `Err` so the original file
+/// remains the sole intact copy on disk.
+pub(crate) fn backup_corrupt_file(
+    file: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let backup = find_safe_corrupt_backup_path(file);
+    backup_corrupt_file_with(
+        file,
+        &backup,
+        |src, dst| fs::rename(src, dst),
+        |src, dst| fs::copy(src, dst),
+        |p| fs::remove_file(p),
+    )
+    .map(|()| backup)
+}
+
+pub(crate) fn backup_corrupt_file_with<FRename, FCopy, FRemove>(
+    file: &std::path::Path,
+    backup: &std::path::Path,
+    rename_fn: FRename,
+    copy_fn: FCopy,
+    remove_fn: FRemove,
+) -> std::result::Result<(), String>
+where
+    FRename: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    FCopy: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<u64>,
+    FRemove: Fn(&std::path::Path) -> std::io::Result<()>,
+{
+    match rename_fn(file, backup) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            let expected_len = fs::metadata(file).map(|m| m.len()).map_err(|e| {
+                format!("{rename_err}; failed to stat source before fallback copy: {e}")
+            })?;
+            match copy_fn(file, backup) {
+                Ok(copied) if copied == expected_len => {
+                    if let Err(remove_err) = remove_fn(file) {
+                        let _ = remove_fn(backup);
+                        return Err(format!(
+                            "{rename_err}; fallback copy succeeded but removing original failed: {remove_err}"
+                        ));
+                    }
+                    Ok(())
+                }
+                Ok(copied) => {
+                    let _ = remove_fn(backup);
+                    Err(format!(
+                        "{rename_err}; fallback copy incomplete ({copied} != {expected_len} bytes)"
+                    ))
+                }
+                Err(copy_err) => {
+                    let _ = remove_fn(backup);
+                    Err(format!("{rename_err}; fallback copy failed: {copy_err}"))
+                }
+            }
+        }
+    }
+}
+
+impl ProgressStore {
+    /// Load `progress.json` with an explicit recovery outcome.
+    ///
+    /// Distinguishes clean loads, missing files, successfully backed up corruption,
+    /// failed backup attempts (preserving the original malformed bytes), and genuine I/O errors.
+    pub fn load_with_outcome(dirs: &DataDirs) -> ProgressLoadOutcome {
+        let file = dirs.progress_file();
+        crate::library::cleanup_stale_tmp_files(&file, "progress.tmp.", "progress.json.tmp");
+
+        let text = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ProgressLoadOutcome::Missing;
+            }
+            Err(err) => return ProgressLoadOutcome::IoError(err.to_string()),
+        };
+
+        match serde_json::from_str::<ProgressStore>(&text) {
+            Ok(store) => {
+                store.verified_on_disk.0.store(true, Ordering::Release);
+                ProgressLoadOutcome::Loaded(store)
+            }
+            Err(err) => match backup_corrupt_file(&file) {
+                Ok(backup_path) => ProgressLoadOutcome::CorruptedRecovered {
+                    backup_path,
+                    error: err.to_string(),
+                },
+                Err(backup_error) => ProgressLoadOutcome::CorruptedBackupFailed {
+                    file_path: file.clone(),
+                    error: err.to_string(),
+                    backup_error,
+                },
+            },
         }
     }
 
     /// Load `progress.json` from disk.
     ///
     /// If the file does not exist, returns an empty `ProgressStore`.
-    /// If corrupted, renames the corrupted file to `.corrupt` and returns an error.
+    /// If corrupted, renames the corrupted file safely without clobbering existing backups,
+    /// and returns an error.
     pub fn load(dirs: &DataDirs) -> Result<Self> {
-        let file = dirs.progress_file();
-
-        // Clean up leftover temporary files from prior crashes or ungraceful shutdowns
-        if let Some(parent) = file.parent()
-            && let Ok(entries) = fs::read_dir(parent)
-        {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && (name.starts_with("progress.tmp.") || name == "progress.json.tmp")
-                {
-                    let _ = fs::remove_file(p);
-                }
+        match Self::load_with_outcome(dirs) {
+            ProgressLoadOutcome::Loaded(store) => Ok(store),
+            ProgressLoadOutcome::Missing => Ok(Self::default()),
+            ProgressLoadOutcome::CorruptedRecovered { backup_path, error } => {
+                anyhow::bail!(
+                    "progress file was corrupted ({error}) and moved to {}; starting with fresh progress",
+                    backup_path.display()
+                )
             }
-        }
-
-        let text = match fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err).with_context(|| format!("reading {}", file.display())),
-        };
-
-        match serde_json::from_str::<ProgressStore>(&text) {
-            Ok(store) => Ok(store),
-            Err(err) => {
-                // Back up corrupted progress file instead of silently clobbering it
-                let backup = file.with_extension("json.corrupt");
-                let _ = fs::rename(&file, &backup);
-                Err(err).with_context(|| {
-                    format!(
-                        "progress file was corrupted and moved to {}; starting with fresh progress",
-                        backup.display()
-                    )
-                })
+            ProgressLoadOutcome::CorruptedBackupFailed {
+                file_path,
+                error,
+                backup_error,
+            } => {
+                anyhow::bail!(
+                    "progress file was corrupted ({error}) and backup failed ({backup_error}); original file preserved at {}",
+                    file_path.display()
+                )
+            }
+            ProgressLoadOutcome::IoError(err) => {
+                anyhow::bail!("reading {}: {err}", dirs.progress_file().display())
             }
         }
     }
 
     /// Write `progress.json` atomically using temp file + fsync + rename + parent dir sync.
     pub fn save(&self, dirs: &DataDirs) -> Result<()> {
-        use std::io::Write as _;
-
         let file = dirs.progress_file();
-        let parent = file
-            .parent()
-            .context("progress file destination has no parent directory")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
 
-        // 1. Serialize in-memory before touching disk
-        let json = serde_json::to_vec_pretty(self)?;
-
-        // 2. Unique temporary file in the same directory (same filesystem mount)
-        static TMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let counter = TMP_SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = parent.join(format!(
-            "progress.tmp.{}.{}.{}",
-            std::process::id(),
-            nanos,
-            counter
-        ));
-
-        // 3. Write and sync temporary file contents
-        let write_and_sync = || -> Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .with_context(|| format!("opening temporary progress file {}", tmp.display()))?;
-
-            f.write_all(&json)
-                .with_context(|| format!("writing to {}", tmp.display()))?;
-            f.sync_all()
-                .with_context(|| format!("synchronizing {}", tmp.display()))?;
-            Ok(())
-        };
-
-        if let Err(err) = write_and_sync() {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-
-        // 4. Atomically replace destination with bounded retry for transient locks (antivirus/indexing)
-        if let Err(err) = crate::library::atomic_replace(&tmp, &file) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("replacing {}", file.display()));
-        }
-
-        // 5. Synchronize parent directory where supported (Unix/Linux/macOS)
-        #[cfg(unix)]
+        // Safety guard: if destination has not yet been verified clean in this session
+        // (e.g. from a failed backup on load), preserve any corrupt data before overwriting.
+        if !self.verified_on_disk.0.load(Ordering::Acquire)
+            && file.exists()
+            && let Ok(existing) = fs::read_to_string(&file)
+            && serde_json::from_str::<ProgressStore>(&existing).is_err()
         {
-            if let Ok(dir_file) = fs::File::open(parent) {
-                let _ = dir_file.sync_all();
-            }
+            backup_corrupt_file(&file).map_err(|backup_err| {
+                anyhow::anyhow!(
+                    "refusing to overwrite corrupt {} before backup succeeds ({backup_err})",
+                    file.display()
+                )
+            })?;
         }
 
+        let json = serde_json::to_vec_pretty(self)?;
+        Library::write_bytes_atomically(&file, "progress", &json)?;
+        self.verified_on_disk.0.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -401,6 +557,220 @@ mod tests {
             !stale2.exists(),
             "stale temp file 2 must be cleaned up on load"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_progress_remove_batch() {
+        let mut store = ProgressStore::new();
+        store.set("book_a", 10, true, Some(100));
+        store.set("book_b", 20, true, Some(200));
+        store.set("book_c", 30, true, Some(300));
+        assert_eq!(store.len(), 3);
+
+        let removed = store.remove_batch(["book_a", "book_c", "nonexistent"]);
+        assert_eq!(removed, 2);
+        assert_eq!(store.len(), 1);
+        assert!(store.get("book_a").is_none());
+        assert!(store.get("book_b").is_some());
+        assert!(store.get("book_c").is_none());
+    }
+
+    #[test]
+    fn test_harvest_prunes_absent_books() {
+        let mut store = ProgressStore::new();
+        store.set("book_orphan_1", 15, true, Some(100));
+        store.set("book_orphan_2", 25, true, Some(200));
+
+        // Create a library with only one book
+        let mut library = Library::default();
+        let book = crate::library::Book {
+            id: "book_present".to_string(),
+            title: "Present Book".to_string(),
+            series: None,
+            path: std::path::PathBuf::from("/tmp/dummy.cbz"),
+            kind: crate::archive::SourceKind::Archive,
+            page_count: 50,
+            current_page: 5,
+            opened: true,
+            added_at: 100,
+            last_read: Some(500),
+            marks: std::collections::BTreeMap::new(),
+            spread_overrides: std::collections::BTreeMap::new(),
+            page_dimensions: std::sync::Arc::default(),
+        };
+        library.add(book);
+
+        assert_eq!(store.len(), 2);
+        let count = store.harvest_from_library(&library);
+        assert_eq!(count, 1);
+        assert_eq!(store.len(), 1);
+        assert!(store.get("book_orphan_1").is_none());
+        assert!(store.get("book_orphan_2").is_none());
+        assert_eq!(store.get("book_present").unwrap().current_page, 5);
+    }
+
+    #[test]
+    fn test_corrupt_progress_outcome_and_backup_preservation() {
+        let tmp =
+            std::env::temp_dir().join(format!("yomu-progress-corrupt-1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.join("data")).unwrap();
+        let file = dirs.progress_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let malformed_bytes = b"{\"version\": 1, \"entries\": { broken json syntax here";
+        fs::write(&file, malformed_bytes).unwrap();
+
+        match ProgressStore::load_with_outcome(&dirs) {
+            ProgressLoadOutcome::CorruptedRecovered { backup_path, error } => {
+                assert!(backup_path.exists(), "backup file must exist on disk");
+                assert_eq!(
+                    fs::read(&backup_path).unwrap(),
+                    malformed_bytes,
+                    "backup must retain exact malformed bytes"
+                );
+                assert!(!file.exists(), "original file must be moved");
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected CorruptedRecovered, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_corrupt_progress_existing_backup_not_overwritten() {
+        let tmp =
+            std::env::temp_dir().join(format!("yomu-progress-corrupt-2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.join("data")).unwrap();
+        let file = dirs.progress_file();
+        let parent = file.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+
+        // 1. Existing pre-existing backup
+        let existing_backup = parent.join("progress.json.corrupt");
+        let first_corrupt_bytes = b"original corrupt backup bytes";
+        fs::write(&existing_backup, first_corrupt_bytes).unwrap();
+
+        // 2. New corrupted progress file
+        let second_corrupt_bytes = b"second corrupt file bytes";
+        fs::write(&file, second_corrupt_bytes).unwrap();
+
+        // 3. Load with outcome
+        match ProgressStore::load_with_outcome(&dirs) {
+            ProgressLoadOutcome::CorruptedRecovered { backup_path, .. } => {
+                assert_ne!(
+                    backup_path, existing_backup,
+                    "must not overwrite existing .corrupt backup"
+                );
+                assert!(backup_path.exists());
+                assert_eq!(
+                    fs::read(&existing_backup).unwrap(),
+                    first_corrupt_bytes,
+                    "existing backup must remain untouched"
+                );
+                assert_eq!(
+                    fs::read(&backup_path).unwrap(),
+                    second_corrupt_bytes,
+                    "new backup must contain second corrupt bytes"
+                );
+            }
+            other => panic!("expected CorruptedRecovered, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_subsequent_save_preserves_unbacked_corrupt_file() {
+        let tmp =
+            std::env::temp_dir().join(format!("yomu-progress-corrupt-3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.join("data")).unwrap();
+        let file = dirs.progress_file();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let damaged_bytes = b"raw damaged bytes on disk";
+        fs::write(&file, damaged_bytes).unwrap();
+
+        // Save a clean store - save must detect damaged bytes and back them up before overwriting
+        let mut store = ProgressStore::new();
+        store.set("book_x", 10, true, Some(12345));
+        store.save(&dirs).expect("save must succeed");
+
+        // Verify the damaged bytes were preserved in a .corrupt backup
+        let backup = dirs
+            .progress_file()
+            .parent()
+            .unwrap()
+            .join("progress.json.corrupt");
+        assert!(
+            backup.exists(),
+            "backup must be created to preserve damaged bytes"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), damaged_bytes);
+
+        // Verify the new progress file is valid
+        let loaded = ProgressStore::load(&dirs).expect("saved file must be valid");
+        assert_eq!(loaded.get("book_x").unwrap().current_page, 10);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn backup_corrupt_file_with_rejects_partial_copy_and_preserves_original() {
+        let tmp = std::env::temp_dir().join(format!("yomu-backup-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("library.json");
+        let backup = tmp.join("library.json.corrupt");
+        fs::write(&src, b"1234567890").unwrap();
+
+        let err = backup_corrupt_file_with(
+            &src,
+            &backup,
+            |_, _| Err(std::io::Error::other("simulated cross-device rename")),
+            |_, dst| {
+                fs::write(dst, b"1234")?;
+                Ok(4)
+            },
+            |p| fs::remove_file(p),
+        )
+        .unwrap_err();
+        assert!(err.contains("incomplete"));
+        assert!(!backup.exists(), "partial backup must be cleaned up");
+        assert_eq!(fs::read(&src).unwrap(), b"1234567890");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn backup_corrupt_file_with_failed_remove_cleans_up_backup_and_preserves_original() {
+        let tmp = std::env::temp_dir().join(format!("yomu-backup-rmfail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("library.json");
+        let backup = tmp.join("library.json.corrupt");
+        fs::write(&src, b"corrupt-payload").unwrap();
+
+        let err = backup_corrupt_file_with(
+            &src,
+            &backup,
+            |_, _| Err(std::io::Error::other("simulated rename error")),
+            |s, dst| fs::copy(s, dst),
+            |p| {
+                if p == src {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked",
+                    ))
+                } else {
+                    fs::remove_file(p)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("removing original failed"));
+        assert!(!backup.exists(), "duplicate backup must be cleaned up");
+        assert_eq!(fs::read(&src).unwrap(), b"corrupt-payload");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

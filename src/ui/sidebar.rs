@@ -9,9 +9,7 @@ use gpui_kit::component::sidebar::{
 use gpui_kit::component::{Collapsible, Icon, Side, h_flex, v_flex};
 use gpui_kit::gpui::Anchor;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, ClickEvent, FontWeight, Pixels, ScrollHandle, Styled, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, Pixels, Styled, Window, div, px};
 
 use super::components::{
     CONTROL_HEIGHT_ACTION, SPACE_SM, TOOLBAR_HEIGHT, button_radius, open_shortcut_str,
@@ -19,7 +17,6 @@ use super::components::{
 };
 use super::theme::UiColors;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainView {
     ContinueReading,
@@ -35,9 +32,7 @@ pub enum SidebarSection {
     AllManga,
 }
 
-pub struct SidebarProps<'a> {
-    #[allow(dead_code)]
-    pub scroll_handle: &'a ScrollHandle,
+pub struct SidebarProps {
     pub collapsed: bool,
     pub current_section: SidebarSection,
     pub continue_reading_count: usize,

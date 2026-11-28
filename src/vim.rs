@@ -63,8 +63,6 @@ pub enum Action {
     QuitApp,
     /// Set or cycle the UI theme. An empty string cycles to the next theme.
     SetTheme(String),
-    /// Something to tell the user (for example a bad command).
-    Message(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

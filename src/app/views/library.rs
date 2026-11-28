@@ -392,13 +392,20 @@ impl Yomu {
         let content_w = grid.content_w;
 
         let mutation_seq = self.library.mutation_seq();
-        let save_seq = self.save_seq;
-        let progress_seq = self.progress_seq;
-        let books_len = self.library.books().len();
         let sort_by = self.library.settings().sort_by;
         let sort_direction = self.library.settings().sort_direction;
         let group_series = self.library.settings().group_series;
         let open_group_str = self.open_group.as_deref();
+        let save_seq = 0;
+        let progress_seq = if matches!(
+            sort_by,
+            yomu::library::SortBy::LastRead | yomu::library::SortBy::Progress
+        ) {
+            self.progress_seq
+        } else {
+            0
+        };
+        let books_len = self.library.books().len();
 
         let mut cache = self.library_row_cache.borrow_mut();
         let is_cached = cache.is_valid(
@@ -479,6 +486,14 @@ impl Yomu {
                 return self.render_empty_library_state(radius, colors, &yomu, query.is_empty());
             }
 
+            let id_to_index: std::collections::HashMap<&str, usize> = self
+                .library
+                .books()
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.id.as_str(), i))
+                .collect();
+
             let mut items: Vec<LibraryItem> = Vec::new();
             if group_series && self.open_group.is_none() {
                 let mut groups = directory_groups(books.iter().copied());
@@ -510,12 +525,7 @@ impl Yomu {
                     .iter()
                     .filter(|b| !grouped_ids.contains(b.id.as_str()))
                 {
-                    let index = self
-                        .library
-                        .books()
-                        .iter()
-                        .position(|b| b.id == book.id)
-                        .unwrap_or(0);
+                    let index = id_to_index.get(book.id.as_str()).copied().unwrap_or(0);
                     items.push(LibraryItem::Book {
                         id: book.id.clone(),
                         index,
@@ -523,12 +533,7 @@ impl Yomu {
                 }
             } else {
                 for book in &books {
-                    let index = self
-                        .library
-                        .books()
-                        .iter()
-                        .position(|b| b.id == book.id)
-                        .unwrap_or(0);
+                    let index = id_to_index.get(book.id.as_str()).copied().unwrap_or(0);
                     items.push(LibraryItem::Book {
                         id: book.id.clone(),
                         index,

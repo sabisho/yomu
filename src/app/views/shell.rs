@@ -29,7 +29,6 @@ impl Yomu {
         let all_manga_count = self.library.books().len();
 
         let sidebar_props = ui::sidebar::SidebarProps {
-            scroll_handle: &self.sidebar_scroll,
             collapsed: is_collapsed,
             current_section: self.active_section,
             continue_reading_count,
@@ -280,11 +279,14 @@ impl Yomu {
             ui::sidebar::MainView::Settings => self.render_settings_content(window, cx),
         };
 
-        let view_key = match &self.active_view {
-            ui::sidebar::MainView::ContinueReading => "continue-reading",
-            ui::sidebar::MainView::AllManga => "all-manga",
-            ui::sidebar::MainView::Details(_) => "details",
-            ui::sidebar::MainView::Settings => "settings",
+        let (view_prefix, view_sub) = match &self.active_view {
+            ui::sidebar::MainView::ContinueReading => ("main-view-fade", "continue-reading"),
+            ui::sidebar::MainView::AllManga => match self.open_group.as_deref() {
+                Some(group) => ("main-view-group-fade", group),
+                None => ("main-view-fade", "all-manga"),
+            },
+            ui::sidebar::MainView::Details(book_id) => ("main-view-details-fade", book_id.as_str()),
+            ui::sidebar::MainView::Settings => ("main-view-fade", "settings"),
         };
         let view_duration = std::time::Duration::from_millis(140);
         let animated_content = gpui_kit::base::animation::EffectTransition::new(view_duration)
@@ -292,7 +294,7 @@ impl Yomu {
             .fade(0.9, 1.0)
             .apply(
                 div().size_full().child(content),
-                (gpui_kit::ElementId::from("main-view-fade"), view_key),
+                (gpui_kit::ElementId::from(view_prefix), view_sub),
             );
 
         gpui_kit::image_cache(self.cover_cache.clone())
@@ -326,8 +328,12 @@ impl Yomu {
                                             .library_scroll_controller
                                             .handle_wheel(event, &scroll_handle)
                                         {
-                                            this.wake();
                                             cx.notify();
+                                        } else if this
+                                            .library_scroll_controller
+                                            .is_awaiting_release()
+                                        {
+                                            this.schedule_library_stillness_check(cx);
                                         }
                                     }))
                                     .on_mouse_down(

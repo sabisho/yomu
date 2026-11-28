@@ -6,12 +6,12 @@ This document is the active operational snapshot for coding agents working on Yo
 
 ## 1. Current Implementation Status
 
-Yomu is a high-performance desktop manga and comic reader built in safe Rust 2024 using **GPUI Kit 0.9.0** (`gpui-fast = 0.1.13` runtime via feature `gpui-fast`) under `#![forbid(unsafe_code)]`.
+Yomu is a high-performance desktop manga and comic reader built in safe Rust 2024 using **GPUI Kit 0.11.0** (`gpui-fast = 0.1.19` runtime via feature `gpui-fast`, `gpui-pre = 0.3.14`) under `#![forbid(unsafe_code)]`.
 
-- **Primary Target:** Linux (Wayland-native with X11 fallback; Nix/devenv native packaging).
+- **Primary Target:** Linux (Wayland-first by default with optional `x11` Cargo feature; Nix/devenv native packaging).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstraction layers.
 - **UI Architecture:** Modern macOS HIG two-pane design (persistent 240px sidebar, context-aware 52px toolbar, responsive content views, edge-to-edge immersive reader with native `ScrollbarMode::Scrolling` auto-hide scrollbars and boundary scroll bounce).
-- **Test Baseline:** **391 active tests** passing (171 core library unit tests in `src/lib.rs`, 220 binary-target UI tests in `src/main.rs`, plus 16 opt-in performance benchmarks; 407 total).
+- **Test Baseline:** **459 active tests** passing (197 core library unit tests in `src/lib.rs`, 262 binary-target UI/CLI tests in `src/main.rs`, plus 18 opt-in benchmarks/ignored tests; 477 total).
 - **Clean Toolchain:** Zero compiler errors, zero warnings under `devenv shell cargo check --all-targets` and `devenv shell cargo clippy --all-targets --all-features -- -D warnings`, fully formatted under `devenv shell cargo fmt --all -- --check`.
 
 ---
@@ -32,7 +32,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Phase 2D.3 (Desktop Integration):** Created `src/app/desktop.rs` handling XDG desktop entry generation and multi-resolution hicolor icon installation (`--install-desktop`).
 - **Phase 2E.1 (Reader Presentation Relocation):** Moved reader visual presentation (`render_reader`, `page_layer`, `reader_header`, `lateral_turners`, `ReaderScrollHandle`) into `src/ui/reader.rs` with pure `ReaderProps`.
 - **Phase 2E.2 (Actions & Context Menus):** Created `src/app/actions.rs` encapsulating context menu generation, action routing, confirmations, series dialogs, and removal workflows.
-- **Phase 2E.3 (View Adapters Decomposition):** Extracted `src/app/views/` (`shell.rs`, `library.rs`, `continue_reading.rs`, `collections.rs`, `history.rs`, `details.rs`, `settings.rs`), reducing `src/main.rs` to ~1,330 lines focused on entry, window setup, texture GC, and root `Render`.
+- **Phase 2E.3 (View Adapters Decomposition):** Extracted `src/app/views/` (`shell.rs`, `library.rs`, `continue_reading.rs`, `details.rs`, `settings.rs`), reducing `src/main.rs` to ~1,000 lines focused on entry, window setup, texture GC, and root `Render`.
 
 ### Phase 3: Performance & Scalability (Completed)
 - **Phase 3.1 (Filesystem Checks Elimination):** Replaced per-book `.exists()` in shell rendering with cached `downloads_count` computed on background executor; replaced synchronous details cover check with async `cover_available: bool`.
@@ -155,7 +155,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Comprehensive Technical Report:** Authored [`docs/audits/ALLOCATOR_DIAGNOSIS_AND_COMPARISON_STAGE_8E.md`](audits/ALLOCATOR_DIAGNOSIS_AND_COMPARISON_STAGE_8E.md).
 
 ### Phase 19: Stage 8F Production Jemalloc Integration & Memory Remediation (Completed)
-- **Target-Specific Global Allocator Integration:** Configured `tikv-jemallocator = "0.6.1"` strictly for Linux GNU targets (`cfg(all(target_os = "linux", target_env = "gnu"))`) in `Cargo.toml` and `src/main.rs`. Windows and macOS deliberately retain their platform-native system allocators.
+- **Target-Specific Global Allocator Integration:** Configured `tikv-jemallocator = "0.7.0"` strictly for Linux GNU targets (`cfg(all(target_os = "linux", target_env = "gnu"))`) in `Cargo.toml` and `src/main.rs`. Windows and macOS deliberately retain their platform-native system allocators.
 - **NixOS Build Fortification Fix:** Configured `[profile.dev.package.tikv-jemalloc-sys]` and `[profile.test.package.tikv-jemalloc-sys]` with `opt-level = 2` to satisfy NixOS's `-D_FORTIFY_SOURCE` requirement across all profiles without modifying Nix packages or linker wrappers.
 - **Native Symbol & Allocator Coverage Verification:** Verified embedded `_rjem_` symbols and `madvise(MADV_DONTNEED)` purge handling. Verified that 100% of Rust heap allocations (page vectors, SIMD resampler buffers, cover caches, GPUI views) route through jemalloc.
 - **Production Wayland Benchmark Verification (Tests A–G):** Peak reading RSS dropped from 640.4 MiB to 484.9 MiB (-155.5 MiB / -24.3%); 300s post-close retention dropped from 640.5 MiB to 473.5 MiB (-167.0 MiB / -26.1%); direct switch memory dropped from 559.0 MiB to 423.5 MiB (-135.5 MiB / -24.2%); average page navigation latency remained identical at 164.6 ms (zero regression). All 380 active tests pass.
@@ -184,6 +184,47 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Comprehensive Technical Report:** Authored [`docs/audits/LIBRARY_SELECTION_GRID_AND_TOOLBAR_REFINEMENT.md`](audits/LIBRARY_SELECTION_GRID_AND_TOOLBAR_REFINEMENT.md).
 
 ---
+
+### Phase 3.5: GPUI Kit 0.11.0 Migration & Dependency Modernization (Completed)
+- **Framework Upgrade:** Migrated `gpui-kit` from `0.9.0` to `=0.11.0` (`gpui-fast 0.1.19`, `gpui-pre 0.3.14`, `gpui-base 0.11.0`, `gpui-kit-assets 0.11.0`).
+- **Wayland-First Configuration:** Configured `default = []` and optional `x11 = ["gpui-kit/x11"]` in `Cargo.toml` with `default-features = false` on `gpui-kit`, eliminating `x11rb` and X11 shared library linkage from default Linux builds while preserving `--features x11`.
+- **Vendored `gpui-component` (`0.11.0`) Reconciliation:** Upgraded `vendor/gpui-component` to `0.11.0` retaining only the 2 `Scrollable` methods (`track_scroll`, `scroll_wheel`), and migrated `popup-menu` test queries in `src/tests.rs` to `gpui_kit::test::TestWindowExt::try_find`.
+- **Dependency Modernization:** Upgraded `zip` to `9.8.2` (updating `list_zip_pages` and zip-bomb test in `src/archive.rs`), `dirs` to `7.0.0`, `toml` to `1.x`, and cleared obsolete `zip` advisory ignores from `.cargo/audit.toml`.
+- **Migration Report:** Authored [`docs/audits/PHASE_3_5_GPUI_KIT_011_MIGRATION_REPORT.md`](audits/PHASE_3_5_GPUI_KIT_011_MIGRATION_REPORT.md).
+
+### Phase 4: Native GPUI Kit 0.11.0 Component Adoption & UI Consistency (Completed)
+- **Audit & Implementation Reports:** Authored [`docs/audits/PHASE_4_UI_COMPONENT_AUDIT.md`](audits/PHASE_4_UI_COMPONENT_AUDIT.md) and [`docs/audits/PHASE_4_IMPLEMENTATION_REPORT.md`](audits/PHASE_4_IMPLEMENTATION_REPORT.md).
+- **Progress & Page Labels:** Removed duplicate manual `div()` progress bar on book covers (`src/ui/library_view.rs`), keeping native `Progress`, and corrected misleading `Ch. x of y` / `Ch. x` labels to `Page x of y` / `Page x` (`src/ui/library_view.rs`, `src/app/views/continue_reading.rs`).
+- **Native Component Adoption:** Adopted `Checkbox` (`.small()`, `.checked()`, `.indeterminate()`, `.tab_stop(false)`) for book/folder selection indicators (`src/ui/library_view.rs`), `Link` for About external URLs (`src/ui/settings_view.rs`), `Switch::on_change` across Settings (`src/ui/settings_view.rs`), `DescriptionList` for Details metadata grids (`src/ui/details.rs`), and removed redundant `.primary()` color overrides (`src/ui/continue_reading.rs`, `src/ui/details.rs`).
+- **Test Baseline:** Added `phase4_checkbox_selection_and_about_links` in `src/tests.rs` (447 active tests passing).
+
+### Phase 5: Architecture, Maintainability & Complexity Reduction (Completed)
+- **Audit & Implementation Reports:** Authored [`docs/audits/PHASE_5_ARCHITECTURE_AUDIT.md`](audits/PHASE_5_ARCHITECTURE_AUDIT.md) and [`docs/audits/PHASE_5_IMPLEMENTATION_REPORT.md`](audits/PHASE_5_IMPLEMENTATION_REPORT.md).
+- **Reader State Decomposition:** Extracted `Reader`, `ContinuousLayoutCache`, and `CachedPageCounter` from `src/ui/reader.rs` into [`src/ui/reader_state.rs`](../src/ui/reader_state.rs), separating presentation from runtime reader state.
+- **Deduplication & Panic-Free Cache Access:** Added `Book::display_page_number(&self)` (`src/library.rs`) across all views, consolidated `cleanup_stale_tmp_files` between `src/library.rs` and `src/progress.rs`, eliminated avoidable `.unwrap()` calls in `src/app/state.rs`, `src/app/views/continue_reading.rs`, and `src/ui/library_view.rs`, and removed stale `#[allow(dead_code)]` on `Yomu::enter_group`.
+- **Test Baseline:** Added `display_page_number_is_zero_when_unopened_and_clamped_when_opened` in `src/library.rs` (448 active tests passing).
+
+### Phase 6: Performance Profiling, Memory Optimization & Runtime Efficiency (Completed)
+- **Audit & Implementation Reports:** Authored [`docs/audits/PHASE_6_PERFORMANCE_AUDIT.md`](audits/PHASE_6_PERFORMANCE_AUDIT.md) and [`docs/audits/PHASE_6_IMPLEMENTATION_REPORT.md`](audits/PHASE_6_IMPLEMENTATION_REPORT.md).
+- **Release-Mode Baseline & Verification:** Measured all 18 `#[ignore]` release benchmarks (`22.5–42 ns` cache hit, `148.71 ms` cold E2E 2400x3600 JPEG decode+resize, `0.001 ms` 10k-book cached scroll, `0.065 µs` 10k-page continuous reader math, `7.92 ms` 200-page CBR session, `+0.58 MB` 100-cycle RSS drift) and live Wayland 2s release RSS (`188,548 kB`).
+- **Targeted Decode Optimization:** Updated `rgb_to_bgra` in `src/imaging.rs` from per-pixel `extend_from_slice` to pre-sized `as_chunks_mut::<4>()`, avoiding per-pixel capacity checks for non-JPEG RGB images.
+
+### Phase 7: Reliability, Persistence & Recovery (Completed)
+- **Audit & Implementation Reports:** Authored [`docs/audits/PHASE_7_RELIABILITY_AUDIT.md`](audits/PHASE_7_RELIABILITY_AUDIT.md) and [`docs/audits/PHASE_7_IMPLEMENTATION_REPORT.md`](audits/PHASE_7_IMPLEMENTATION_REPORT.md).
+- **Library Load & Save Guards (`src/library.rs`, `src/progress.rs`):** Added `LibraryLoadOutcome` (including `UnsupportedVersion`), `fs::copy` backup fallback, and `verified_on_disk` guard in `Library::save` to prevent overwriting newer-schema, unverified non-empty, or unbacked corrupt `library.json` files.
+- **Import Cleanup & Error Visibility (`src/library.rs`, `src/app/state.rs`, `src/app/persistence.rs`):** Added `DataDirs::remove_book_covers` cleanup on cancelled imports after `build_book`, surfaced startup migration save errors, and surfaced background `library.save`/`progress.save` failures via `show_toast` when `!is_quitting`.
+- **Test Baseline:** Added 3 deterministic persistence/recovery tests in `src/library.rs` (451 active tests passing).
+
+### Phase 7.1: Reliability Verification & Hardening (Completed)
+- **Verification Report:** Authored [`docs/audits/PHASE_7_1_VERIFICATION_REPORT.md`](audits/PHASE_7_1_VERIFICATION_REPORT.md).
+- **Hardened Corrupt Backup & Save Guards (`src/progress.rs`, `src/library.rs`):** Added `backup_corrupt_file` / `backup_corrupt_file_with` (exact byte-length verification on `fs::copy` fallback, partial-backup cleanup on copy/remove failure), enforced strict `verified_on_disk` protection against overwriting non-empty `library.json` even when `self.books` is non-empty, cleaned up written covers on mid-`build_book` cancellation, and added `save_error_notified` toast deduplication in `src/app/persistence.rs`.
+- **Test Baseline:** Added 4 deterministic regression tests across `src/progress.rs` and `src/library.rs` (455 active tests passing).
+
+### Phase 8: Linux-First UX, Accessibility & Platform Readiness (Completed)
+- **Audit & Implementation Reports:** Authored [`docs/audits/PHASE_8_UX_PLATFORM_AUDIT.md`](audits/PHASE_8_UX_PLATFORM_AUDIT.md) and [`docs/audits/PHASE_8_IMPLEMENTATION_REPORT.md`](audits/PHASE_8_IMPLEMENTATION_REPORT.md).
+- **Keyboard & Accessibility Improvements:** Added keyboard tab navigation (`up`/`k`, `down`/`j`, `1`–`6`) for `Overlay::Settings` in `src/app/keybindings.rs`, made `SettingsTab::from_index` non-test-only (`src/ui/overlays.rs`), and added `.accessibility_label("More options")` to `details-more-menu-btn` (`src/ui/details.rs`) and `hero-more-btn` (`src/ui/continue_reading.rs`).
+- **Linux Runtime & Cross-Platform Audit:** Verified Wayland release startup (`VmRSS = 187,428 kB`, `SIGTERM` exit `143`) and `--features x11` check; completed code-level macOS/Windows `cfg` audit (physical macOS/Windows runtime and interactive Wayland visuals remain **UNVERIFIED**).
+- **Test Baseline:** Added `phase8_settings_keyboard_tab_navigation_and_more_button_accessibility` in `src/tests.rs` (456 active tests passing).
 
 ## 3. Active Known Limitations & Technical Debt
 

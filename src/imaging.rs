@@ -138,9 +138,12 @@ fn rgb_to_bgra(rgb: &[u8], nw: u32, nh: u32) -> Result<RgbaImage> {
     if chunks.len() < total {
         bail!("rgb buffer smaller than nw * nh * 3");
     }
-    let mut bgra = Vec::with_capacity(total * 4);
-    for src in &chunks[..total] {
-        bgra.extend_from_slice(&[src[2], src[1], src[0], 255]);
+    let mut bgra = vec![0u8; total * 4];
+    for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(&chunks[..total]) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
     }
     RgbaImage::from_raw(nw, nh, bgra).context("failed to create bgra buffer from raw bytes")
 }

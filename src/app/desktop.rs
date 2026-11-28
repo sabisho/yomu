@@ -104,6 +104,73 @@ pub fn install_desktop_integration_to(_data_dir: &Path, _force: bool) -> anyhow:
     anyhow::bail!("Desktop integration installation is only supported on Linux.");
 }
 
+/// Removes XDG desktop entry and icons from `data_dir` without touching user library data.
+///
+/// Returns `Ok(true)` if at least one installed desktop file or icon was removed.
+#[cfg(target_os = "linux")]
+pub fn uninstall_desktop_integration_to(data_dir: &Path) -> anyhow::Result<bool> {
+    let mut removed = false;
+    let mut targets = vec![
+        data_dir.join("pixmaps/yomu.png"),
+        data_dir.join("applications/yomu.desktop"),
+    ];
+    for (sz, _) in HICOLOR_ICON_SIZES {
+        targets.push(data_dir.join(format!("icons/hicolor/{sz}/apps/yomu.png")));
+    }
+
+    for path in targets {
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+            removed = true;
+        }
+    }
+
+    Ok(removed)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn uninstall_desktop_integration_to(_data_dir: &Path) -> anyhow::Result<bool> {
+    anyhow::bail!("Desktop integration removal is only supported on Linux.");
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_desktop_caches(data_dir: &Path) {
+    let hicolor_dir = data_dir.join("icons/hicolor");
+    match std::process::Command::new("gtk-update-icon-cache")
+        .arg("-f")
+        .arg("-t")
+        .arg(&hicolor_dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            println!("Updated icon cache: {}", hicolor_dir.display());
+        }
+        Ok(output) => {
+            eprintln!(
+                "gtk-update-icon-cache notice (exit {}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Err(err) => {
+            eprintln!("gtk-update-icon-cache not available ({err}); skipping cache update.");
+        }
+    }
+
+    let applications_dir = data_dir.join("applications");
+    if let Ok(output) = std::process::Command::new("update-desktop-database")
+        .arg(&applications_dir)
+        .output()
+        && !output.status.success()
+    {
+        eprintln!(
+            "update-desktop-database notice (exit {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+}
+
 /// Installs XDG desktop entry and icons to `$XDG_DATA_HOME` on Linux systems.
 pub fn install_desktop_integration(force: bool) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -117,29 +184,7 @@ pub fn install_desktop_integration(force: bool) -> anyhow::Result<()> {
                 "Installed yomu desktop integration in {}",
                 data_dir.display()
             );
-            let hicolor_dir = data_dir.join("icons/hicolor");
-            match std::process::Command::new("gtk-update-icon-cache")
-                .arg("-f")
-                .arg("-t")
-                .arg(&hicolor_dir)
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    println!("Updated icon cache: {}", hicolor_dir.display());
-                }
-                Ok(output) => {
-                    eprintln!(
-                        "gtk-update-icon-cache notice (exit {}): {}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "gtk-update-icon-cache not available ({err}); skipping cache update."
-                    );
-                }
-            }
+            refresh_desktop_caches(&data_dir);
         } else {
             println!(
                 "Desktop integration already installed in {} (use --force to overwrite)",
@@ -155,6 +200,33 @@ pub fn install_desktop_integration(force: bool) -> anyhow::Result<()> {
     }
 }
 
+/// Removes XDG desktop entry and icons from `$XDG_DATA_HOME` on Linux systems.
+pub fn uninstall_desktop_integration() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let data_dir = dirs::data_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine XDG_DATA_HOME directory"))?;
+
+        if uninstall_desktop_integration_to(&data_dir)? {
+            println!(
+                "Removed yomu desktop integration from {}",
+                data_dir.display()
+            );
+            refresh_desktop_caches(&data_dir);
+        } else {
+            println!(
+                "No yomu desktop integration files found in {}",
+                data_dir.display()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::bail!("Desktop integration removal is only supported on Linux.");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,9 +236,46 @@ mod tests {
         let content = desktop_entry_content();
         assert!(content.contains("[Desktop Entry]"));
         assert!(content.contains("Name=yomu"));
-        assert!(content.contains("Exec=yomu"));
+        assert!(content.contains("Exec=yomu %F"));
         assert!(content.contains("Icon=yomu"));
         assert!(content.contains("Categories=Graphics;Viewer;"));
+        assert!(content.contains("MimeType=application/vnd.comicbook+zip;"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_install_and_uninstall_desktop_integration_preserves_user_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "yomu-desktop-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let user_data_dir = dir.join("yomu");
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let library_json = user_data_dir.join("library.json");
+        std::fs::write(&library_json, "{}").unwrap();
+
+        assert!(install_desktop_integration_to(&dir, false).unwrap());
+        assert!(dir.join("applications/yomu.desktop").exists());
+        assert!(dir.join("pixmaps/yomu.png").exists());
+        assert!(dir.join("icons/hicolor/128x128/apps/yomu.png").exists());
+
+        // Second install without --force is a no-op
+        assert!(!install_desktop_integration_to(&dir, false).unwrap());
+
+        // Uninstall removes desktop entry and icons, but preserves user library.json
+        assert!(uninstall_desktop_integration_to(&dir).unwrap());
+        assert!(!dir.join("applications/yomu.desktop").exists());
+        assert!(!dir.join("pixmaps/yomu.png").exists());
+        assert!(!dir.join("icons/hicolor/128x128/apps/yomu.png").exists());
+        assert!(library_json.exists());
+
+        // Second uninstall is a no-op
+        assert!(!uninstall_desktop_integration_to(&dir).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

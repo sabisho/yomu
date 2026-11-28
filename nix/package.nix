@@ -1,6 +1,7 @@
 # The yomu package. Used by the flake (`nix build`, the overlay) and usable directly:
 #
 #   pkgs.callPackage ./nix/package.nix { }
+#   pkgs.callPackage ./nix/package.nix { enableX11 = true; }
 {
   lib,
   rustPlatform,
@@ -18,10 +19,12 @@
   libxcursor,
   libxi,
   libxrandr,
+  enableX11 ? false,
 }:
 
 let
-  # Libraries gpui links against or opens at runtime (via dlopen).
+  # Wayland-first runtime libraries gpui links against or opens via dlopen.
+  # X11 libraries are only included when `enableX11 = true`.
   runtimeLibs = [
     wayland
     libxkbcommon
@@ -29,7 +32,7 @@ let
     libGL
     fontconfig
     freetype
-    # X11 fallback, only used when there is no Wayland session
+  ] ++ lib.optionals enableX11 [
     libxcb
     libx11
     libxcursor
@@ -42,13 +45,14 @@ rustPlatform.buildRustPackage {
   pname = "yomu";
   version = cargoToml.package.version;
 
-  # Only the files the build needs, so editing the README does not trigger a rebuild.
+  # Only the files the build needs, so editing docs does not trigger a rebuild.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
       ../.cargo
+      ../LICENSE
       ../themes.example.toml
       ../src
       ../vendor
@@ -60,6 +64,7 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+  buildFeatures = lib.optionals enableX11 [ "x11" ];
 
   nativeBuildInputs = [
     pkg-config
@@ -72,6 +77,7 @@ rustPlatform.buildRustPackage {
   doCheck = false;
 
   postInstall = ''
+    install -Dm644 LICENSE $out/share/licenses/yomu/LICENSE
     install -Dm644 packaging/yomu.desktop $out/share/applications/yomu.desktop
     for sz in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
       if [ -f "assets/icons/$sz.png" ]; then

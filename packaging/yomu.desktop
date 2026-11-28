@@ -2,8 +2,10 @@
 Type=Application
 Name=yomu
 Comment=Minimal manga reader with a library
-Exec=yomu
+Exec=yomu %F
 Icon=yomu
 Categories=Graphics;Viewer;
+MimeType=application/vnd.comicbook+zip;application/vnd.comicbook-rar;application/x-cbz;application/x-cbr;
+Keywords=manga;comic;cbz;cbr;reader;
 StartupWMClass=yomu
 Terminal=false

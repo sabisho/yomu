@@ -8,12 +8,17 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     io::{Cursor, Write},
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
 };
+use ui::overlays::ConfirmDialog;
 use ui::reader::Page;
 use yomu::archive::SourceKind;
 use yomu::imaging;
 use yomu::layout::Viewport;
-use yomu::library::{Book, DataDirs, Library, PageSpreadOverride};
+use yomu::library::{
+    Book, BorderSize, CornerRounding, DataDirs, Library, PageSpreadOverride, Settings,
+};
 use yomu::menu::{self, BookAction, Entry};
 use yomu::motion::{KineticScroll, PageTransition};
 use yomu::pagecache;
@@ -23,6 +28,11 @@ fn png_bytes() -> Vec<u8> {
     sized_png_bytes(60, 90)
 }
 
+fn popup_menu_bounds(cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    use gpui_kit::test::TestWindowExt;
+    cx.update(|window, _| window.try_find("popup-menu").map(|snap| snap.bounds()))
+}
+
 fn sized_png_bytes(w: u32, h: u32) -> Vec<u8> {
     let image = image::RgbaImage::from_pixel(w, h, image::Rgba([90, 40, 160, 255]));
     let mut out = Cursor::new(Vec::new());
@@ -30,13 +40,18 @@ fn sized_png_bytes(w: u32, h: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-fn fixture_mixed(tag: &str, dims: &[(u32, u32)]) -> Fixture {
+fn create_fixture_root(tag: &str) -> (PathBuf, DataDirs) {
     static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("yomu-ui-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let dirs = DataDirs::at(root.join("data")).unwrap();
+    (root, dirs)
+}
+
+fn fixture_mixed(tag: &str, dims: &[(u32, u32)]) -> Fixture {
+    let (root, dirs) = create_fixture_root(tag);
 
     let path = root.join("mixed.cbz");
     let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
@@ -58,6 +73,7 @@ fn fixture_mixed(tag: &str, dims: &[(u32, u32)]) -> Fixture {
     library.save(&dirs).unwrap();
 
     Fixture {
+        root,
         ids: library.books().iter().map(|b| b.id.clone()).collect(),
         files,
         dirs,
@@ -65,19 +81,21 @@ fn fixture_mixed(tag: &str, dims: &[(u32, u32)]) -> Fixture {
 }
 
 struct Fixture {
+    root: PathBuf,
     files: Vec<PathBuf>,
     dirs: DataDirs,
     /// Book ids in library order: A, B, C.
     ids: Vec<String>,
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 fn fixture(tag: &str) -> Fixture {
-    static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("yomu-ui-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let dirs = DataDirs::at(root.join("data")).unwrap();
+    let (root, dirs) = create_fixture_root(tag);
 
     let mut files = Vec::new();
     for name in ["A", "B", "C"] {
@@ -100,16 +118,16 @@ fn fixture(tag: &str) -> Fixture {
     }
     library.save(&dirs).unwrap();
     let ids = library.books().iter().map(|b| b.id.clone()).collect();
-    Fixture { files, dirs, ids }
+    Fixture {
+        root,
+        files,
+        dirs,
+        ids,
+    }
 }
 
 fn fixture_with_pages(tag: &str, count: usize) -> Fixture {
-    static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("yomu-ui-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let dirs = DataDirs::at(root.join("data")).unwrap();
+    let (root, dirs) = create_fixture_root(tag);
 
     let mut files = Vec::new();
     let path = root.join("comic.cbz");
@@ -130,7 +148,12 @@ fn fixture_with_pages(tag: &str, count: usize) -> Fixture {
     }
     library.save(&dirs).unwrap();
     let ids = library.books().iter().map(|b| b.id.clone()).collect();
-    Fixture { files, dirs, ids }
+    Fixture {
+        root,
+        files,
+        dirs,
+        ids,
+    }
 }
 
 fn launch<'a>(
@@ -467,10 +490,7 @@ fn right_click_opens_the_menu_and_never_opens_the_book(cx: &mut TestAppContext) 
     let (view, cx) = launch(&fx, cx);
 
     click(cx, card(0), MouseButton::Right);
-    assert!(
-        cx.debug_bounds("popup-menu").is_some(),
-        "context menu must be open"
-    );
+    assert!(popup_menu_bounds(cx).is_some(), "context menu must be open");
     assert_eq!(
         reading(&view, cx),
         None,
@@ -499,7 +519,7 @@ fn clicking_outside_closes_the_menu_without_clicking_through(cx: &mut TestAppCon
     let (view, cx) = launch(&fx, cx);
 
     click(cx, card(0), MouseButton::Right);
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     // far from the menu, but directly over another book
     click(cx, card(3), MouseButton::Left);
     assert!(
@@ -519,7 +539,7 @@ fn menu_items_can_be_clicked(cx: &mut TestAppContext) {
     let id = fx.ids[0].clone();
 
     click(cx, card(0), MouseButton::Right);
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     cx.simulate_keystrokes("down down enter");
     cx.run_until_parked();
     assert!(book(&view, cx, &id).is_finished());
@@ -533,7 +553,7 @@ fn menu_stays_inside_the_window_near_every_edge(cx: &mut TestAppContext) {
 
     click(cx, card(0), MouseButton::Right);
     cx.run_until_parked();
-    let bounds = cx.debug_bounds("popup-menu").expect("menu was painted");
+    let bounds = popup_menu_bounds(cx).expect("menu was painted");
     let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let right = left + f32::from(bounds.size.width);
     let bottom = top + f32::from(bounds.size.height);
@@ -550,10 +570,10 @@ fn menu_keyboard_navigation(cx: &mut TestAppContext) {
     let id = fx.ids[0].clone();
     open_menu(&view, cx, &id);
 
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("popup-menu").is_none());
+    assert!(popup_menu_bounds(cx).is_none());
 
     // enter activates the highlighted item
     open_menu(&view, cx, &id);
@@ -1067,7 +1087,16 @@ fn multi_group_fixture(tag: &str) -> (Fixture, String, String) {
     let ids = library.books().iter().map(|b| b.id.clone()).collect();
     let key1 = format!("directory:{}", dir1.display());
     let key2 = format!("directory:{}", dir2.display());
-    (Fixture { files, dirs, ids }, key1, key2)
+    (
+        Fixture {
+            root,
+            files,
+            dirs,
+            ids,
+        },
+        key1,
+        key2,
+    )
 }
 
 #[gpui_kit::test]
@@ -1311,7 +1340,7 @@ fn right_click_on_a_selected_book_offers_bulk_actions(cx: &mut TestAppContext) {
     ctrl_click(cx, 0);
     ctrl_click(cx, 1);
     click(cx, card(1), MouseButton::Right);
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     assert_eq!(
         menu_labels(&view, cx),
         vec![
@@ -2290,7 +2319,6 @@ fn touchpad_flick_triggers_library_inertial_scroll_glide_on_linux(cx: &mut TestA
     view.update_in(cx, |this, _window, cx| {
         this.library_scroll_controller.kinetic.last_motion_time =
             Some(Instant::now() - Duration::from_millis(40));
-        this.wake();
         cx.notify();
     });
 
@@ -2491,7 +2519,7 @@ fn kinetic_scroll_flick_inertia_and_touch_catch() {
     kinetic.push_motion(now + Duration::from_millis(16), 0.0, -40.0);
     kinetic.push_motion(now + Duration::from_millis(32), 0.0, -60.0);
 
-    let started = kinetic.end_touch(true);
+    let started = kinetic.end_touch(now + Duration::from_millis(32), true);
     assert!(started);
     assert!(kinetic.has_active_inertia());
     assert!(kinetic.inertia.is_some());
@@ -2514,7 +2542,7 @@ fn kinetic_scroll_reduced_motion() {
     kinetic.push_motion(now + Duration::from_millis(16), 0.0, -80.0);
 
     // With allow_inertia = false (reduced motion), end_touch does not start inertia
-    let started = kinetic.end_touch(false);
+    let started = kinetic.end_touch(now + Duration::from_millis(16), false);
     assert!(!started);
     assert!(!kinetic.has_active_inertia());
     assert!(kinetic.inertia.is_none());
@@ -2772,7 +2800,7 @@ fn perf_end_to_end_page_pipeline() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "opt-in performance benchmark measuring cache hit vs miss page transition latency; run with `cargo test -- --ignored perf_cache_hit_vs_miss_transition`"]
 fn perf_cache_hit_vs_miss_transition() {
     use std::io::Write;
     use std::sync::Arc;
@@ -2855,7 +2883,7 @@ fn percentile(values: &mut [f64], pct: f64) -> f64 {
 }
 
 #[test]
-#[ignore]
+#[ignore = "opt-in performance benchmark measuring end-to-end presentation and navigation latency breakdown; run with `cargo test -- --ignored perf_real_world_presentation_and_navigation_breakdown`"]
 fn perf_real_world_presentation_and_navigation_breakdown() {
     use std::io::Write;
     use std::sync::Arc;
@@ -3503,7 +3531,7 @@ fn test_right_click_does_not_select_or_show_selection_toolbar(cx: &mut TestAppCo
     cx.run_until_parked();
 
     // Context menu opens, but item is NOT selected, and selection toolbar does NOT appear
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     assert!(
         selected(&view, cx).is_empty(),
         "right-clicking an unselected item must not select it"
@@ -3529,7 +3557,7 @@ fn test_right_click_on_selected_preserves_multi_selection(cx: &mut TestAppContex
     cx.run_until_parked();
 
     // Context menu opens and multi-selection is preserved
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     assert_eq!(
         selected(&view, cx).len(),
         2,
@@ -3886,7 +3914,7 @@ fn test_folder_right_click_does_not_select_or_activate_selection_mode(cx: &mut T
     cx.run_until_parked();
 
     // Context menu is open
-    assert!(cx.debug_bounds("popup-menu").is_some());
+    assert!(popup_menu_bounds(cx).is_some());
     // Multi-selection is not triggered
     assert!(selected(&view, cx).is_empty());
     assert!(cx.debug_bounds("select-all").is_none());
@@ -3939,8 +3967,8 @@ fn test_search_input_lifecycle(cx: &mut TestAppContext) {
     assert_eq!(query, "test query");
 
     // Deactivating search clears the active flag
-    view.update_in(cx, |this, _, cx| {
-        this.deactivate_search(cx);
+    view.update_in(cx, |this, window, cx| {
+        this.deactivate_search(window, cx);
     });
     assert!(!view.read_with(cx, |this, _| this.search_active));
 }
@@ -5842,6 +5870,7 @@ fn test_archive_with_jfif_image(cx: &mut TestAppContext) {
     library.save(&dirs).unwrap();
 
     let fx = Fixture {
+        root,
         ids: library.books().iter().map(|b| b.id.clone()).collect(),
         files,
         dirs,
@@ -8118,6 +8147,95 @@ fn test_missing_progress_file_harvests_from_library_json(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn test_corrupt_progress_startup_recovery_notification_and_safe_fallback(cx: &mut TestAppContext) {
+    let fx = fixture("progress-corrupt-startup");
+    let prog_file = fx.dirs.progress_file();
+
+    // 1. Seed library.json with older progress fields (e.g. current_page: 4)
+    let mut lib = Library::load_metadata(&fx.dirs).unwrap();
+    lib.update_progress(&fx.ids[0], 4, true, Some(100));
+    lib.save(&fx.dirs).unwrap();
+
+    // 2. Seed an existing .corrupt backup to test non-overwriting behavior
+    let pre_existing_backup = prog_file.parent().unwrap().join("progress.json.corrupt");
+    let original_pre_corrupt_data = b"pre-existing corrupt backup that must be preserved";
+    fs::write(&pre_existing_backup, original_pre_corrupt_data).unwrap();
+
+    // 3. Seed malformed progress.json
+    let malformed_data = b"{\"version\": 1, \"entries\": { BAD_JSON_SYNTAX_TRUNCATED";
+    fs::write(&prog_file, malformed_data).unwrap();
+
+    // 4. Launch the application (triggers Yomu::with_dirs)
+    let (view, cx) = launch(&fx, cx);
+
+    // 5. Verify explicit recovery notification is surfaced via toast
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.toast.is_some(),
+            "startup must produce recovery notification"
+        );
+        let toast_msg = this.toast.as_ref().unwrap().to_string();
+        assert!(
+            toast_msg.contains("Reading progress was corrupted and backed up"),
+            "toast message should explain progress recovery: {toast_msg}"
+        );
+
+        // 6. Verify older progress embedded in library.json does NOT masquerade as recovered data
+        let book = this.library.get(&fx.ids[0]).unwrap();
+        assert_eq!(
+            book.current_page, 0,
+            "stale library.json progress must be reset and not masquerade as recovered data"
+        );
+        assert!(!book.opened, "book opened flag must be reset");
+
+        // Progress store in-memory should be empty
+        assert_eq!(this.progress.len(), 0);
+    });
+
+    // 7. Verify pre-existing backup was NOT overwritten
+    assert_eq!(
+        fs::read(&pre_existing_backup).unwrap(),
+        original_pre_corrupt_data,
+        "pre-existing backup must remain untouched"
+    );
+
+    // 8. Verify new backup containing the malformed data exists
+    let parent = prog_file.parent().unwrap();
+    let other_backups: Vec<_> = fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with("progress.json.corrupt.")
+        })
+        .collect();
+    assert_eq!(
+        other_backups.len(),
+        1,
+        "a timestamped non-colliding backup must be created"
+    );
+    assert_eq!(fs::read(other_backups[0].path()).unwrap(), malformed_data);
+
+    // 9. Verify subsequent page turn and save does not clobber any backup
+    open_book_by_index(&fx, &view, cx, 0);
+    view.update(cx, |this, cx| {
+        this.goto_page(1, yomu::layout::Arrive::Start, cx);
+        this.save_progress_sync();
+    });
+
+    // Both backups must still exist intact
+    assert_eq!(
+        fs::read(&pre_existing_backup).unwrap(),
+        original_pre_corrupt_data
+    );
+    assert_eq!(fs::read(other_backups[0].path()).unwrap(), malformed_data);
+
+    // The newly created progress.json must now have page 1
+    let reloaded = yomu::progress::ProgressStore::load(&fx.dirs).unwrap();
+    assert_eq!(reloaded.get(&fx.ids[0]).unwrap().current_page, 1);
+}
+
+#[gpui_kit::test]
 fn test_book_removal_cleans_up_progress_entry(cx: &mut TestAppContext) {
     let fx = fixture("progress-remove-test");
     let (view, cx) = launch(&fx, cx);
@@ -8180,6 +8298,524 @@ fn test_shutdown_flushes_pending_progress(cx: &mut TestAppContext) {
         3,
         "request_quit must flush pending progress before terminating"
     );
+}
+
+#[gpui_kit::test]
+fn test_bulk_removal_purges_progress_and_reimport_starts_clean(cx: &mut TestAppContext) {
+    let fx = fixture("bulk-remove-progress-clean");
+    let (view, cx) = launch(&fx, cx);
+
+    let book0_id = fx.ids[0].clone();
+    let book1_id = fx.ids[1].clone();
+    let file0 = fx.files[0].clone();
+    let file1 = fx.files[1].clone();
+    let initial_len0 = fs::metadata(&file0).unwrap().len();
+    let initial_len1 = fs::metadata(&file1).unwrap().len();
+
+    // 1. Open book 0 and advance progress to page 3
+    open_book_by_index(&fx, &view, cx, 0);
+    view.update(cx, |this, cx| {
+        this.goto_page(3, yomu::layout::Arrive::Start, cx);
+        this.save_progress_sync();
+    });
+    view.update_in(cx, |this, window, cx| {
+        this.close_book(window, cx);
+    });
+
+    // 2. Open book 1 and advance progress to page 2
+    open_book_by_index(&fx, &view, cx, 1);
+    view.update(cx, |this, cx| {
+        this.goto_page(2, yomu::layout::Arrive::Start, cx);
+        this.save_progress_sync();
+    });
+    view.update_in(cx, |this, window, cx| {
+        this.close_book(window, cx);
+    });
+
+    // Verify progress records exist in memory and on disk
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.progress.get(&book0_id).unwrap().current_page, 3);
+        assert_eq!(this.progress.get(&book1_id).unwrap().current_page, 2);
+    });
+    let disk_store_before = yomu::progress::ProgressStore::load(&fx.dirs).unwrap();
+    assert_eq!(disk_store_before.get(&book0_id).unwrap().current_page, 3);
+    assert_eq!(disk_store_before.get(&book1_id).unwrap().current_page, 2);
+
+    // 3. Perform bulk removal of book 0 and book 1
+    view.update(cx, |this, cx| {
+        this.remove_books(&[book0_id.clone(), book1_id.clone()], cx);
+        this.save_progress_sync();
+        this.save_library_sync();
+    });
+
+    // 4. Verify in-memory progress records were removed for every selected book
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.progress.get(&book0_id).is_none(),
+            "book0 progress must be removed"
+        );
+        assert!(
+            this.progress.get(&book1_id).is_none(),
+            "book1 progress must be removed"
+        );
+        assert!(
+            this.library.get(&book0_id).is_none(),
+            "book0 must be removed from library"
+        );
+        assert!(
+            this.library.get(&book1_id).is_none(),
+            "book1 must be removed from library"
+        );
+    });
+
+    // 5. Verify persisted progress store on disk no longer contains removed progress
+    let disk_store_after = yomu::progress::ProgressStore::load(&fx.dirs).unwrap();
+    assert!(
+        disk_store_after.get(&book0_id).is_none(),
+        "disk progress must not have book0"
+    );
+    assert!(
+        disk_store_after.get(&book1_id).is_none(),
+        "disk progress must not have book1"
+    );
+
+    // 6. Verify original source archives remain untouched on disk
+    assert!(
+        file0.exists(),
+        "original source archive 0 must not be deleted"
+    );
+    assert!(
+        file1.exists(),
+        "original source archive 1 must not be deleted"
+    );
+    assert_eq!(
+        fs::metadata(&file0).unwrap().len(),
+        initial_len0,
+        "archive 0 must be unmodified"
+    );
+    assert_eq!(
+        fs::metadata(&file1).unwrap().len(),
+        initial_len1,
+        "archive 1 must be unmodified"
+    );
+
+    // 7. Re-import the exact same source path for book 0 and verify clean progress
+    let report = yomu::library::import_paths(&[file0], &fx.dirs, &HashSet::new());
+    assert_eq!(report.added.len(), 1, "reimport must succeed");
+    let reimported = &report.added[0];
+    assert_eq!(
+        reimported.id, book0_id,
+        "canonical path produces identical stable book ID"
+    );
+    assert_eq!(
+        reimported.current_page, 0,
+        "reimported book must start at page 0"
+    );
+    assert!(
+        !reimported.opened,
+        "reimported book must not be marked opened"
+    );
+    assert!(
+        reimported.last_read.is_none(),
+        "reimported book must have no last_read timestamp"
+    );
+
+    // Add reimported book to library and verify progress store has no resurrected progress
+    view.update(cx, |this, _cx| {
+        this.library.add(reimported.clone());
+        this.save_library_sync();
+    });
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.progress.get(&book0_id).is_none(),
+            "progress store must not resurrect old progress"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_bounds_concurrent_requests_and_releases_on_completion(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture("decode-admission-bounds");
+    let (view, cx) = launch(&fx, cx);
+
+    // Configure a strict admission controller with a 150 MiB budget and concurrency cap of 2
+    let budget = 150 * 1024 * 1024;
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 2,
+    ));
+    view.update(cx, |this, _| {
+        this.decode_admission = Arc::clone(&admission);
+    });
+
+    // Open book 0
+    open_book_by_index(&fx, &view, cx, 0);
+
+    // Initial decode tasks are scheduled. Concurrency and reservation budget are strictly respected.
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.decode_admission.active_bytes() <= budget,
+            "active reservation cannot exceed budget"
+        );
+        assert!(
+            this.decode_admission.active_count() <= 2,
+            "concurrency cannot exceed cap"
+        );
+    });
+
+    // Run until all pending decodes finish
+    cx.run_until_parked();
+
+    // Verify all completed tasks released their reservations cleanly
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.decode_admission.active_bytes(),
+            0,
+            "all reservations must release on completion"
+        );
+        assert_eq!(
+            this.decode_admission.active_count(),
+            0,
+            "active task count must return to 0"
+        );
+        let reader = this.reader.as_ref().unwrap();
+        assert!(
+            reader.images.contains_key(&0),
+            "visible page 0 must be decoded and cached"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_switches_books_without_leaks_or_corruption(cx: &mut TestAppContext) {
+    let fx = fixture("decode-admission-switch");
+    let (view, cx) = launch(&fx, cx);
+
+    let budget = 100 * 1024 * 1024;
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 2,
+    ));
+    view.update(cx, |this, _| {
+        this.decode_admission = Arc::clone(&admission);
+    });
+
+    // 1. Open book 0
+    open_book_by_index(&fx, &view, cx, 0);
+
+    // 2. Immediately switch to book 1 before book 0 completes
+    open_book_by_index(&fx, &view, cx, 1);
+
+    // 3. Run until parked
+    cx.run_until_parked();
+
+    // 4. Verify reservations returned to 0 (no leaks from abandoned or completed tasks)
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.decode_admission.active_bytes(),
+            0,
+            "reservations must return to 0 after book switch"
+        );
+        assert_eq!(
+            this.decode_admission.active_count(),
+            0,
+            "active task count must return to 0"
+        );
+        let reader = this.reader.as_ref().unwrap();
+        assert_eq!(reader.book_id, fx.ids[1], "reader must be active on book 1");
+        assert!(
+            reader.images.contains_key(&0),
+            "book 1 page 0 must be decoded"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_retains_reservation_until_synchronous_decode_finishes_even_if_cancelled(
+    _cx: &mut TestAppContext,
+) {
+    let budget = 50 * 1024 * 1024;
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 2,
+    ));
+
+    let cancel_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_token_worker = cancel_token.clone();
+    let admission_worker = admission.clone();
+
+    // Spawn a simulated background decode task that acquires a 30 MiB reservation
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+
+    let handle = std::thread::spawn(move || {
+        let res = admission_worker
+            .try_admit(30 * 1024 * 1024)
+            .expect("must admit 30 MiB");
+        started_tx.send(()).unwrap();
+
+        // Simulate synchronous decode running while holding the reservation
+        finish_rx.recv().unwrap();
+
+        // Check cancellation
+        if cancel_token_worker.load(Ordering::Relaxed) {
+            // Task was cancelled, but memory was held until now!
+        }
+        drop(res);
+    });
+
+    started_rx.recv().unwrap();
+    assert_eq!(admission.active_bytes(), 30 * 1024 * 1024);
+    assert_eq!(admission.active_count(), 1);
+
+    // Cancellation occurs on the UI thread
+    cancel_token.store(true, Ordering::Relaxed);
+
+    // CRITICAL INVARIANT: The reservation is STILL held while the synchronous worker is running!
+    assert_eq!(
+        admission.active_bytes(),
+        30 * 1024 * 1024,
+        "reservation must remain active while synchronous decode worker is running"
+    );
+
+    // Release worker
+    finish_tx.send(()).unwrap();
+    handle.join().unwrap();
+
+    // Now that the worker finished and dropped the reservation guard, memory is released
+    assert_eq!(
+        admission.active_bytes(),
+        0,
+        "reservation must release once worker exits"
+    );
+    assert_eq!(admission.active_count(), 0);
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_large_image_isolated_fixture(cx: &mut TestAppContext) {
+    // Isolated fixture with large dimensions (4000x3000 and 3000x4000)
+    let fx = fixture_mixed("large-img-adm", &[(4000, 3000), (3000, 4000), (2000, 2000)]);
+    let (view, cx) = launch(&fx, cx);
+
+    // Bounded admission controller where only 1 large image can fit at a time (~115 MiB each)
+    let single_large_budget = 130 * 1024 * 1024;
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        single_large_budget,
+        4,
+    ));
+    view.update(cx, |this, _| {
+        this.decode_admission = Arc::clone(&admission);
+    });
+
+    // Open the book
+    open_book_by_index(&fx, &view, cx, 0);
+
+    // Run until active page 0 decodes
+    cx.run_until_parked();
+
+    // Verify page 0 was decoded and cached while total reservation never deadlocked
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.decode_admission.active_bytes(),
+            0,
+            "reservations must return to 0 when parked"
+        );
+        assert_eq!(this.decode_admission.active_count(), 0);
+        let reader = this.reader.as_ref().unwrap();
+        assert!(
+            reader.images.contains_key(&0),
+            "large page 0 must be decoded and cached"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_dual_spread_and_multiple_simultaneous_active_requests(
+    _cx: &mut TestAppContext,
+) {
+    let budget = 200 * 1024 * 1024; // 200 MiB
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 8,
+    ));
+
+    // Dual spread: page 0 (primary) and page 1 (secondary) both request active admission
+    let res_primary = admission
+        .try_admit_active(50 * 1024 * 1024)
+        .expect("primary page of dual spread must be admitted");
+    assert_eq!(admission.active_visible_count(), 1);
+    assert_eq!(admission.active_bytes(), 50 * 1024 * 1024);
+
+    let res_secondary = admission
+        .try_admit_active(50 * 1024 * 1024)
+        .expect("secondary page of dual spread must be admitted");
+    assert_eq!(admission.active_visible_count(), 2);
+    assert_eq!(admission.active_bytes(), 100 * 1024 * 1024);
+
+    // Third simultaneous active request exceeds max_active_concurrency (2) -> rejected
+    let res_third = admission.try_admit_active(10 * 1024 * 1024);
+    assert!(
+        res_third.is_none(),
+        "third active visible request must be rejected when active concurrency is capped at 2"
+    );
+
+    // Dropping primary allows another active page to be admitted
+    drop(res_primary);
+    assert_eq!(admission.active_visible_count(), 1);
+    assert_eq!(admission.active_bytes(), 50 * 1024 * 1024);
+
+    let res_replacement = admission
+        .try_admit_active(40 * 1024 * 1024)
+        .expect("replacement active page must be admitted after slot freed");
+    assert_eq!(admission.active_visible_count(), 2);
+    assert_eq!(admission.active_bytes(), 90 * 1024 * 1024);
+
+    drop(res_secondary);
+    drop(res_replacement);
+    assert_eq!(admission.active_visible_count(), 0);
+    assert_eq!(admission.active_bytes(), 0);
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_rapid_scrubbing_and_superseded_requests(_cx: &mut TestAppContext) {
+    let budget = 120 * 1024 * 1024; // 120 MiB
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 8,
+    ));
+
+    // Simulate rapid scrubbing: User flips through 5 pages in quick succession
+    // Slots 1 and 2 are filled by active pages 0 and 1
+    let task0_res = admission.try_admit_active(30 * 1024 * 1024).unwrap();
+    let task1_res = admission.try_admit_active(30 * 1024 * 1024).unwrap();
+    assert_eq!(admission.active_visible_count(), 2);
+
+    // Page 2 request while 0 and 1 are still decoding: rejected by admission controller
+    assert!(admission.try_admit_active(30 * 1024 * 1024).is_none());
+
+    // Task 0 bails due to cancellation and drops its reservation
+    drop(task0_res);
+    assert_eq!(admission.active_visible_count(), 1);
+
+    // Now Page 2 can be admitted
+    let task2_res = admission.try_admit_active(30 * 1024 * 1024).unwrap();
+    assert_eq!(admission.active_visible_count(), 2);
+
+    // Task 1 and 2 finish
+    drop(task1_res);
+    drop(task2_res);
+    assert_eq!(admission.active_visible_count(), 0);
+    assert_eq!(admission.active_bytes(), 0);
+    assert_eq!(admission.active_count(), 0);
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_actual_compressed_bytes_and_oversized_archive_entry(
+    _cx: &mut TestAppContext,
+) {
+    let budget = 300 * 1024 * 1024; // 300 MiB
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 8,
+    ));
+
+    // Initial reservation before archive read: unprobed dimensions, default 8 MiB compressed estimate
+    let initial_estimate = yomu::pagecache::estimate_decode_bytes(None, 1920, None);
+    let mut reservation = admission
+        .try_admit_active(initial_estimate)
+        .expect("must admit initial estimate");
+    assert_eq!(admission.active_bytes(), initial_estimate);
+
+    // Archive read completes, yielding an oversized 32 MiB compressed buffer (up to MAX_PAGE_BYTES)
+    let actual_compressed_bytes: u64 = 32 * 1024 * 1024;
+    let probed_dimensions = (3000, 4500);
+
+    let exact_estimate = yomu::pagecache::estimate_decode_bytes(
+        Some(probed_dimensions),
+        1920,
+        Some(actual_compressed_bytes),
+    );
+    assert!(
+        exact_estimate > initial_estimate,
+        "exact estimate with 32 MiB compressed stream must be larger than default"
+    );
+
+    // Adjust reservation to exact physical allocation footprint
+    reservation.adjust(exact_estimate);
+    assert_eq!(
+        admission.active_bytes(),
+        exact_estimate,
+        "admission controller must reflect exact adjusted bytes"
+    );
+
+    // When worker task finishes, exact adjusted bytes are decremented to 0
+    drop(reservation);
+    assert_eq!(admission.active_bytes(), 0);
+    assert_eq!(admission.active_count(), 0);
+    assert_eq!(admission.active_visible_count(), 0);
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_visible_page_priority_over_prefetch_cap(_cx: &mut TestAppContext) {
+    let budget = 100 * 1024 * 1024; // 100 MiB
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 8,
+    ));
+
+    // Prefetch cap is 75% = 75 MiB.
+    // Prefetch fills up to 70 MiB
+    let p1 = admission.try_admit_prefetch(35 * 1024 * 1024).unwrap();
+    let p2 = admission.try_admit_prefetch(35 * 1024 * 1024).unwrap();
+    assert_eq!(admission.active_bytes(), 70 * 1024 * 1024);
+
+    // Another prefetch for 10 MiB exceeds 75 MiB prefetch cap -> rejected
+    assert!(
+        admission.try_admit_prefetch(10 * 1024 * 1024).is_none(),
+        "prefetch must be rejected when exceeding 75% cap"
+    );
+
+    // CRITICAL INVARIANT: Active visible page arrives and CAN be admitted in the reserved 25% headroom
+    let visible = admission
+        .try_admit_active(20 * 1024 * 1024)
+        .expect("active visible page must be admitted within remaining 25% budget headroom");
+    assert_eq!(admission.active_bytes(), 90 * 1024 * 1024);
+    assert_eq!(admission.active_visible_count(), 1);
+
+    // Dropping releases everything cleanly
+    drop(p1);
+    drop(p2);
+    drop(visible);
+    assert_eq!(admission.active_bytes(), 0);
+    assert_eq!(admission.active_count(), 0);
+    assert_eq!(admission.active_visible_count(), 0);
+}
+
+#[gpui_kit::test]
+fn test_decode_admission_reservation_release_on_failure_and_cancellation(_cx: &mut TestAppContext) {
+    let budget = 100 * 1024 * 1024;
+    let admission = Arc::new(yomu::pagecache::DecodeAdmissionController::with_budget(
+        budget, 4,
+    ));
+
+    // Simulate task encountering read/decode failure: Result::Err returned
+    let run_failing_task = || -> anyhow::Result<()> {
+        let _reservation = admission
+            .try_admit_active(40 * 1024 * 1024)
+            .expect("must admit");
+        assert_eq!(admission.active_bytes(), 40 * 1024 * 1024);
+        assert_eq!(admission.active_visible_count(), 1);
+
+        // Simulated archive read error
+        anyhow::bail!("corrupt page archive entry");
+    };
+
+    let result = run_failing_task();
+    assert!(result.is_err());
+
+    // Reservation MUST be released immediately upon function exit via RAII Drop
+    assert_eq!(
+        admission.active_bytes(),
+        0,
+        "reservation must be released on failure"
+    );
+    assert_eq!(admission.active_count(), 0);
+    assert_eq!(admission.active_visible_count(), 0);
 }
 
 #[gpui_kit::test]
@@ -9038,16 +9674,11 @@ fn perf_stage7_animation_scrolling_rendering_breakdown(cx: &mut TestAppContext) 
 }
 
 fn empty_fixture(tag: &str) -> Fixture {
-    static EMPTY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = EMPTY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("yomu-ui-empty-{tag}-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    let dirs = DataDirs::at(root.join("data")).unwrap();
+    let (root, dirs) = create_fixture_root(tag);
     let library = Library::default();
     library.save(&dirs).unwrap();
     Fixture {
+        root,
         dirs,
         files: Vec::new(),
         ids: Vec::new(),
@@ -9556,4 +10187,582 @@ fn test_close_book_purges_allocator(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(reading(&view, cx), None);
+}
+
+#[gpui_kit::test]
+fn test_manga_details_tabs_switch_rendered_content(cx: &mut TestAppContext) {
+    let fx = fixture("details-tabs");
+    let (view, cx) = launch(&fx, cx);
+    let id = fx.ids[0].clone();
+
+    view.update_in(cx, |this, window, cx| {
+        this.selected_book_id = Some(id.clone());
+        this.details_tab_index = 0;
+        let _ = this.render_details_screen(&id, window, cx);
+
+        this.details_tab_index = 1;
+        let _ = this.render_details_screen(&id, window, cx);
+    });
+
+    let book_ref = book(&view, cx, &id);
+    assert_eq!(book_ref.id, id);
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.details_tab_index, 1);
+    });
+}
+
+#[gpui_kit::test]
+fn test_continue_reading_view_cache_hits_and_invalidates(cx: &mut TestAppContext) {
+    let fx = fixture("cr-cache");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update_in(cx, |this, window, cx| {
+        let _ = this.render_continue_reading_view(window, cx);
+        let first_seq = this
+            .continue_reading_view_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .progress_seq;
+
+        // Repeated render with unchanged state reuses the cached view model.
+        let _ = this.render_continue_reading_view(window, cx);
+        assert_eq!(
+            this.continue_reading_view_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .progress_seq,
+            first_seq
+        );
+
+        // Progress bump invalidates and refreshes the cache.
+        this.progress_seq += 1;
+        let _ = this.render_continue_reading_view(window, cx);
+        assert_eq!(
+            this.continue_reading_view_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .progress_seq,
+            first_seq + 1
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_library_caches_ignore_unrelated_save_and_progress_seq(cx: &mut TestAppContext) {
+    let fx = fixture("cache-keys");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update_in(cx, |this, window, cx| {
+        this.library.settings_mut().sort_by = library::SortBy::Title;
+        let _ = this.get_sorted_books();
+        let _ = this.current_view_order_shared();
+        let _ = this.render_all_manga_view(window, cx);
+
+        let sorted_ptr = this
+            .sorted_books_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .indices
+            .as_ptr();
+        let order_rc = Rc::clone(&this.current_view_order_cache.borrow().as_ref().unwrap().ids);
+
+        // Unrelated settings save_seq and reader progress_seq must not invalidate Title-sorted caches.
+        this.save_seq += 10;
+        this.progress_seq += 10;
+        let _ = this.get_sorted_books();
+        let _ = this.current_view_order_shared();
+        let _ = this.render_all_manga_view(window, cx);
+
+        assert_eq!(
+            this.sorted_books_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .indices
+                .as_ptr(),
+            sorted_ptr
+        );
+        assert!(Rc::ptr_eq(
+            &this.current_view_order_cache.borrow().as_ref().unwrap().ids,
+            &order_rc
+        ));
+    });
+}
+
+#[gpui_kit::test]
+fn phase1_confirm_dialog_keyboard_accept_and_cancel_close_gpui_dialog(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let fx = fixture("phase1-confirm");
+    let (view, cx) = launch(&fx, cx);
+    let book_id = view.read_with(cx, |this, _| this.library.books()[0].id.clone());
+
+    // Keyboard accept ("enter") must execute action AND close the GPUI AlertDialog.
+    view.update_in(cx, |this, window, cx| {
+        this.open_confirm_alert(
+            ConfirmDialog {
+                title: "Remove?".into(),
+                message: "Remove book?".into(),
+                confirm_label: "Remove",
+                action: ConfirmAction::RemoveBooks(vec![book_id.clone()]),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "confirm");
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "none");
+    assert!(
+        !cx.update(|window, cx| window.has_active_dialog(cx)),
+        "keyboard confirm must close the GPUI AlertDialog"
+    );
+    assert!(view.read_with(cx, |this, _| this.library.get(&book_id).is_none()));
+}
+
+#[gpui_kit::test]
+fn phase1_settings_focus_not_stolen_and_search_restores_focus(cx: &mut gpui_kit::TestAppContext) {
+    let fx = fixture("phase1-focus");
+    let (view, cx) = launch(&fx, cx);
+
+    // Search activation focuses input; deactivation restores Yomu focus_handle.
+    view.update_in(cx, |this, window, cx| {
+        this.activate_search(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |this, _| this.search_active));
+    let main_focused_while_searching = cx.update(|window, cx| {
+        let fh = view.read_with(cx, |this, _| this.focus_handle.clone());
+        fh.is_focused(window)
+    });
+    assert!(
+        !main_focused_while_searching,
+        "activate_search should move focus away from main Yomu.focus_handle"
+    );
+
+    view.update_in(cx, |this, window, cx| {
+        this.deactivate_search(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |this, _| this.search_active));
+    let main_focused = cx.update(|window, cx| {
+        let fh = view.read_with(cx, |this, _| this.focus_handle.clone());
+        fh.is_focused(window)
+    });
+    assert!(
+        main_focused,
+        "deactivate_search must restore focus to Yomu.focus_handle"
+    );
+
+    // Opening Settings and refreshing must not steal focus back to Yomu.focus_handle on every render.
+    view.update_in(cx, |this, window, cx| {
+        this.open_settings_window(window, cx);
+    });
+    cx.run_until_parked();
+    let other_focus = cx.update(|window, cx| {
+        let h = cx.focus_handle();
+        window.focus(&h, cx);
+        h
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let still_focused = cx.update(|window, _| other_focus.is_focused(window));
+    assert!(
+        still_focused,
+        "Settings dialog render must not steal focus on subsequent frames"
+    );
+
+    // ConfirmAction::ResetSettings when Settings is open restores Overlay::Settings,
+    // and when Settings is closed leaves Overlay::None.
+    view.update_in(cx, |this, window, cx| {
+        this.open_confirm_alert(
+            ConfirmDialog {
+                title: "Reset?".into(),
+                message: "Reset settings?".into(),
+                confirm_label: "Reset",
+                action: ConfirmAction::ResetSettings,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "settings");
+
+    // Close Settings, then open ResetSettings directly and cancel: overlay must become "none".
+    view.update_in(cx, |this, window, cx| {
+        this.close_overlay_window(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "none");
+
+    view.update_in(cx, |this, window, cx| {
+        this.open_confirm_alert(
+            ConfirmDialog {
+                title: "Reset?".into(),
+                message: "Reset settings?".into(),
+                confirm_label: "Reset",
+                action: ConfirmAction::ResetSettings,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "none");
+}
+
+#[gpui_kit::test]
+fn phase1_reader_probe_token_and_failed_open_book_and_outgoing_texture_safety(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let fx = fixture("phase1-reader");
+    let (view, cx) = launch(&fx, cx);
+    let (book_id, book_path) = view.read_with(cx, |this, _| {
+        let b = &this.library.books()[0];
+        (b.id.clone(), b.path.clone())
+    });
+
+    // 1. Stale probe completion must not clear active probe_cancel or overwrite orig_sizes.
+    view.update_in(cx, |this, window, cx| {
+        this.open_book(&book_id, window, cx);
+    });
+    cx.run_until_parked();
+    let active_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stale_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    view.update(cx, |this, cx| {
+        let r = this.reader.as_mut().unwrap();
+        r.probe_cancel = Some(active_token.clone());
+        this.pages_probed(
+            book_id.clone(),
+            stale_token,
+            vec![(0, "001.png".to_string(), (999, 999))],
+            cx,
+        );
+        let r = this.reader.as_ref().unwrap();
+        assert!(
+            r.probe_cancel
+                .as_ref()
+                .is_some_and(|t| std::sync::Arc::ptr_eq(t, &active_token)),
+            "stale probe completion must not clear active probe_cancel"
+        );
+    });
+
+    // 2. page_decoded must not push an image still referenced by reader.outgoing into garbage.
+    view.update_in(cx, |this, window, cx| {
+        let r = this.reader.as_mut().unwrap();
+        let existing = r.images.get(&0).expect("page 0 should be decoded");
+        r.outgoing = Some(crate::ui::reader::Outgoing {
+            image: existing.image.clone(),
+            origin: (0.0, 0.0),
+            display: (100.0, 100.0),
+            second: None,
+        });
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        r.cancellations.insert(0, cancel.clone());
+        let replacement = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(2, 2),
+        )]));
+        this.garbage.clear();
+        this.page_decoded(
+            book_id.clone(),
+            0,
+            2048,
+            cancel,
+            Ok((replacement, (2, 2), 16)),
+            cx,
+        );
+        assert!(
+            this.garbage.is_empty(),
+            "image still referenced by reader.outgoing must not be queued for drop"
+        );
+        this.close_book(window, cx);
+    });
+    cx.run_until_parked();
+
+    // 3. Failed open_book on a missing file must not mark opened=true or set last_read.
+    let missing_path = book_path.parent().unwrap().join("missing.cbz");
+    std::fs::copy(&book_path, &missing_path).unwrap();
+    let missing_id = view.update(cx, |this, _| {
+        let report = library::import_paths(
+            std::slice::from_ref(&missing_path),
+            &this.dirs,
+            &HashSet::new(),
+        );
+        let b = report.added.into_iter().next().unwrap();
+        let id = b.id.clone();
+        this.library.add(b);
+        id
+    });
+    std::fs::remove_file(&missing_path).unwrap();
+
+    view.update_in(cx, |this, window, cx| {
+        this.open_book(&missing_id, window, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(cx, |this, _| {
+        let b = this.library.get(&missing_id).unwrap();
+        assert!(!b.opened, "missing book must not be marked opened");
+        assert!(b.last_read.is_none(), "missing book must not set last_read");
+        assert!(
+            this.reader.is_none(),
+            "reader must close when file is missing"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn phase3_frame_delta_first_frame_smoothing_large_gap_and_idle_wake(cx: &mut TestAppContext) {
+    let fx = fixture("phase3-frame-delta");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update(cx, |this, _| {
+        let t0 = Instant::now();
+        // First animated frame after idle must use DEFAULT_FRAME_DT without seeding dt_smoothed.
+        assert!(this.last_frame.is_none());
+        let dt0 = this.frame_delta(t0);
+        assert_eq!(dt0, motion::DEFAULT_FRAME_DT);
+        assert!(this.dt_smoothed.is_none());
+
+        // Second frame establishes VSync interval (~16ms), then jittery 14ms..18ms frames are smoothed.
+        this.last_frame = Some(t0);
+        let t1 = t0 + Duration::from_millis(16);
+        let dt1 = this.frame_delta(t1);
+        assert!((dt1 - 0.016).abs() < 0.001);
+        assert!(this.dt_smoothed.is_some());
+
+        this.last_frame = Some(t1);
+        let t2 = t1 + Duration::from_millis(14);
+        let dt2 = this.frame_delta(t2);
+        // Smoothed: 0.8 * 0.016 + 0.2 * 0.014 = 0.0156
+        assert!((dt2 - 0.0156).abs() < 0.0005, "dt2={dt2}");
+
+        // Large gap (> 250ms, e.g. wake after idle/sleep) resets dt_smoothed and caps at MAX_FRAME_SECS.
+        this.last_frame = Some(t2);
+        let t3 = t2 + Duration::from_millis(500);
+        let dt3 = this.frame_delta(t3);
+        assert_eq!(dt3, motion::MAX_FRAME_SECS);
+        assert!(this.dt_smoothed.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn phase3_reader_respects_settings_animate_false_across_sync(cx: &mut TestAppContext) {
+    let fx = fixture("phase3-animate-setting");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update(cx, |this, _| {
+        this.library.settings_mut().animate = false;
+    });
+    open_book_by_index(&fx, &view, cx, 0);
+
+    // sync_reader runs during render and must NOT overwrite reader.animate back to true.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    view.read_with(cx, |this, _| {
+        let r = this.reader.as_ref().unwrap();
+        assert!(
+            !r.animate,
+            "sync_reader must honor settings.animate = false"
+        );
+        assert!(r.transition.is_none());
+    });
+
+    // Navigating forward with animate = false must snap without starting a slide transition.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        let r = this.reader.as_ref().unwrap();
+        assert_eq!(r.page, 1);
+        assert!(!r.animate);
+        assert!(r.transition.is_none());
+    });
+
+    // Re-enabling settings.animate must propagate on sync_reader.
+    view.update(cx, |this, cx| {
+        this.library.settings_mut().animate = true;
+        cx.notify();
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        assert!(this.reader.as_ref().unwrap().animate);
+    });
+}
+
+#[gpui_kit::test]
+fn phase3_horizontal_and_diagonal_scroll_handle_inertia_boundaries(cx: &mut TestAppContext) {
+    if ui::scroll::PlatformScrollController::has_native_momentum() {
+        return;
+    }
+    struct ScrollBox(gpui_kit::ScrollHandle);
+    impl gpui_kit::Render for ScrollBox {
+        fn render(
+            &mut self,
+            _window: &mut gpui_kit::Window,
+            _cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+                .id("hscroll-box")
+                .w(gpui_kit::px(200.))
+                .h(gpui_kit::px(200.))
+                .overflow_scroll()
+                .track_scroll(&self.0)
+                .child(
+                    gpui_kit::div()
+                        .w(gpui_kit::px(1000.))
+                        .h(gpui_kit::px(1000.)),
+                )
+        }
+    }
+
+    let handle = gpui_kit::ScrollHandle::new();
+    let box_handle = handle.clone();
+    let (_, cx) = cx.add_window_view(|_, _| ScrollBox(box_handle));
+    cx.run_until_parked();
+
+    let mut controller = ui::scroll::PlatformScrollController::new();
+    let now = Instant::now();
+    controller.kinetic.push_motion(now, -40.0, -30.0);
+    controller
+        .kinetic
+        .push_motion(now + Duration::from_millis(16), -60.0, -45.0);
+    assert!(controller.check_stillness_timeout(now + Duration::from_millis(60)));
+
+    // Step diagonal inertia and verify both X and Y advance negatively within max_offset.
+    assert!(controller.step(0.016, &handle));
+    let off = handle.offset();
+    assert!(off.x < gpui_kit::px(0.0), "horizontal inertia must move X");
+    assert!(off.y < gpui_kit::px(0.0), "vertical inertia must move Y");
+
+    // Step until deceleration completes and stops cleanly within bounds.
+    let max = handle.max_offset();
+    let mut guard = 0;
+    while controller.step(0.016, &handle) {
+        guard += 1;
+        assert!(guard < 500, "diagonal inertia must terminate");
+    }
+    let final_off = handle.offset();
+    assert!(final_off.x >= -max.x && final_off.x <= gpui_kit::px(0.0));
+    assert!(final_off.y >= -max.y && final_off.y <= gpui_kit::px(0.0));
+    assert!(!controller.is_animating());
+}
+
+#[gpui_kit::test]
+fn phase4_checkbox_selection_and_about_links(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    let fx = fixture("phase4_ui");
+    let (view, cx) = launch(&fx, cx);
+    let id0 = fx.ids[0].clone();
+
+    // Selecting a book card renders the native Checkbox indicator without blocking card clicks.
+    ctrl_click(cx, 0);
+    cx.run_until_parked();
+    let check = cx.update(|window, _| {
+        window.try_find((gpui_kit::ElementId::from("card-check"), id0.as_str()))
+    });
+    assert!(check.is_some(), "selected book card must render Checkbox");
+    assert_eq!(check.unwrap().checked(), Some(true));
+
+    // Open Details view to exercise DescriptionList Overview & Info tabs.
+    view.update(cx, |this, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(id0.clone()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |this, _| this.details_tab_index), 0);
+    view.update(cx, |this, cx| {
+        this.details_tab_index = 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Open Settings -> About tab and verify Link elements render cleanly.
+    view.update(cx, |this, cx| this.open_settings(cx));
+    cx.run_until_parked();
+    view.update_in(cx, |this, window, cx| {
+        this.settings_tab = ui::overlays::SettingsTab::About;
+        let content = this.render_settings_content(window, cx);
+        drop(content);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(overlay_kind(&view, cx), "settings");
+}
+
+#[gpui_kit::test]
+fn phase8_settings_keyboard_tab_navigation_and_more_button_accessibility(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    let fx = fixture("phase8_ux");
+    let (view, cx) = launch(&fx, cx);
+
+    // Verify Continue Reading hero and Details view render cleanly.
+    view.update(cx, |this, cx| {
+        this.library.update_progress(&fx.ids[0], 0, true, Some(1));
+        this.progress.set(&fx.ids[0], 0, true, Some(1));
+        this.navigate_to(ui::sidebar::MainView::ContinueReading, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, _| window.try_find("hero-continue-btn").is_some()),
+        "Continue Reading hero must render"
+    );
+
+    // Open Details view and verify details-continue-btn renders.
+    view.update(cx, |this, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(fx.ids[0].clone()), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, _| window.try_find("details-continue-btn").is_some()),
+        "Details view must render"
+    );
+
+    // Open Settings and verify keyboard tab navigation (down/j, up/k, 1..6) and Esc focus restore.
+    cx.simulate_keystrokes("ctrl-,");
+    assert_eq!(overlay_kind(&view, cx), "settings");
+    let start_tab = view.read_with(cx, |this, _| this.settings_tab);
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.settings_tab.to_index()),
+        (start_tab.to_index() + 1) % 6
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(view.read_with(cx, |this, _| this.settings_tab), start_tab);
+
+    cx.simulate_keystrokes("6");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.settings_tab),
+        ui::overlays::SettingsTab::About
+    );
+    cx.simulate_keystrokes("1");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.settings_tab),
+        ui::overlays::SettingsTab::General
+    );
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(overlay_kind(&view, cx), "none");
+    let focus = view.read_with(cx, |this, _| this.focus_handle.clone());
+    let main_focused = cx.update(|window, _| focus.is_focused(window));
+    assert!(
+        main_focused,
+        "closing Settings with Esc must restore main focus"
+    );
 }

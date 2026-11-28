@@ -70,7 +70,7 @@ pub struct Scrollable<E: InteractiveElement + Styled + ParentElement + Element> 
     axis: ScrollbarAxis,
     scroll_bounce: Option<bool>,
     scroll_wheel: Option<bool>,
-    scroll_handle: Option<ScrollHandle>,
+    custom_scroll_handle: Option<ScrollHandle>,
 }
 
 impl<E> Scrollable<E>
@@ -85,7 +85,7 @@ where
             axis: axis.into(),
             scroll_bounce: None,
             scroll_wheel: None,
-            scroll_handle: None,
+            custom_scroll_handle: None,
         }
     }
 
@@ -98,12 +98,6 @@ where
         self
     }
 
-    /// Use a caller-owned scroll handle instead of the keyed one.
-    pub fn track_scroll(mut self, handle: &ScrollHandle) -> Self {
-        self.scroll_handle = Some(handle.clone());
-        self
-    }
-
     /// Bounce at the vertical boundaries. On by default on iOS, Android and
     /// macOS, off elsewhere; horizontal-only areas do not bounce.
     pub fn scroll_bounce(mut self, enabled: bool) -> Self {
@@ -111,10 +105,15 @@ where
         self
     }
 
-    /// Whether ScrollBounce owns the scroll wheel/trackpad events (capturing
-    /// them and stopping propagation), or allows the child to scroll and bubble.
+    /// Whether `ScrollBounce` handles wheel/trackpad events directly.
     pub fn scroll_wheel(mut self, enabled: bool) -> Self {
         self.scroll_wheel = Some(enabled);
+        self
+    }
+
+    /// Track scroll state with an externally owned [`ScrollHandle`].
+    pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
+        self.custom_scroll_handle = Some(scroll_handle.clone());
         self
     }
 }
@@ -157,8 +156,8 @@ where
 {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scroll_handle = self
-            .scroll_handle
-            .clone()
+            .custom_scroll_handle
+            .take()
             .unwrap_or_else(|| scroll_handle_for(&self.id, window, cx));
 
         // Preserve the caller-requested size on the wrapper, while keeping the

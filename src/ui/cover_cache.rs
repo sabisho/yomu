@@ -69,7 +69,7 @@ impl BoundedCoverCache {
     }
 
     /// Insert an image cache item directly without requiring a window layout/paint context.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn insert_item(&mut self, key: u64, item: ImageCacheItem, cx: &mut App) {
         self.remove_key(key, None, cx);
         self.make_room(None, cx);
@@ -89,6 +89,7 @@ impl BoundedCoverCache {
         }
     }
 
+    #[cfg(test)]
     fn remove_key(&mut self, key: u64, window: Option<&mut Window>, cx: &mut App) {
         if let Some(position) = self.order.iter().position(|&candidate| candidate == key) {
             self.order.remove(position);
@@ -113,33 +114,21 @@ impl BoundedCoverCache {
     }
 
     /// Number of items currently tracked in the cache.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
     /// Whether the cache contains zero items.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     /// Configured maximum capacity.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// Remove a specific image source from the cache if present.
-    #[allow(dead_code)]
-    pub fn remove(&mut self, source: &Resource, window: &mut Window, cx: &mut App) {
-        self.remove_key(hash(source), Some(window), cx);
-    }
-
-    /// Clear all cached items and drop their GPU textures.
-    #[allow(dead_code)]
-    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        self.clear_items(Some(window), cx);
     }
 
     /// Clear all cached items and release their textures without a current window.

@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
     sync::LazyLock,
@@ -67,6 +66,7 @@ impl UiColors {
 
     /// Whether the active theme background is in dark mode (luminance < 0.5).
     #[inline]
+    #[cfg(test)]
     pub fn is_dark(&self) -> bool {
         self.background.l < 0.5
     }
@@ -248,7 +248,6 @@ pub fn custom_theme_path(_data_dirs: &DataDirs) -> Result<PathBuf> {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeFileMetadata {
     pub len: u64,
@@ -257,7 +256,6 @@ pub struct ThemeFileMetadata {
     pub inode: u64,
 }
 
-#[allow(dead_code)]
 pub fn custom_theme_metadata(path: &Path) -> Option<ThemeFileMetadata> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -273,8 +271,8 @@ pub fn custom_theme_metadata(path: &Path) -> Option<ThemeFileMetadata> {
     })
 }
 
-#[allow(dead_code)]
 pub fn custom_theme_fingerprint(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
     let contents = fs::read(path).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     contents.hash(&mut hasher);
@@ -340,7 +338,7 @@ pub fn built_in_theme_names(_cx: &App) -> HashSet<String> {
     BUILT_IN_THEMES.keys().cloned().collect()
 }
 
-#[allow(dead_code)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn load_custom_themes(path: &Path, cx: &App) -> Result<HashMap<String, Rc<ThemeConfig>>> {
     let contents =
         fs::read_to_string(path).map_err(|error| anyhow!("reading {}: {error}", path.display()))?;

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 
 use crate::app::state::Yomu;
-use crate::ui::overlays::{ConfirmAction, ConfirmDialog, Overlay};
+use crate::ui::overlays::{ConfirmAction, ConfirmDialog};
 
 /// Delay before flushing debounced changes to disk during continuous updates.
 pub const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -47,7 +47,16 @@ impl Yomu {
     ///
     /// Reserved strictly for startup migrations (before window creation) and
     /// test assertions where synchronous execution is required.
-    #[allow(dead_code)]
+    /// Lock a persistence mutex, recovering cleanly if a prior worker panicked.
+    pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(|poisoned| {
+            eprintln!("yomu: recovered from poisoned persistence mutex");
+            poisoned.into_inner()
+        })
+    }
+
+    /// Synchronously write `library.json` and `progress.json` to disk (for tests).
+    #[cfg(test)]
     pub(crate) fn save_library_sync(&mut self) {
         self.progress.harvest_from_library(&self.library);
         self.save_progress_sync();
@@ -56,7 +65,7 @@ impl Yomu {
         let seq = self.save_seq;
         self.save_pending = false;
         self.save_pending_since = None;
-        let _guard = self.write_lock.lock().unwrap();
+        let _guard = Self::lock_unpoisoned(&self.write_lock);
         let mutation_seq = self.library.mutation_seq();
         if mutation_seq > self.last_saved_library_mutation_seq.load(Ordering::Acquire)
             || !self.dirs.library_file().exists()
@@ -85,13 +94,13 @@ impl Yomu {
     }
 
     /// Synchronously write `progress.json` to disk (for tests).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn save_progress_sync(&mut self) {
         self.progress_seq += 1;
         let seq = self.progress_seq;
         self.progress_save_pending = false;
         self.progress_save_pending_since = None;
-        let _guard = self.progress_write_lock.lock().unwrap();
+        let _guard = Self::lock_unpoisoned(&self.progress_write_lock);
         if let Err(err) = self.progress.save(&self.dirs) {
             eprintln!("yomu: failed to save progress: {err:#}");
         } else {
@@ -146,18 +155,36 @@ impl Yomu {
         let last_saved_seq = Arc::clone(&self.last_saved_progress_seq);
         let write_lock = Arc::clone(&self.progress_write_lock);
 
-        cx.background_executor()
-            .spawn(async move {
-                let _guard = write_lock.lock().unwrap();
-                if seq > last_saved_seq.load(Ordering::Acquire) {
-                    if let Err(err) = progress.save(&dirs) {
-                        eprintln!("yomu: failed to save progress: {err:#}");
-                    } else {
+        cx.spawn(async move |this, cx| {
+            let err_msg = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = Self::lock_unpoisoned(&write_lock);
+                    if seq > last_saved_seq.load(Ordering::Acquire) {
+                        if let Err(err) = progress.save(&dirs) {
+                            eprintln!("yomu: failed to save progress: {err:#}");
+                            return Some(format!("Failed to save reading progress: {err:#}"));
+                        }
                         last_saved_seq.store(seq, Ordering::Release);
                     }
-                }
-            })
-            .detach();
+                    None
+                })
+                .await;
+
+            let _ = this
+                .update(cx, |this, cx| {
+                    if let Some(msg) = err_msg {
+                        if !this.is_quitting && !this.save_error_notified {
+                            this.save_error_notified = true;
+                            this.show_toast(msg, cx);
+                        }
+                    } else {
+                        this.save_error_notified = false;
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Request a debounced library save on the background executor.
@@ -216,26 +243,44 @@ impl Yomu {
         let write_lock = Arc::clone(&self.write_lock);
         let last_saved_mutation_seq = Arc::clone(&self.last_saved_library_mutation_seq);
 
-        cx.background_executor()
-            .spawn(async move {
-                let _guard = write_lock.lock().unwrap();
-                if seq > last_saved_seq.load(Ordering::Acquire) {
-                    let mutation_seq = library.mutation_seq();
-                    if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
-                        || !dirs.library_file().exists()
-                    {
-                        if let Err(err) = library.save(&dirs) {
-                            eprintln!("yomu: failed to save library: {err:#}");
-                        } else {
+        cx.spawn(async move |this, cx| {
+            let err_msg = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = Self::lock_unpoisoned(&write_lock);
+                    if seq > last_saved_seq.load(Ordering::Acquire) {
+                        let mutation_seq = library.mutation_seq();
+                        if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
+                            || !dirs.library_file().exists()
+                        {
+                            if let Err(err) = library.save(&dirs) {
+                                eprintln!("yomu: failed to save library: {err:#}");
+                                return Some(format!("Failed to save library: {err:#}"));
+                            }
                             last_saved_mutation_seq.store(mutation_seq, Ordering::Release);
                             last_saved_seq.store(seq, Ordering::Release);
+                        } else {
+                            last_saved_seq.store(seq, Ordering::Release);
+                        }
+                    }
+                    None
+                })
+                .await;
+
+            let _ = this
+                .update(cx, |this, cx| {
+                    if let Some(msg) = err_msg {
+                        if !this.is_quitting && !this.save_error_notified {
+                            this.save_error_notified = true;
+                            this.show_toast(msg, cx);
                         }
                     } else {
-                        last_saved_seq.store(seq, Ordering::Release);
+                        this.save_error_notified = false;
                     }
-                }
-            })
-            .detach();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Initiate graceful asynchronous application shutdown.
@@ -278,11 +323,13 @@ impl Yomu {
                 .background_executor()
                 .spawn(async move {
                     // 1. Flush pending reading progress to progress.json
+                    let mut progress_err = None;
                     {
-                        let _guard = progress_write_lock.lock().unwrap();
+                        let _guard = Self::lock_unpoisoned(&progress_write_lock);
                         if target_progress_seq > last_saved_progress_seq.load(Ordering::Acquire) {
                             if let Err(err) = progress.save(&dirs) {
                                 eprintln!("yomu: failed to save progress on quit: {err:#}");
+                                progress_err = Some(err);
                             } else {
                                 last_saved_progress_seq.store(target_progress_seq, Ordering::Release);
                             }
@@ -290,26 +337,37 @@ impl Yomu {
                     }
 
                     // 2. Flush library metadata to library.json
-                    let _guard = write_lock.lock().unwrap();
-                    if target_seq > last_saved_seq.load(Ordering::Acquire) {
-                        let mutation_seq = library.mutation_seq();
-                        if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
-                            || !dirs.library_file().exists()
-                        {
-                            match library.save(&dirs) {
-                                Ok(()) => {
-                                    last_saved_mutation_seq.store(mutation_seq, Ordering::Release);
-                                    last_saved_seq.store(target_seq, Ordering::Release);
-                                    Ok(())
+                    let lib_res = {
+                        let _guard = Self::lock_unpoisoned(&write_lock);
+                        if target_seq > last_saved_seq.load(Ordering::Acquire) {
+                            let mutation_seq = library.mutation_seq();
+                            if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
+                                || !dirs.library_file().exists()
+                            {
+                                match library.save(&dirs) {
+                                    Ok(()) => {
+                                        last_saved_mutation_seq.store(mutation_seq, Ordering::Release);
+                                        last_saved_seq.store(target_seq, Ordering::Release);
+                                        Ok(())
+                                    }
+                                    Err(err) => Err(err),
                                 }
-                                Err(err) => Err(err),
+                            } else {
+                                last_saved_seq.store(target_seq, Ordering::Release);
+                                Ok(())
                             }
                         } else {
-                            last_saved_seq.store(target_seq, Ordering::Release);
                             Ok(())
                         }
-                    } else {
-                        Ok(())
+                    };
+
+                    match (progress_err, lib_res) {
+                        (None, Ok(())) => Ok(()),
+                        (Some(err), Ok(())) => Err(err.context("failed to save reading progress")),
+                        (None, Err(err)) => Err(err.context("failed to save library")),
+                        (Some(p_err), Err(l_err)) => Err(anyhow::anyhow!(
+                            "failed to save library ({l_err:#}) and reading progress ({p_err:#})"
+                        )),
                     }
                 })
                 .await;
@@ -323,16 +381,18 @@ impl Yomu {
                         Err(err) => {
                             this.is_quitting = false;
                             this.show_toast(format!("Save failed: {err:#}"), cx);
-                            this.overlay = Some(Overlay::Confirm(ConfirmDialog {
-                                title: "Failed to save library".into(),
-                                message: format!(
-                                    "Could not save library before quitting: {err:#}. Quit anyway and lose unsaved changes?"
-                                )
-                                .into(),
-                                confirm_label: "Quit Without Saving",
-                                action: ConfirmAction::ForceQuit,
-                            }));
-                            cx.notify();
+                            this.prompt_confirm(
+                                ConfirmDialog {
+                                    title: "Failed to save data".into(),
+                                    message: format!(
+                                        "Could not save data before quitting: {err:#}. Quit anyway and lose unsaved changes?"
+                                    )
+                                    .into(),
+                                    confirm_label: "Quit Without Saving",
+                                    action: ConfirmAction::ForceQuit,
+                                },
+                                cx,
+                            );
                         }
                     }
                 })
@@ -354,9 +414,10 @@ impl Drop for Yomu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::overlays::Overlay;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
 
     use gpui_kit::{App, AppContext, Entity, KeyBinding, TestAppContext, VisualTestContext};
@@ -364,27 +425,7 @@ mod tests {
     use yomu::library::{Book, DataDirs, Library};
 
     use crate::Quit;
-
-    struct TestDir(std::path::PathBuf);
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_dirs(tag: &str) -> (TestDir, DataDirs) {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "yomu-persistence-test-{tag}-{}-{}",
-            std::process::id(),
-            id
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let dirs = DataDirs::at(root.join("data")).unwrap();
-        (TestDir(root), dirs)
-    }
+    use crate::app::test_support::test_dirs;
 
     fn launch_test(
         dirs: DataDirs,
@@ -1312,5 +1353,68 @@ mod tests {
             assert!(this.import_cancel.is_none());
             assert!(this.importing_title.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn test_progress_save_failure_during_quit_triggers_force_quit_dialog(cx: &mut TestAppContext) {
+        let (tmp, dirs) = test_dirs("progress-quit-fail");
+        let (view, cx) = launch_test(dirs.clone(), cx);
+
+        // Save library first so library.json is clean and unchanged on quit.
+        view.update(cx, |this, _| {
+            this.save_library_sync();
+        });
+
+        // Make progress.json path unwritable by replacing it with a directory.
+        let progress_file = dirs.progress_file();
+        let _ = std::fs::remove_file(&progress_file);
+        std::fs::create_dir_all(&progress_file).unwrap();
+
+        view.update(cx, |this, cx| {
+            this.progress.set("b1", 4, true, Some(100));
+            this.progress_seq += 1;
+            this.request_quit(cx);
+        });
+
+        cx.run_until_parked();
+
+        view.update(cx, |this, _| {
+            assert!(
+                !this.is_quitting,
+                "is_quitting must reset to false when progress.json fails to save"
+            );
+            assert!(
+                matches!(
+                    &this.overlay,
+                    Some(Overlay::Confirm(dialog)) if matches!(dialog.action, ConfirmAction::ForceQuit)
+                ),
+                "must present ForceQuit confirmation dialog on progress save failure"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&progress_file);
+        let _ = std::fs::remove_dir_all(&tmp.0);
+    }
+
+    #[gpui_kit::test]
+    fn test_persistence_mutex_poison_recovery(cx: &mut TestAppContext) {
+        let (_tmp, dirs) = test_dirs("mutex-poison");
+        let (view, cx) = launch_test(dirs.clone(), cx);
+
+        let write_lock = view.read_with(cx, |this, _| Arc::clone(&this.write_lock));
+        let _ = std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap();
+            panic!("simulated worker panic while holding persistence lock");
+        })
+        .join();
+
+        view.update(cx, |this, _| {
+            this.library.settings_mut().zoom = 1.75;
+            this.save_library_sync();
+        });
+
+        let loaded = Library::load(&dirs).unwrap();
+        assert!((loaded.settings().zoom - 1.75).abs() < f32::EPSILON);
     }
 }

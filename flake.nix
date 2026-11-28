@@ -13,10 +13,14 @@
   outputs = { self, nixpkgs, flake-utils, rust-overlay }:
     {
       # For a NixOS system flake: nixpkgs.overlays = [ inputs.yomu.overlays.default ];
-      # then `pkgs.yomu` is available.
+      # then `pkgs.yomu` (Wayland-first) and `pkgs.yomu-x11` (with X11 fallback) are available.
       overlays.default = final: _prev: {
         yomu = final.callPackage ./nix/package.nix { };
+        yomu-x11 = final.callPackage ./nix/package.nix { enableX11 = true; };
       };
+
+      # Reusable Home Manager module (`imports = [ inputs.yomu.homeManagerModules.default ];`).
+      homeManagerModules.default = import ./nix/home-manager.nix;
     }
     // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -25,21 +29,31 @@
           overlays = [ (import rust-overlay) ];
         };
 
-        # GPUI Kit 0.7.3 needs a recent compiler, so the dev shell uses rust-overlay's latest
+        # GPUI Kit 0.11.0 needs a recent compiler, so the dev shell uses rust-overlay's latest
         # stable, the same toolchain devenv.nix uses.
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" ];
         };
 
         yomu = pkgs.callPackage ./nix/package.nix { };
+        yomu-x11 = pkgs.callPackage ./nix/package.nix { enableX11 = true; };
       in
       {
         packages = {
           default = yomu;
-          inherit yomu;
+          inherit yomu yomu-x11;
         };
 
         apps.default = flake-utils.lib.mkApp { drv = yomu; };
+
+        checks = {
+          desktop-file = pkgs.runCommand "yomu-desktop-validate"
+            { nativeBuildInputs = [ pkgs.desktop-file-utils ]; }
+            ''
+              desktop-file-validate ${./packaging/yomu.desktop}
+              touch $out
+            '';
+        };
 
         # `nix develop` still works; `devenv shell` is the main way (see devenv.nix).
         devShells.default = pkgs.mkShell {

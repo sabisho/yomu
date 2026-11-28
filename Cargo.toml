@@ -4,7 +4,10 @@ version = "26.11.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A minimal, GPU-accelerated, Wayland-native manga reader with a library"
+readme = "README.md"
 license = "MIT"
+keywords = ["manga", "comic", "reader", "cbz", "cbr"]
+categories = ["graphics", "multimedia"]
 
 [lib]
 name = "yomu"
@@ -17,28 +20,36 @@ path = "src/main.rs"
 [build-dependencies]
 embed-resource = "3"
 
+[features]
+default = []
+x11 = ["gpui-kit/x11"]
+
 [dependencies]
-gpui-kit = { version = "=0.9.0", features = ["test-support", "gpui-fast"] }
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets", "gpui-fast"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-dirs = "6"
+toml = "1"
+dirs = "7"
 # SIMD resampling for page and cover scaling (pure Rust, no C code): several times faster than the
 # image crate's resize, which was the slowest step of showing a large page.
 fast_image_resize = { version = "6", default-features = false, features = ["std"] }
 # Image and ZIP decoding use pure-Rust decoders; CBR/RAR archives link the unrar C++ library via `unrar`.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-zune-jpeg = { version = "0.5", default-features = false, features = ["x86", "std"] }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 zune-core = { version = "0.5", default-features = false, features = ["std"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 unrar = "0.5.8"
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+zune-jpeg = { version = "0.5", default-features = false, features = ["x86", "std"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = "0.7.0"
 tikv-jemalloc-ctl = "0.7.0"
 
 [dev-dependencies]
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets", "gpui-fast", "test-support"] }
 
 [profile.release]
 lto = "thin"
