@@ -134,6 +134,9 @@ impl DataDirs {
     }
 
     pub fn cover_for_size(&self, id: &str, size: ThumbnailSize) -> PathBuf {
+        if !is_safe_book_id(id) {
+            return self.cover_dir(size).join("_invalid.jpg");
+        }
         if !self.legacy_fallback_ids.is_empty() && self.legacy_fallback_ids.contains(id) {
             return self.covers_dir.join(format!("{id}.jpg"));
         }
@@ -142,6 +145,9 @@ impl DataDirs {
 
     /// Remove all sized and legacy cover files for a single book ID.
     pub(crate) fn remove_book_covers(&self, id: &str) {
+        if !is_safe_book_id(id) {
+            return;
+        }
         for size in ThumbnailSize::ALL {
             let _ = fs::remove_file(self.cover_dir(size).join(format!("{id}.jpg")));
         }
@@ -180,7 +186,9 @@ impl DataDirs {
                 }
             }
 
-            if !all_sized_exist {
+            if all_sized_exist {
+                let _ = fs::remove_file(&path);
+            } else {
                 self.legacy_fallback_ids.insert(stem.to_string());
             }
         }
@@ -208,6 +216,10 @@ impl DataDirs {
     }
 }
 
+fn is_safe_book_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0', ':'])
+}
+
 fn try_dir_size_recursive(path: &Path) -> Result<u64> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
@@ -218,12 +230,18 @@ fn try_dir_size_recursive(path: &Path) -> Result<u64> {
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                total = total.saturating_add(try_dir_size_recursive(&entry.path())?);
-            } else {
-                total = total.saturating_add(meta.len());
-            }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total = total.saturating_add(try_dir_size_recursive(&entry.path())?);
+        } else if ft.is_file()
+            && let Ok(meta) = fs::symlink_metadata(entry.path())
+        {
+            total = total.saturating_add(meta.len());
         }
     }
     Ok(total)
@@ -1078,12 +1096,12 @@ impl Library {
                 progress.apply_to_library(&mut lib);
             }
             crate::progress::ProgressLoadOutcome::CorruptedRecovered { .. }
-            | crate::progress::ProgressLoadOutcome::CorruptedBackupFailed { .. } => {
+            | crate::progress::ProgressLoadOutcome::CorruptedBackupFailed { .. }
+            | crate::progress::ProgressLoadOutcome::UnsupportedVersion { .. }
+            | crate::progress::ProgressLoadOutcome::IoError(_) => {
                 lib.reset_reading_progress();
             }
-            crate::progress::ProgressLoadOutcome::Missing
-            | crate::progress::ProgressLoadOutcome::IoError(_)
-            | crate::progress::ProgressLoadOutcome::UnsupportedVersion { .. } => {}
+            crate::progress::ProgressLoadOutcome::Missing => {}
         }
 
         Ok(lib)
@@ -1114,26 +1132,39 @@ impl Library {
 
         static TMP_SAVE_COUNTER: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        let counter = TMP_SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp = parent.join(format!(
-            "{tmp_prefix}.tmp.{}.{}.{}",
-            std::process::id(),
-            nanos,
-            counter
-        ));
+        let pid = std::process::id();
 
-        let write_and_sync = || -> Result<()> {
-            let mut f = fs::OpenOptions::new()
+        let mut tmp = PathBuf::new();
+        let mut opened_file = None;
+        for _ in 0..8 {
+            let counter = TMP_SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!("{tmp_prefix}.tmp.{pid}.{nanos}.{counter}"));
+            match fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .with_context(|| format!("opening temporary file {}", tmp.display()))?;
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    tmp = candidate;
+                    opened_file = Some(f);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("opening temporary file {}", candidate.display())
+                    });
+                }
+            }
+        }
+        let mut f =
+            opened_file.context("failed to create unique temporary file after bounded attempts")?;
 
+        let mut write_and_sync = || -> Result<()> {
             f.write_all(bytes)
                 .with_context(|| format!("writing to {}", tmp.display()))?;
             f.sync_all()
@@ -1233,7 +1264,50 @@ pub(crate) fn inspect_schema_version(text: &str) -> Option<u32> {
         .and_then(|h| h.version)
 }
 
-/// Removes leftover temporary files from prior crashes or ungraceful shutdowns.
+/// Minimum age before an active-looking temporary file may be cleaned up as stale.
+const STALE_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn is_stale_tmp_file(name: &str, tmp_prefix: &str, path: &Path) -> bool {
+    let Some(rest) = name.strip_prefix(tmp_prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let embedded_nanos = parts.next().and_then(|s| s.parse::<u128>().ok());
+
+    // On Linux/Unix with /proc, a temp file from a non-existent PID is definitely orphaned.
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = pid
+        && pid != std::process::id()
+        && Path::new("/proc").is_dir()
+        && !Path::new(&format!("/proc/{pid}")).exists()
+    {
+        return true;
+    }
+
+    let now = std::time::SystemTime::now();
+    if let Some(nanos) = embedded_nanos
+        && let Ok(now_nanos) = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+        && now_nanos.saturating_sub(nanos) >= STALE_TMP_MAX_AGE.as_nanos()
+    {
+        return true;
+    }
+
+    // Fallback to filesystem mtime when embedded timestamp is absent or recent.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = now.duration_since(modified)
+    {
+        return age >= STALE_TMP_MAX_AGE;
+    }
+
+    false
+}
+
+/// Removes leftover temporary files from prior crashes or ungraceful shutdowns
+/// without deleting in-flight temp files belonging to concurrent processes.
 pub(crate) fn cleanup_stale_tmp_files(target_file: &Path, tmp_prefix: &str, legacy_tmp_name: &str) {
     if let Some(parent) = target_file.parent()
         && let Ok(entries) = fs::read_dir(parent)
@@ -1241,7 +1315,8 @@ pub(crate) fn cleanup_stale_tmp_files(target_file: &Path, tmp_prefix: &str, lega
         for entry in entries.flatten() {
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && (name.starts_with(tmp_prefix) || name == legacy_tmp_name)
+                && (name == legacy_tmp_name
+                    || (name.starts_with(tmp_prefix) && is_stale_tmp_file(name, tmp_prefix, &p)))
             {
                 let _ = fs::remove_file(p);
             }
@@ -1491,6 +1566,9 @@ pub fn ensure_covers_for_jobs_cancellable(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
+        if !is_safe_book_id(&job.id) {
+            continue;
+        }
         let cover_path = target_dir.join(format!("{}.jpg", job.id));
         if cover_path.exists() {
             continue;
@@ -1703,8 +1781,20 @@ fn collect(
     errors: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) {
+    let mut visited_dirs = HashSet::new();
     collect_inner(
-        path, depth, explicit, group, None, None, None, false, out, errors, cancel,
+        path,
+        depth,
+        explicit,
+        group,
+        None,
+        None,
+        None,
+        false,
+        &mut visited_dirs,
+        out,
+        errors,
+        cancel,
     );
 }
 
@@ -1718,6 +1808,7 @@ fn collect_inner(
     known_is_dir: Option<bool>,
     known_has_images: Option<bool>,
     already_canonical: bool,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<Candidate>,
     errors: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
@@ -1762,6 +1853,9 @@ fn collect_inner(
         if is_cancelled(cancel) {
             return;
         }
+        if !visited_dirs.insert(path.clone()) {
+            return;
+        }
         let has_images = known_has_images.unwrap_or_else(|| archive::folder_has_images(&path));
         if has_images {
             out.push(Candidate::Folder(path, group));
@@ -1769,9 +1863,12 @@ fn collect_inner(
             let mut children: Vec<DirChild> = match fs::read_dir(&path) {
                 Ok(entries) => entries
                     .flatten()
-                    .map(|e| {
-                        let child_path = e.path();
+                    .filter_map(|e| {
                         let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        let child_path = e.path();
                         let (is_file, is_dir, is_symlink) = match e.file_type() {
                             Ok(ft) if ft.is_symlink() => {
                                 (child_path.is_file(), child_path.is_dir(), true)
@@ -1779,14 +1876,14 @@ fn collect_inner(
                             Ok(ft) => (ft.is_file(), ft.is_dir(), false),
                             Err(_) => (child_path.is_file(), child_path.is_dir(), true),
                         };
-                        DirChild {
+                        Some(DirChild {
                             path: child_path,
                             name,
                             is_file,
                             is_dir,
                             is_symlink,
                             has_images: None,
-                        }
+                        })
                     })
                     .collect(),
                 Err(err) => {
@@ -1840,9 +1937,6 @@ fn collect_inner(
                 if is_cancelled(cancel) {
                     return;
                 }
-                if child.name.starts_with('.') {
-                    continue;
-                }
                 collect_inner(
                     &child.path,
                     depth + 1,
@@ -1852,6 +1946,7 @@ fn collect_inner(
                     Some(child.is_dir),
                     child.has_images,
                     !child.is_symlink,
+                    visited_dirs,
                     out,
                     errors,
                     cancel,
@@ -3698,6 +3793,139 @@ mod tests {
                 .join("cancelled-job.jpg")
                 .exists()
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unsafe_book_id_cannot_traverse_covers_dir() {
+        let tmp = temp_dir("book-id-traversal");
+        let dirs = DataDirs::at(tmp.join("data")).unwrap();
+        let outside_victim = tmp.join("victim.jpg");
+        fs::write(&outside_victim, b"keep-me").unwrap();
+
+        let evil_id = "../../victim";
+        let resolved = dirs.cover_for_size(evil_id, ThumbnailSize::Medium);
+        assert!(
+            resolved.starts_with(dirs.covers_dir()),
+            "cover_for_size must never resolve outside covers_dir: {}",
+            resolved.display()
+        );
+
+        dirs.remove_book_covers(evil_id);
+        assert!(
+            outside_victim.exists(),
+            "remove_book_covers must never delete files outside covers_dir"
+        );
+
+        let archive = tmp.join("book.cbz");
+        write_cbz(&archive, &["01.png"]);
+        let jobs = vec![CoverJob {
+            id: evil_id.to_string(),
+            path: archive,
+            kind: SourceKind::Archive,
+        }];
+        let built = ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Medium);
+        assert_eq!(built, 0, "unsafe book id must not generate covers");
+        assert_eq!(fs::read(&outside_victim).unwrap(), b"keep-me");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_and_import_handle_symlink_loops_and_hidden_entries() {
+        let tmp = temp_dir("symlink-loop-import");
+        let dirs = DataDirs::at(tmp.join("data")).unwrap();
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("big.jpg"), vec![b'x'; 4096]).unwrap();
+
+        // Symlink inside covers_dir must not inflate cache size or loop.
+        std::os::unix::fs::symlink(
+            outside.join("big.jpg"),
+            dirs.cover_dir(ThumbnailSize::Medium).join("ext.jpg"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dirs.covers_dir(),
+            dirs.cover_dir(ThumbnailSize::Medium).join("loop_dir"),
+        )
+        .unwrap();
+        assert_eq!(dirs.try_cache_size_bytes().unwrap(), 0);
+
+        // Symlink loop and hidden directory during import must not duplicate or skew series.
+        let import_root = tmp.join("library_root");
+        let series_dir = import_root.join("MySeries");
+        let hidden_dir = import_root.join(".git");
+        fs::create_dir_all(&series_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+        write_cbz(&series_dir.join("vol1.cbz"), &["01.png"]);
+        write_cbz(&hidden_dir.join("hidden.cbz"), &["01.png"]);
+        std::os::unix::fs::symlink(&import_root, series_dir.join("loop_to_root")).unwrap();
+
+        let report = import_paths(&[import_root], &dirs, &HashSet::new());
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.added[0].series.as_deref(), Some("library_root"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn library_load_resets_stale_progress_on_unsupported_progress_version() {
+        let tmp = temp_dir("load-unsupported-progress");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive = tmp.join("book.cbz");
+        write_cbz(&archive, &["01.png", "02.png", "03.png"]);
+
+        let mut lib = Library::default();
+        let mut report = import_paths(&[archive], &dirs, &HashSet::new());
+        let mut book = report.added.remove(0);
+        let id = book.id.clone();
+        book.current_page = 2;
+        book.opened = true;
+        book.last_read = Some(12345);
+        lib.add(book);
+        lib.save(&dirs).unwrap();
+
+        // Write a newer-schema progress.json that this build cannot parse.
+        fs::write(dirs.progress_file(), r#"{"version": 999, "entries": {}}"#).unwrap();
+
+        let loaded = Library::load(&dirs).unwrap();
+        let book = loaded.get(&id).unwrap();
+        assert_eq!(book.current_page, 0);
+        assert!(!book.opened);
+        assert_eq!(book.last_read, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_stale_tmp_files_preserves_recent_live_pid_tmp_file() {
+        let tmp = temp_dir("concurrent-tmp-preserve");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let live_tmp = dirs
+            .root()
+            .join(format!("library.tmp.{}.{nanos}.0", std::process::id()));
+        fs::write(&live_tmp, b"in-flight").unwrap();
+
+        let stale_old_tmp = dirs.root().join("library.tmp.999999.1000.0");
+        fs::write(&stale_old_tmp, b"stale").unwrap();
+
+        let _ = Library::load_metadata_with_outcome(&dirs);
+        assert!(
+            live_tmp.exists(),
+            "recent temp file for live PID must not be deleted"
+        );
+        assert!(
+            !stale_old_tmp.exists(),
+            "stale temp file from old timestamp/dead PID must be cleaned up"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

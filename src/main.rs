@@ -18,16 +18,17 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, KeyBinding, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Point, ScrollDelta,
-    ScrollEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, actions, application, div, point, prelude::*, px, size,
+    ScrollEvent, SharedString, TitlebarOptions, TouchPhase, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions, actions, application, div, point, prelude::*,
+    px, size,
 };
 #[cfg(test)]
-use gpui_kit::{Pixels, RenderImage, TouchPhase};
+use gpui_kit::{Pixels, RenderImage};
 #[cfg(test)]
-use yomu::{layout, library::ThumbnailSize};
+use yomu::layout;
 use yomu::{
     layout::{Arrive, FitMode, PageLayout, ReadingDirection},
-    library::{self},
+    library::{self, ThumbnailSize},
     motion,
 };
 
@@ -53,6 +54,7 @@ pub use app::{
     Side, WHEEL_LINE, Yomu,
 };
 
+#[cfg(test)]
 use ui::library_view::directory_groups;
 use ui::overlays::Overlay;
 use ui::reader::{Reader, WheelParams, viewport_of};
@@ -70,8 +72,10 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.yomu
-            .update(cx, |this, cx| this.render_settings_content(window, cx))
+        div().w(px(838.)).h(px(518.)).overflow_hidden().child(
+            self.yomu
+                .update(cx, |this, cx| this.render_settings_content(window, cx)),
+        )
     }
 }
 
@@ -208,6 +212,9 @@ impl Yomu {
 
     /// A short message at the top of the reader (zoom level, fit mode, errors).
     pub(crate) fn show_hud(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
         if self.reader.is_none() {
             self.show_toast(message, cx);
             return;
@@ -222,7 +229,7 @@ impl Yomu {
                 .await;
             let _ = this
                 .update(cx, |this, cx| {
-                    if this.hud_seq == seq {
+                    if !this.is_quitting && this.hud_seq == seq {
                         this.hud = None;
                         cx.notify();
                     }
@@ -331,6 +338,9 @@ impl Yomu {
             window.close_dialog(cx);
             self.dismiss();
             cx.notify();
+            return;
+        }
+        if self.overlay.is_some() {
             return;
         }
         if self.overlay.is_some() {
@@ -497,9 +507,10 @@ impl Yomu {
         if self.open_group.is_some() {
             let still_exists = self.library.settings().group_series
                 && self.open_group.as_deref().is_some_and(|open_key| {
-                    directory_groups(self.library.books())
+                    self.library
+                        .books()
                         .iter()
-                        .any(|g| g.key == open_key)
+                        .any(|b| ui::library_view::book_belongs_to_group(b, open_key))
                 });
             if !still_exists {
                 self.open_group = None;
@@ -589,47 +600,40 @@ impl Yomu {
         }
     }
 
-    #[cfg(test)]
-    fn on_library_pinch(&mut self, delta: f32, phase: TouchPhase, cx: &mut Context<Self>) {
+    pub(crate) fn on_library_pinch(
+        &mut self,
+        delta: f32,
+        phase: TouchPhase,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_quitting {
             return;
         }
         if phase == TouchPhase::Started || phase == TouchPhase::Cancelled {
-            self.library_pinch_accum = 0.0;
             return;
         }
         if phase == TouchPhase::Ended {
-            self.library_pinch_accum = 0.0;
+            let current = self.library.settings().thumbnail_size;
+            let effective_w = current.card_width() * self.library_pinch_scale;
+            let new_size = if effective_w < 200.0 {
+                ThumbnailSize::Small
+            } else if effective_w < 245.0 {
+                ThumbnailSize::Medium
+            } else {
+                ThumbnailSize::Large
+            };
+            if new_size != current {
+                let preserved_scale = (effective_w / new_size.card_width()).clamp(0.65, 1.65);
+                self.set_thumbnail_size(new_size, cx);
+                self.library_pinch_scale = preserved_scale;
+                cx.notify();
+            }
             return;
         }
-        self.library_pinch_accum += delta;
-        let current = self.library.settings().thumbnail_size;
-        if self.library_pinch_accum > 0.35 {
-            self.library_pinch_accum = 0.0;
-            let next = match current {
-                ThumbnailSize::Small => Some(ThumbnailSize::Medium),
-                ThumbnailSize::Medium => Some(ThumbnailSize::Large),
-                ThumbnailSize::Large => None,
-            };
-            if let Some(new_size) = next {
-                self.library.settings_mut().thumbnail_size = new_size;
-                self.save_library(cx);
-                self.show_toast(format!("Thumbnails: {}", new_size.label()), cx);
-                cx.notify();
-            }
-        } else if self.library_pinch_accum < -0.35 {
-            self.library_pinch_accum = 0.0;
-            let prev = match current {
-                ThumbnailSize::Large => Some(ThumbnailSize::Medium),
-                ThumbnailSize::Medium => Some(ThumbnailSize::Small),
-                ThumbnailSize::Small => None,
-            };
-            if let Some(new_size) = prev {
-                self.library.settings_mut().thumbnail_size = new_size;
-                self.save_library(cx);
-                self.show_toast(format!("Thumbnails: {}", new_size.label()), cx);
-                cx.notify();
-            }
+        if delta.abs() > 1e-5 {
+            let factor = (1.0 + delta).clamp(0.5, 2.0);
+            self.library_pinch_scale = (self.library_pinch_scale * factor).clamp(0.65, 1.65);
+            cx.notify();
         }
     }
 
@@ -838,14 +842,16 @@ impl Render for Yomu {
         let now = Instant::now();
         let dt = self.frame_delta(now);
         let reader_animating = self.sync_reader(window, cx, dt);
-        let scroll_animating = if self.reader.is_none() {
+        let (scroll_animating, view_swipe_animating) = if self.reader.is_none() {
             let scroll_handle = self.current_scroll_handle();
             self.library_scroll_controller.check_stillness_timeout(now);
-            self.library_scroll_controller.step(dt, &scroll_handle)
+            let s = self.library_scroll_controller.step(dt, &scroll_handle);
+            let v = self.view_back_swipe.step_settle(dt);
+            (s, v)
         } else {
-            false
+            (false, false)
         };
-        let animating = reader_animating || scroll_animating;
+        let animating = reader_animating || scroll_animating || view_swipe_animating;
         if animating {
             self.last_frame = Some(now);
             window.request_animation_frame();
@@ -1085,23 +1091,38 @@ fn main() {
             }
             cx.bind_keys(bindings);
 
-            let yomu_view: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+            let yomu_view: Rc<RefCell<Option<gpui_kit::WeakEntity<Yomu>>>> =
+                Rc::new(RefCell::new(None));
             let yomu_for_sidebar = yomu_view.clone();
             cx.on_action(move |_: &ToggleSidebar, cx: &mut App| {
-                if let Some(view) = yomu_for_sidebar.borrow().as_ref() {
-                    view.update(cx, |this, cx| this.toggle_sidebar(cx));
+                if let Some(view) = yomu_for_sidebar
+                    .borrow()
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade())
+                {
+                    view.update(cx, |this, cx| {
+                        if !this.is_quitting && this.overlay.is_none() {
+                            this.toggle_sidebar(cx);
+                        }
+                    });
                 }
             });
             let yomu_for_quit = yomu_view.clone();
             cx.on_action(move |_: &Quit, cx: &mut App| {
-                if let Some(view) = yomu_for_quit.borrow().as_ref() {
+                if let Some(view) = yomu_for_quit
+                    .borrow()
+                    .as_ref()
+                    .and_then(|weak| weak.upgrade())
+                {
                     view.update(cx, |this, cx| this.request_quit(cx));
                 } else {
                     cx.quit();
                 }
             });
-            cx.on_window_closed(|cx, _window_id| {
+            let yomu_for_closed = yomu_view.clone();
+            cx.on_window_closed(move |cx, _window_id| {
                 if cx.windows().is_empty() {
+                    *yomu_for_closed.borrow_mut() = None;
                     cx.quit();
                 }
             })
@@ -1131,7 +1152,7 @@ fn main() {
                 },
                 move |window, cx| {
                     let view = cx.new(|cx| Yomu::new(window, cx));
-                    *yomu_view_setter.borrow_mut() = Some(view.clone());
+                    *yomu_view_setter.borrow_mut() = Some(view.downgrade());
                     let paths = initial_paths.clone();
                     view.update(cx, |this, cx| {
                         this.vim_cli_override = vim_cli_override;

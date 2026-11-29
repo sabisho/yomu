@@ -121,7 +121,10 @@ pub fn render_manga_details(
                         .border_color(with_alpha(colors.border, 0.6))
                         .bg(with_alpha(colors.surface, 0.4))
                         .child(if props.cover_available {
-                            img(props.cover_path.clone()).size_full().into_any_element()
+                            img(props.cover_path.clone())
+                                .size_full()
+                                .object_fit(gpui_kit::ObjectFit::Cover)
+                                .into_any_element()
                         } else {
                             div()
                                 .size_full()
@@ -215,7 +218,13 @@ pub fn render_manga_details(
                                 .child(
                                     Button::new("details-continue-btn")
                                         .primary()
-                                        .label("Continue Reading")
+                                        .label(if !props.book.opened {
+                                            "Start Reading"
+                                        } else if props.book.is_finished() {
+                                            "Read Again"
+                                        } else {
+                                            "Continue Reading"
+                                        })
                                         .rounded(ButtonRounded::Medium)
                                         .tooltip("Start or resume reading")
                                         .on_click(move |_, window, cx| {

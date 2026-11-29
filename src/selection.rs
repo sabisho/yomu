@@ -56,8 +56,12 @@ impl Selection {
     pub fn toggle(&mut self, id: &str) {
         if !self.ids.remove(id) {
             self.ids.insert(id.to_string());
+            self.anchor = Some(id.to_string());
+        } else if self.ids.is_empty() {
+            self.anchor = None;
+        } else {
+            self.anchor = Some(id.to_string());
         }
-        self.anchor = Some(id.to_string());
     }
 
     pub fn select_all(&mut self, order: &[String]) {
@@ -309,5 +313,21 @@ mod tests {
         assert!(selection.contains("b"));
         assert!(!selection.contains("c"));
         assert!(selection.contains("d"));
+    }
+
+    #[test]
+    fn toggle_emptying_selection_clears_anchor() {
+        let items = vec!["a".into(), "b".into(), "c".into()];
+        let mut selection = Selection::new();
+        selection.toggle("a");
+        assert!(selection.contains("a"));
+        selection.toggle("a");
+        assert!(selection.is_empty());
+
+        // Subsequent select_range must not select range a..=c from stale anchor "a".
+        selection.select_range(&items, "c", false);
+        assert!(!selection.contains("a"));
+        assert!(!selection.contains("b"));
+        assert!(selection.contains("c"));
     }
 }

@@ -25,7 +25,6 @@ pub struct UiColors {
     pub foreground: gpui_kit::Hsla,
     pub muted: gpui_kit::Hsla,
     pub accent: gpui_kit::Hsla,
-    pub accent_foreground: gpui_kit::Hsla,
     pub danger: gpui_kit::Hsla,
     pub danger_hover: gpui_kit::Hsla,
     pub widget_opacity: f32,
@@ -40,7 +39,6 @@ impl UiColors {
             foreground: tokens.foreground,
             muted: tokens.muted_foreground,
             accent: tokens.primary,
-            accent_foreground: tokens.primary_foreground,
             danger: tokens.destructive,
             danger_hover: tokens.destructive,
             widget_opacity: 1.0,
@@ -158,6 +156,25 @@ pub const CUSTOM_THEME_COLOR_KEYS: &[&str] = &[
     "tab_bar.segmented.background",
 ];
 
+fn theme_definition_to_config(
+    name: &str,
+    definition: &CustomThemeDefinition,
+) -> Result<ThemeConfig> {
+    let config_value = serde_json::json!({
+        "name": name,
+        "mode": definition.mode,
+        "colors": definition.colors,
+        "font.size": definition.font_size,
+        "font.family": definition.font_family,
+        "mono_font.size": definition.mono_font_size,
+        "mono_font.family": definition.mono_font_family,
+        "radius": definition.radius,
+        "radius.lg": definition.radius_lg,
+        "shadow": definition.shadow,
+    });
+    serde_json::from_value(config_value).map_err(|error| anyhow!("invalid theme “{name}”: {error}"))
+}
+
 pub fn parse_custom_themes(
     contents: &str,
     built_in_names: &HashSet<String>,
@@ -200,20 +217,7 @@ pub fn parse_custom_themes(
             }
         }
 
-        let config_value = serde_json::json!({
-            "name": name,
-            "mode": definition.mode,
-            "colors": definition.colors,
-            "font.size": definition.font_size,
-            "font.family": definition.font_family,
-            "mono_font.size": definition.mono_font_size,
-            "mono_font.family": definition.mono_font_family,
-            "radius": definition.radius,
-            "radius.lg": definition.radius_lg,
-            "shadow": definition.shadow,
-        });
-        let config: ThemeConfig = serde_json::from_value(config_value)
-            .map_err(|error| anyhow!("invalid theme “{name}”: {error}"))?;
+        let config = theme_definition_to_config(name, &definition)?;
         themes.insert(name.to_string(), Rc::new(config));
     }
 
@@ -305,20 +309,7 @@ fn parse_theme_file(contents: &str) -> Result<HashMap<String, std::sync::Arc<The
     let mut themes = HashMap::new();
     for definition in file.themes {
         let name = definition.name.trim();
-        let config_value = serde_json::json!({
-            "name": name,
-            "mode": definition.mode,
-            "colors": definition.colors,
-            "font.size": definition.font_size,
-            "font.family": definition.font_family,
-            "mono_font.size": definition.mono_font_size,
-            "mono_font.family": definition.mono_font_family,
-            "radius": definition.radius,
-            "radius.lg": definition.radius_lg,
-            "shadow": definition.shadow,
-        });
-        let config: ThemeConfig = serde_json::from_value(config_value)
-            .map_err(|error| anyhow!("invalid theme “{name}”: {error}"))?;
+        let config = theme_definition_to_config(name, &definition)?;
         themes.insert(name.to_string(), std::sync::Arc::new(config));
     }
     Ok(themes)

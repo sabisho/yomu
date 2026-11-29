@@ -15,7 +15,7 @@ use gpui_kit::component::{Icon, Sizable, Size, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement,
-    Pixels, ScrollHandle, SharedString, Styled, Window, div, img, px,
+    Pixels, ScrollHandle, Styled, Window, div, img, px,
 };
 use yomu::library::Book;
 
@@ -93,8 +93,6 @@ pub fn render_continue_reading_view(
                                         .label("Import Files")
                                         .accessibility_label("Import manga files")
                                         .rounded(ButtonRounded::Medium)
-                                        .bg(colors.accent)
-                                        .text_color(colors.accent_foreground)
                                         .on_click(on_import_files),
                                 ),
                         )
@@ -310,93 +308,98 @@ pub fn render_continue_reading_view(
                             } else {
                                 div().into_any_element()
                             })
-                            // Up Next Queue Column
-                            .child(
-                                div()
-                                    .w(px(280.))
-                                    .flex_none()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .children(props.queue.iter().map(|item| {
-                                        let on_open_details = on_open_details.clone();
-                                        let book_id = item.book.id.clone();
-                                        let queue_radius = if props.radius > px(0.) {
-                                            (props.radius - px(props.border_px))
-                                                .max(px(0.))
-                                                .min(px(6.))
-                                        } else {
-                                            px(0.)
-                                        };
-                                        ListItem::new(ElementId::from(SharedString::from(format!(
-                                            "queue-item-{}",
-                                            item.book.id
-                                        ))))
-                                        .h(px(68.))
-                                        .p_2()
-                                        .rounded(props.radius)
-                                        .when(props.border_px > 0.0, |s| {
-                                            s.border(px(props.border_px))
-                                                .border_color(colors.border)
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            on_open_details(&book_id, window, cx)
-                                        })
-                                        .child(
-                                            div()
-                                                .size_full()
-                                                .flex()
-                                                .flex_row()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .w(px(46.))
-                                                        .h_full()
-                                                        .rounded(queue_radius)
-                                                        .overflow_hidden()
-                                                        .bg(with_alpha(colors.foreground, 0.05))
-                                                        .child(
-                                                            img(item.cover_path.clone())
-                                                                .size_full()
-                                                                .rounded(queue_radius)
-                                                                .object_fit(
-                                                                    gpui_kit::ObjectFit::Cover,
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .justify_center()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(colors.foreground)
-                                                                .truncate()
-                                                                .child(
-                                                                    item.display_title.to_string(),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(colors.muted)
-                                                                .truncate()
-                                                                .child(format!(
-                                                                    "{} · {:.0}%",
-                                                                    item.chapter_label,
-                                                                    item.progress * 100.0
-                                                                )),
-                                                        ),
-                                                ),
-                                        )
-                                    })),
-                            ),
+                            // Up Next Queue Column (only rendered when items exist)
+                            .when(!props.queue.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .w(px(280.))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .children(props.queue.iter().map(|item| {
+                                            let on_open_details = on_open_details.clone();
+                                            let book_id = item.book.id.clone();
+                                            let queue_radius = if props.radius > px(0.) {
+                                                (props.radius - px(props.border_px))
+                                                    .max(px(0.))
+                                                    .min(px(6.))
+                                            } else {
+                                                px(0.)
+                                            };
+                                            ListItem::new(ElementId::from((
+                                                "queue-item",
+                                                yomu::util::fnv1a(item.book.id.as_bytes()),
+                                            )))
+                                            .h(px(68.))
+                                            .p_2()
+                                            .rounded(props.radius)
+                                            .when(props.border_px > 0.0, |s| {
+                                                s.border(px(props.border_px))
+                                                    .border_color(colors.border)
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                on_open_details(&book_id, window, cx)
+                                            })
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .w(px(46.))
+                                                            .h_full()
+                                                            .rounded(queue_radius)
+                                                            .overflow_hidden()
+                                                            .bg(with_alpha(colors.foreground, 0.05))
+                                                            .child(
+                                                                img(item.cover_path.clone())
+                                                                    .size_full()
+                                                                    .rounded(queue_radius)
+                                                                    .object_fit(
+                                                                        gpui_kit::ObjectFit::Cover,
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_center()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(colors.foreground)
+                                                                    .truncate()
+                                                                    .child(
+                                                                        item.display_title
+                                                                            .to_string(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(colors.muted)
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "{} · {:.0}%",
+                                                                        item.chapter_label,
+                                                                        item.progress * 100.0
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                        })),
+                                )
+                            }),
                     ),
             )
         })

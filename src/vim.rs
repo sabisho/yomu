@@ -183,7 +183,7 @@ impl Vim {
                 self.count = count;
                 vec![]
             }
-            "+" | "=" | "C-=" | "C-+" => vec![Action::ZoomIn(n)],
+            "+" | "=" | "C-=" | "C-+" | "C-S-=" | "C-S-+" => vec![Action::ZoomIn(n)],
             "-" | "C--" => vec![Action::ZoomOut(n)],
             "0" | "C-0" => vec![Action::ZoomReset],
             "a" => vec![Action::Fit(FitMode::Page)],
@@ -407,5 +407,13 @@ mod tests {
         assert_eq!(key_token("left", None, false, false, false), "left");
         // no key_char reported: fall back to the shifted key
         assert_eq!(key_token("g", None, false, false, true), "G");
+    }
+
+    #[test]
+    fn ctrl_shift_equals_triggers_zoom_in() {
+        let mut vim = Vim::new();
+        let token = key_token("=", Some("+"), true, false, true);
+        assert_eq!(token, "C-S-=");
+        assert_eq!(vim.feed(&token), vec![Action::ZoomIn(1)]);
     }
 }

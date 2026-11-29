@@ -289,11 +289,19 @@ impl Yomu {
             ui::sidebar::MainView::Settings => ("main-view-fade", "settings"),
         };
         let view_duration = std::time::Duration::from_millis(140);
+        let swipe_x = if self.can_pop_main_view() {
+            self.view_back_swipe.offset_x().max(0.0)
+        } else {
+            0.0
+        };
         let animated_content = gpui_kit::base::animation::EffectTransition::new(view_duration)
             .ease(gpui_kit::base::animation::ease_out_cubic)
             .fade(0.9, 1.0)
             .apply(
-                div().size_full().child(content),
+                div()
+                    .size_full()
+                    .when(swipe_x > 0.01, |d| d.relative().left(px(swipe_x)))
+                    .child(content),
                 (gpui_kit::ElementId::from(view_prefix), view_sub),
             );
 
@@ -322,20 +330,88 @@ impl Yomu {
                                     .min_w_0()
                                     .min_h_0()
                                     .overflow_hidden()
-                                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                                        let scroll_handle = this.current_scroll_handle();
-                                        if this
-                                            .library_scroll_controller
-                                            .handle_wheel(event, &scroll_handle)
-                                        {
-                                            cx.notify();
-                                        } else if this
-                                            .library_scroll_controller
-                                            .is_awaiting_release()
-                                        {
-                                            this.schedule_library_stillness_check(cx);
-                                        }
-                                    }))
+                                    .on_scroll(cx.listener(
+                                        |this, event: &ScrollEvent, window, cx| {
+                                            let discrete = matches!(
+                                                event.delta,
+                                                gpui_kit::ScrollDelta::Lines(_)
+                                            );
+                                            if !discrete
+                                                && this.overlay.is_none()
+                                                && this.can_pop_main_view()
+                                            {
+                                                let delta =
+                                                    event.delta.pixel_delta(px(crate::WHEEL_LINE));
+                                                let dx = f32::from(delta.x);
+                                                let dy = f32::from(delta.y);
+                                                let vp_w = f32::from(window.viewport_size().width)
+                                                    .max(1.0);
+                                                let now = std::time::Instant::now();
+                                                if event.touch_phase
+                                                    == gpui_kit::TouchPhase::Started
+                                                    || event.touch_phase
+                                                        == gpui_kit::TouchPhase::Cancelled
+                                                {
+                                                    this.view_back_swipe.reset();
+                                                } else if event.touch_phase
+                                                    == gpui_kit::TouchPhase::Ended
+                                                {
+                                                    if this.view_back_swipe.is_active() {
+                                                        let rel = this
+                                                            .view_back_swipe
+                                                            .release(vp_w, false, true);
+                                                        this.apply_view_back_swipe_release(rel, cx);
+                                                    }
+                                                    return;
+                                                } else if dx.abs() > 0.001
+                                                    && this
+                                                        .view_back_swipe
+                                                        .feed_drag(now, dx, dy, false, true, vp_w)
+                                                {
+                                                    if !cfg!(target_os = "macos")
+                                                        && this
+                                                            .view_back_swipe
+                                                            .is_awaiting_release()
+                                                    {
+                                                        this.schedule_view_back_swipe_release_check(
+                                                        vp_w, cx,
+                                                    );
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if this.view_back_swipe.is_active() {
+                                                    return;
+                                                }
+                                            }
+                                            if this.overlay.is_none() {
+                                                let scroll_handle = this.current_scroll_handle();
+                                                if this
+                                                    .library_scroll_controller
+                                                    .handle_wheel(event, &scroll_handle)
+                                                {
+                                                    cx.notify();
+                                                } else if this
+                                                    .library_scroll_controller
+                                                    .is_awaiting_release()
+                                                {
+                                                    this.schedule_library_stillness_check(cx);
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    .capture_pinch(cx.listener(
+                                        |this, event: &gpui_kit::PinchEvent, _, cx| {
+                                            if this.overlay.is_none()
+                                                && matches!(
+                                                    this.active_view,
+                                                    ui::sidebar::MainView::AllManga
+                                                )
+                                            {
+                                                this.on_library_pinch(event.delta, event.phase, cx);
+                                            }
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, _| {
@@ -348,5 +424,87 @@ impl Yomu {
                     ),
             )
             .into_any_element()
+    }
+
+    fn can_pop_main_view(&self) -> bool {
+        matches!(
+            self.active_view,
+            ui::sidebar::MainView::Settings | ui::sidebar::MainView::Details(_)
+        ) || (matches!(self.active_view, ui::sidebar::MainView::AllManga)
+            && self.open_group.is_some())
+    }
+
+    fn pop_main_view(&mut self, cx: &mut Context<Self>) {
+        self.view_back_swipe.reset();
+        match self.active_view {
+            ui::sidebar::MainView::Settings | ui::sidebar::MainView::Details(_) => {
+                self.navigate_back(cx);
+            }
+            ui::sidebar::MainView::AllManga if self.open_group.is_some() => {
+                self.exit_group(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_view_back_swipe_release(
+        &mut self,
+        release: yomu::motion::SwipeRelease,
+        cx: &mut Context<Self>,
+    ) {
+        match release {
+            yomu::motion::SwipeRelease::None => {}
+            yomu::motion::SwipeRelease::SnapBack => {
+                cx.notify();
+            }
+            yomu::motion::SwipeRelease::Commit { swiped_left, .. } => {
+                if !swiped_left {
+                    self.pop_main_view(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn schedule_view_back_swipe_release_check(&mut self, vp_w: f32, cx: &mut Context<Self>) {
+        if self.view_back_swipe_timer_active {
+            return;
+        }
+        self.view_back_swipe_timer_active = true;
+        cx.spawn(async move |this, cx| {
+            let mut wait = yomu::motion::SWIPE_RELEASE_TIMEOUT;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let mut next_wait = None;
+                let updated = this.update(cx, |this, cx| {
+                    if this.is_quitting {
+                        this.view_back_swipe_timer_active = false;
+                        return;
+                    }
+                    let now = std::time::Instant::now();
+                    if let Some(remaining) = this.view_back_swipe.remaining_release_timeout(now)
+                        && !remaining.is_zero()
+                    {
+                        next_wait = Some(remaining);
+                        return;
+                    }
+                    this.view_back_swipe_timer_active = false;
+                    let can_pop = this.can_pop_main_view();
+                    let rel = this
+                        .view_back_swipe
+                        .check_release_timeout(now, vp_w, false, can_pop);
+                    this.apply_view_back_swipe_release(rel, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+                match next_wait {
+                    Some(rem) => wait = rem,
+                    None => break,
+                }
+            }
+        })
+        .detach();
     }
 }

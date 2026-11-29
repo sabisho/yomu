@@ -154,7 +154,7 @@ pub struct InertialScroll {
 impl InertialScroll {
     pub fn new(velocity: (f32, f32)) -> Option<Self> {
         let speed = (velocity.0 * velocity.0 + velocity.1 * velocity.1).sqrt();
-        if speed >= INERTIA_MIN_VELOCITY {
+        if speed.is_finite() && speed >= INERTIA_MIN_VELOCITY {
             Some(Self { velocity })
         } else {
             None
@@ -254,7 +254,7 @@ impl KineticScroll {
         }
         let is_new_gesture = self
             .last_motion_time
-            .is_none_or(|t| now.duration_since(t) > INERTIA_GESTURE_TIMEOUT);
+            .is_none_or(|t| now.saturating_duration_since(t) > INERTIA_GESTURE_TIMEOUT);
 
         if is_new_gesture {
             self.tracker.reset();
@@ -265,7 +265,9 @@ impl KineticScroll {
             0.016
         } else {
             self.last_motion_time.map_or(0.016, |t| {
-                now.duration_since(t).as_secs_f32().clamp(0.001, 0.1)
+                now.saturating_duration_since(t)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1)
             })
         };
         self.last_motion_time = Some(now);
@@ -277,7 +279,7 @@ impl KineticScroll {
     pub fn end_touch(&mut self, now: Instant, allow_inertia: bool) -> bool {
         let was_recent = self
             .last_motion_time
-            .is_some_and(|t| now.duration_since(t) <= INERTIA_MAX_RELEASE_GAP);
+            .is_some_and(|t| now.saturating_duration_since(t) <= INERTIA_MAX_RELEASE_GAP);
         self.last_motion_time = None;
         if allow_inertia && was_recent {
             let velocity = self.tracker.velocity();
@@ -290,13 +292,23 @@ impl KineticScroll {
         }
     }
 
+    /// Remaining duration before stillness timeout fires, or `None` if not awaiting release.
+    pub fn remaining_stillness_timeout(&self, now: Instant) -> Option<Duration> {
+        if self.inertia.is_some() {
+            return None;
+        }
+        let last = self.last_motion_time?;
+        let elapsed = now.saturating_duration_since(last);
+        Some(INERTIA_STILLNESS_THRESHOLD.saturating_sub(elapsed))
+    }
+
     /// Check if stillness timeout has elapsed (e.g. on Linux where `Ended` was omitted).
     /// If elapsed, initiates inertia from tracked velocity. Returns true if inertia was started.
     pub fn check_stillness_timeout(&mut self, now: Instant, allow_inertia: bool) -> bool {
         if self.inertia.is_none()
             && let Some(last_time) = self.last_motion_time
         {
-            let elapsed = now.duration_since(last_time);
+            let elapsed = now.saturating_duration_since(last_time);
             if elapsed >= INERTIA_STILLNESS_THRESHOLD {
                 self.last_motion_time = None;
                 if allow_inertia && elapsed <= INERTIA_MAX_RELEASE_GAP {
@@ -358,9 +370,12 @@ pub fn travel(forward: bool) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageTransition {
     travel: f32,
-    /// Where the outgoing page starts, in viewport widths. Non-zero only when this transition
-    /// interrupts another one and takes over the page that was still sliding in.
+    /// Where the outgoing page starts, in viewport widths. Non-zero when interrupting another
+    /// transition or continuing from an interactive 1:1 trackpad drag.
     out_start: f32,
+    /// Where the incoming page starts, in viewport widths (usually `-travel`, or
+    /// `out_start - travel` when continuing from a 1:1 drag).
+    in_start: f32,
     duration: f32,
     elapsed: f32,
 }
@@ -370,6 +385,7 @@ impl PageTransition {
         Self {
             travel,
             out_start,
+            in_start: -travel,
             duration: duration.max(0.001),
             elapsed: 0.0,
         }
@@ -377,6 +393,23 @@ impl PageTransition {
 
     pub fn starting(travel: f32) -> Self {
         Self::new(travel, 0.0, PAGE_TURN_SECS)
+    }
+
+    /// Continue a page turn from an interactive 1:1 swipe at `out_start` viewport widths.
+    pub fn from_drag(travel: f32, out_start: f32) -> Self {
+        let out_start = if out_start.is_finite() {
+            out_start.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let remaining = (1.0 - out_start.abs()).max(0.25);
+        Self {
+            travel,
+            out_start,
+            in_start: out_start - travel,
+            duration: (PAGE_TURN_SECS * remaining).max(0.06),
+            elapsed: 0.0,
+        }
     }
 
     /// The transition that replaces this one when another page turn arrives mid-slide. The page
@@ -413,86 +446,254 @@ impl PageTransition {
 
     /// Horizontal shift of the page that is arriving, in viewport widths (0 once it has settled).
     pub fn incoming_shift(&self) -> f32 {
-        -self.travel * (1.0 - self.eased())
+        self.in_start * (1.0 - self.eased())
     }
 }
 
-/// Minimum accumulated horizontal trackpad delta (in logical pixels) to trigger a page turn.
-pub const SWIPE_TURN_THRESHOLD: f32 = 40.0;
-/// Inactivity gap after which a horizontal trackpad swipe is treated as a new gesture
-/// (fallback for platforms like Wayland/X11 where `TouchPhase::Ended` is not emitted).
+/// Fraction of viewport width required to commit a 1:1 horizontal swipe on slow release.
+pub const SWIPE_COMMIT_RATIO: f32 = 0.25;
+/// Horizontal exit velocity (logical px/s) that commits a swipe even below `SWIPE_COMMIT_RATIO`.
+pub const SWIPE_FLICK_VELOCITY: f32 = 250.0;
+/// Minimum drag distance (logical px) before a flick velocity can commit a turn.
+pub const SWIPE_FLICK_MIN_PX: f32 = 12.0;
+/// Exponential settle time constant when snapping a cancelled/rubber-banded swipe back to 0.
+pub const SWIPE_SETTLE_TAU_SECS: f32 = 0.045;
+/// Stillness gap after which an active swipe settles on platforms that omit `TouchPhase::Ended`
+/// (e.g. Wayland/X11 two-finger scroll).
+pub const SWIPE_RELEASE_TIMEOUT: Duration = Duration::from_millis(40);
+/// Inactivity gap after which a locked horizontal trackpad gesture unlocks for a new swipe.
 pub const SWIPE_GESTURE_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// State machine for discrete page-turn detection from continuous trackpad horizontal swipes.
+/// Outcome of releasing an interactive 1:1 horizontal trackpad swipe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SwipeRelease {
+    None,
+    SnapBack,
+    Commit { swiped_left: bool, start_shift: f32 },
+}
+
+/// Interactive 1:1 state machine for horizontal trackpad page-turn swipes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HorizontalSwipe {
-    accum_x: f32,
+    offset_x: f32,
+    active: bool,
+    settling: bool,
     locked: bool,
+    locked_at: Option<Instant>,
+    tracker: VelocityTracker,
     last_event: Option<Instant>,
 }
 
 impl HorizontalSwipe {
     pub const fn new() -> Self {
         Self {
-            accum_x: 0.0,
+            offset_x: 0.0,
+            active: false,
+            settling: false,
             locked: false,
+            locked_at: None,
+            tracker: VelocityTracker::new(),
             last_event: None,
         }
     }
 
-    /// Reset accumulator, gesture lock, and timestamp (e.g. on `TouchPhase::Started` or `Cancelled`).
+    /// Reset offset, gesture lock, velocity samples, and timestamp.
     pub fn reset(&mut self) {
-        self.accum_x = 0.0;
+        self.offset_x = 0.0;
+        self.active = false;
+        self.settling = false;
         self.locked = false;
+        self.locked_at = None;
+        self.tracker.reset();
         self.last_event = None;
     }
 
-    /// Clear accumulated delta on `TouchPhase::Ended` while keeping `locked` so trailing
-    /// OS-level momentum events cannot trigger a second page turn.
-    pub fn end_gesture(&mut self) {
-        self.accum_x = 0.0;
-    }
-
     /// Lock the current gesture after horizontal panning so hitting the pan boundary mid-swipe
-    /// does not immediately flip the page.
+    /// does not immediately pull the next page.
     pub fn mark_locked(&mut self, now: Instant) {
-        self.accum_x = 0.0;
+        self.offset_x = 0.0;
+        self.active = false;
+        self.settling = false;
         self.locked = true;
+        self.locked_at = Some(now);
+        self.tracker.reset();
         self.last_event = Some(now);
     }
 
-    /// Ingest a pixel scroll delta `(dx, dy)` at `now`.
-    ///
-    /// Returns `Some(swiped_left)` once when the accumulated predominantly-horizontal delta
-    /// crosses [`SWIPE_TURN_THRESHOLD`], then locks until the gesture ends or times out.
-    pub fn feed(&mut self, now: Instant, dx: f32, dy: f32) -> Option<bool> {
-        if !dx.is_finite() || !dy.is_finite() {
+    pub fn offset_x(&self) -> f32 {
+        self.offset_x
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn is_settling(&self) -> bool {
+        self.settling && self.offset_x.abs() > SNAP_PX
+    }
+
+    pub fn is_awaiting_release(&self) -> bool {
+        self.active && !self.settling && self.last_event.is_some()
+    }
+
+    /// Remaining duration before stillness release fires, or `None` if not awaiting release.
+    pub fn remaining_release_timeout(&self, now: Instant) -> Option<Duration> {
+        if !self.active || self.settling {
             return None;
+        }
+        let last = self.last_event?;
+        let elapsed = now.saturating_duration_since(last);
+        Some(SWIPE_RELEASE_TIMEOUT.saturating_sub(elapsed))
+    }
+
+    /// Ingest a 1:1 pixel scroll delta `(dx, dy)` at `now`.
+    /// Returns `true` if `offset_x` changed and the view needs a redraw.
+    pub fn feed_drag(
+        &mut self,
+        now: Instant,
+        dx: f32,
+        dy: f32,
+        can_swipe_left: bool,
+        can_swipe_right: bool,
+        vp_width: f32,
+    ) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        if self.locked {
+            if self
+                .locked_at
+                .is_some_and(|t| now.saturating_duration_since(t) > SWIPE_GESTURE_TIMEOUT)
+            {
+                self.locked = false;
+                self.locked_at = None;
+                self.tracker.reset();
+            } else {
+                return false;
+            }
         }
         if self
             .last_event
             .is_some_and(|t| now.saturating_duration_since(t) > SWIPE_GESTURE_TIMEOUT)
         {
-            self.reset();
+            self.tracker.reset();
         }
+        let dt = self.last_event.map_or(DEFAULT_FRAME_DT, |t| {
+            now.saturating_duration_since(t)
+                .as_secs_f32()
+                .clamp(0.001, 0.1)
+        });
         self.last_event = Some(now);
-        if self.locked {
-            return None;
+        if !self.active {
+            if dx.abs() <= dy.abs() {
+                return false;
+            }
+            self.active = true;
+            self.settling = false;
+            self.tracker.reset();
         }
-        if dx.abs() <= dy.abs() {
-            return None;
+        self.settling = false;
+        self.tracker.push(dt, dx, 0.0);
+
+        let width = vp_width.max(1.0);
+        let next = self.offset_x + dx;
+        let at_blocked_edge = (next < 0.0 && !can_swipe_left) || (next > 0.0 && !can_swipe_right);
+        let clamped = if at_blocked_edge {
+            (self.offset_x + dx * 0.25).clamp(-width * 0.22, width * 0.22)
+        } else {
+            next.clamp(-width, width)
+        };
+        if (clamped - self.offset_x).abs() <= 1e-4 {
+            return false;
         }
-        if self.accum_x != 0.0 && (self.accum_x > 0.0) != (dx > 0.0) {
-            self.accum_x = 0.0;
+        self.offset_x = clamped;
+        true
+    }
+
+    /// Finalize an active swipe when fingers lift (or stillness timeout elapses).
+    pub fn release(
+        &mut self,
+        vp_width: f32,
+        can_swipe_left: bool,
+        can_swipe_right: bool,
+    ) -> SwipeRelease {
+        if !self.active {
+            return SwipeRelease::None;
         }
-        self.accum_x += dx;
-        if self.accum_x.abs() >= SWIPE_TURN_THRESHOLD {
-            let swiped_left = self.accum_x < 0.0;
-            self.accum_x = 0.0;
+        self.active = false;
+        let last = self.last_event.take();
+        if self.offset_x.abs() <= SNAP_PX {
+            self.offset_x = 0.0;
+            self.settling = false;
+            self.tracker.reset();
+            return SwipeRelease::None;
+        }
+
+        let swiped_left = self.offset_x < 0.0;
+        let has_neighbor = if swiped_left {
+            can_swipe_left
+        } else {
+            can_swipe_right
+        };
+        let (vx, _) = self.tracker.velocity();
+        self.tracker.reset();
+
+        let width = vp_width.max(1.0);
+        let dist_ok = self.offset_x.abs() >= width * SWIPE_COMMIT_RATIO;
+        let flick_ok = (vx < 0.0) == swiped_left
+            && vx.abs() >= SWIPE_FLICK_VELOCITY
+            && self.offset_x.abs() >= SWIPE_FLICK_MIN_PX;
+
+        if has_neighbor && (dist_ok || flick_ok) {
+            let start_shift = (self.offset_x / width).clamp(-1.0, 1.0);
+            self.offset_x = 0.0;
+            self.settling = false;
             self.locked = true;
-            return Some(swiped_left);
+            self.locked_at = Some(last.unwrap_or_else(Instant::now));
+            SwipeRelease::Commit {
+                swiped_left,
+                start_shift,
+            }
+        } else {
+            self.settling = true;
+            SwipeRelease::SnapBack
         }
-        None
+    }
+
+    /// Check if stillness timeout has elapsed (Wayland/X11 fallback when `TouchPhase::Ended` is omitted).
+    pub fn check_release_timeout(
+        &mut self,
+        now: Instant,
+        vp_width: f32,
+        can_swipe_left: bool,
+        can_swipe_right: bool,
+    ) -> SwipeRelease {
+        if self.active
+            && let Some(last) = self.last_event
+            && now.saturating_duration_since(last) >= SWIPE_RELEASE_TIMEOUT
+        {
+            let rel = self.release(vp_width, can_swipe_left, can_swipe_right);
+            // Fingers have already been still for SWIPE_RELEASE_TIMEOUT; unlock immediately
+            // so consecutive swipes require zero waiting.
+            self.locked = false;
+            self.locked_at = None;
+            return rel;
+        }
+        SwipeRelease::None
+    }
+
+    /// Advance spring-back settle animation toward `0.0`. Returns `true` if another frame is needed.
+    pub fn step_settle(&mut self, dt: f32) -> bool {
+        if !self.settling {
+            return false;
+        }
+        self.offset_x = smooth_toward(self.offset_x, 0.0, dt, SWIPE_SETTLE_TAU_SECS);
+        if self.offset_x == 0.0 {
+            self.settling = false;
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -839,45 +1040,124 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_swipe_accumulates_locks_and_resets_across_platforms() {
+    fn horizontal_swipe_1to1_drag_commit_snap_back_and_lock() {
         let mut swipe = HorizontalSwipe::new();
         let t0 = Instant::now();
+        let vp_w = 1000.0;
 
-        // Predominantly vertical / diagonal deltas are ignored.
-        assert_eq!(swipe.feed(t0, -10.0, -20.0), None);
-        assert_eq!(swipe.feed(t0 + Duration::from_millis(8), -15.0, 15.0), None);
+        // Predominantly vertical / diagonal deltas are ignored before horizontal lock.
+        assert!(!swipe.feed_drag(t0, -10.0, -20.0, true, true, vp_w));
+        assert_eq!(swipe.offset_x(), 0.0);
 
-        // Incremental horizontal deltas accumulate until SWIPE_TURN_THRESHOLD, then lock.
-        assert_eq!(swipe.feed(t0 + Duration::from_millis(16), -20.0, 0.0), None);
+        // 1:1 tracking follows dx pixel-for-pixel.
+        assert!(swipe.feed_drag(t0 + Duration::from_millis(8), -30.0, 2.0, true, true, vp_w));
+        assert!((swipe.offset_x() - (-30.0)).abs() < 1e-3);
+        assert!(swipe.feed_drag(t0 + Duration::from_millis(16), -40.0, 0.0, true, true, vp_w));
+        assert!((swipe.offset_x() - (-70.0)).abs() < 1e-3);
+
+        // Slow small release (< 25% viewport and low velocity) snaps back.
+        let mut slow = HorizontalSwipe::new();
+        assert!(slow.feed_drag(t0, -20.0, 0.0, true, true, vp_w));
+        assert!(slow.feed_drag(t0 + Duration::from_millis(80), -5.0, 0.0, true, true, vp_w));
+        assert_eq!(slow.release(vp_w, true, true), SwipeRelease::SnapBack);
+        assert!(slow.is_settling());
+        while slow.step_settle(0.016) {}
+        assert_eq!(slow.offset_x(), 0.0);
+
+        // Large drag (>= 25% viewport) commits from current shift.
+        let mut big = HorizontalSwipe::new();
+        assert!(big.feed_drag(t0, -100.0, 0.0, true, true, vp_w));
+        assert!(big.feed_drag(
+            t0 + Duration::from_millis(100),
+            -180.0,
+            0.0,
+            true,
+            true,
+            vp_w
+        ));
         assert_eq!(
-            swipe.feed(t0 + Duration::from_millis(24), -25.0, 2.0),
-            Some(true)
+            big.release(vp_w, true, true),
+            SwipeRelease::Commit {
+                swiped_left: true,
+                start_shift: -0.28,
+            }
         );
-        // Further deltas or momentum after end_gesture stay locked within timeout.
-        assert_eq!(swipe.feed(t0 + Duration::from_millis(32), -60.0, 0.0), None);
-        swipe.end_gesture();
-        assert_eq!(swipe.feed(t0 + Duration::from_millis(48), -60.0, 0.0), None);
+        // Locked after commit until timeout or explicit reset.
+        assert!(!big.feed_drag(
+            t0 + Duration::from_millis(116),
+            -50.0,
+            0.0,
+            true,
+            true,
+            vp_w
+        ));
 
-        // Inactivity timeout unlocks for the next gesture (Wayland/X11 fallback).
-        let t1 = t0 + Duration::from_millis(48) + SWIPE_GESTURE_TIMEOUT + Duration::from_millis(5);
-        assert_eq!(swipe.feed(t1, 50.0, 0.0), Some(false));
+        // Fast flick commits even below 25% viewport.
+        let mut flick = HorizontalSwipe::new();
+        assert!(flick.feed_drag(t0, -20.0, 0.0, true, true, vp_w));
+        assert!(flick.feed_drag(t0 + Duration::from_millis(8), -20.0, 0.0, true, true, vp_w));
+        match flick.release(vp_w, true, true) {
+            SwipeRelease::Commit { swiped_left, .. } => assert!(swiped_left),
+            other => panic!("expected commit on fast flick, got {other:?}"),
+        }
 
-        // Explicit reset (TouchPhase::Started / Cancelled) unlocks immediately.
-        swipe.reset();
-        assert_eq!(swipe.feed(t1 + Duration::from_millis(8), -20.0, 0.0), None);
-        // Axis reversal before threshold resets accumulator.
-        assert_eq!(swipe.feed(t1 + Duration::from_millis(16), 25.0, 0.0), None);
+        // Boundary rubber-banding: no neighbor on left -> damped offset and snap-back.
+        let mut edge = HorizontalSwipe::new();
+        assert!(edge.feed_drag(t0, -100.0, 0.0, false, true, vp_w));
+        assert!((edge.offset_x() - (-25.0)).abs() < 1e-3);
+        assert_eq!(edge.release(vp_w, false, true), SwipeRelease::SnapBack);
+
+        // Wayland stillness timeout triggers release.
+        let mut wayland = HorizontalSwipe::new();
+        assert!(wayland.feed_drag(t0, -150.0, 0.0, true, true, vp_w));
+        assert!(wayland.feed_drag(
+            t0 + Duration::from_millis(16),
+            -150.0,
+            0.0,
+            true,
+            true,
+            vp_w
+        ));
         assert_eq!(
-            swipe.feed(t1 + Duration::from_millis(24), 20.0, 0.0),
-            Some(false)
+            wayland.check_release_timeout(
+                t0 + Duration::from_millis(16) + SWIPE_RELEASE_TIMEOUT + Duration::from_millis(1),
+                vp_w,
+                true,
+                true
+            ),
+            SwipeRelease::Commit {
+                swiped_left: true,
+                start_shift: -0.3,
+            }
         );
 
-        // mark_locked blocks turning after mid-gesture panning until timeout/reset.
-        swipe.reset();
-        swipe.mark_locked(t1 + Duration::from_millis(32));
-        assert_eq!(
-            swipe.feed(t1 + Duration::from_millis(40), -100.0, 0.0),
-            None
-        );
+        // mark_locked blocks dragging after mid-gesture panning until timeout/reset.
+        let mut pan = HorizontalSwipe::new();
+        pan.mark_locked(t0);
+        assert!(!pan.feed_drag(t0 + Duration::from_millis(8), -100.0, 0.0, true, true, vp_w));
+        let t1 = t0 + Duration::from_millis(8) + SWIPE_GESTURE_TIMEOUT + Duration::from_millis(5);
+        assert!(pan.feed_drag(t1, -40.0, 0.0, true, true, vp_w));
+    }
+
+    #[test]
+    fn page_transition_from_drag_continues_seamlessly() {
+        let t = PageTransition::from_drag(-1.0, -0.35);
+        assert!((t.outgoing_shift() - (-0.35)).abs() < 1e-4);
+        assert!((t.incoming_shift() - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inertial_scroll_rejects_non_finite_and_kinetic_handles_out_of_order_time() {
+        assert!(InertialScroll::new((f32::INFINITY, 0.0)).is_none());
+        assert!(InertialScroll::new((0.0, f32::NEG_INFINITY)).is_none());
+
+        let mut ks = KineticScroll::new();
+        let t1 = Instant::now();
+        let t0 = t1 - Duration::from_millis(20);
+        ks.push_motion(t1, 0.0, -50.0);
+        // Out-of-order earlier timestamp must not panic.
+        ks.push_motion(t0, 0.0, -50.0);
+        assert!(!ks.check_stillness_timeout(t0, true));
+        let _ = ks.end_touch(t0, true);
     }
 }

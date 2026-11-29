@@ -25,7 +25,7 @@ impl Yomu {
     pub(crate) fn build_book_context_menu(
         &mut self,
         id: &str,
-        mut menu: PopupMenu,
+        menu: PopupMenu,
         yomu: Entity<Self>,
         cx: &mut Context<Self>,
     ) -> PopupMenu {
@@ -59,58 +59,19 @@ impl Yomu {
             };
 
         let book_id: Arc<str> = Arc::from(id);
-        menu = menu.min_w(px(200.));
-        for entry in entries {
-            match entry {
-                Entry::Separator => {
-                    menu = menu.separator();
-                }
-                Entry::Item(item) => {
-                    let icon = match item.action {
-                        BookAction::Open => IconName::BookOpen,
-                        BookAction::StartOver | BookAction::ResetProgress => IconName::RotateCcw,
-                        BookAction::MarkRead => IconName::CircleCheck,
-                        BookAction::MarkUnread => IconName::CircleX,
-                        BookAction::RevealFile => IconName::FolderOpen,
-                        BookAction::Properties => IconName::Info,
-                        BookAction::SetSeries => IconName::Library,
-                        BookAction::Remove | BookAction::RemoveSelected => IconName::Trash,
-                        BookAction::ClearSelection => IconName::X,
-                    };
-                    let action = item.action;
-                    let book_id = Arc::clone(&book_id);
-                    let target_ids = Arc::clone(&target_ids);
-                    let yomu = yomu.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(item.label)
-                            .icon(icon)
-                            .disabled(!item.enabled)
-                            .on_click(move |_, window, cx| {
-                                yomu.update(cx, |this, cx| {
-                                    this.run_book_action(action, &book_id, &target_ids, window, cx);
-                                });
-                            }),
-                    );
-                }
-            }
-        }
-        menu
+        Self::append_book_menu_entries(menu, entries, &book_id, &target_ids, &yomu)
     }
 
     pub(crate) fn build_group_context_menu(
         &mut self,
         group_key: &str,
         group_name: &str,
-        mut menu: PopupMenu,
+        menu: PopupMenu,
         yomu: Entity<Self>,
         cx: &mut Context<Self>,
     ) -> PopupMenu {
         if self.is_quitting {
             return menu;
-        }
-        if !self.selection.is_empty() {
-            self.selection.clear();
-            cx.notify();
         }
         let book_ids: Vec<String> = self
             .library
@@ -119,8 +80,24 @@ impl Yomu {
             .filter(|b| crate::ui::library_view::book_belongs_to_group(b, group_key))
             .map(|b| b.id.clone())
             .collect();
+        if !self.selection.is_empty() && !book_ids.iter().any(|id| self.selection.contains(id)) {
+            self.selection.clear();
+            cx.notify();
+        }
 
         let entries = menu::group_menu(group_name, book_ids.len());
+        let shared_ids: Arc<[String]> = book_ids.into();
+        let group_id: Arc<str> = format!("group:{group_key}").into();
+        Self::append_book_menu_entries(menu, entries, &group_id, &shared_ids, &yomu)
+    }
+
+    fn append_book_menu_entries(
+        mut menu: PopupMenu,
+        entries: Vec<Entry>,
+        item_id: &Arc<str>,
+        target_ids: &Arc<[String]>,
+        yomu: &Entity<Self>,
+    ) -> PopupMenu {
         menu = menu.min_w(px(200.));
         for entry in entries {
             match entry {
@@ -140,8 +117,8 @@ impl Yomu {
                         BookAction::ClearSelection => IconName::X,
                     };
                     let action = item.action;
-                    let target_ids = book_ids.clone();
-                    let group_id = format!("group:{}", group_key);
+                    let item_id = Arc::clone(item_id);
+                    let target_ids = Arc::clone(target_ids);
                     let yomu = yomu.clone();
                     menu = menu.item(
                         PopupMenuItem::new(item.label)
@@ -149,13 +126,7 @@ impl Yomu {
                             .disabled(!item.enabled)
                             .on_click(move |_, window, cx| {
                                 yomu.update(cx, |this, cx| {
-                                    this.run_book_action(
-                                        action,
-                                        &group_id,
-                                        &target_ids,
-                                        window,
-                                        cx,
-                                    );
+                                    this.run_book_action(action, &item_id, &target_ids, window, cx);
                                 });
                             }),
                     );
@@ -208,8 +179,6 @@ impl Yomu {
                 .default_value(value)
                 .placeholder("Type a series name…")
         });
-        let focus_handle = input.read(cx).focus_handle(cx);
-        window.focus(&focus_handle, cx);
         let yomu = cx.entity().clone();
         cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -249,9 +218,9 @@ impl Yomu {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Series(_))) {
                             this.dismiss();
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
                         }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
                     });
                 })
                 .child(
@@ -356,12 +325,20 @@ impl Yomu {
                     self.selected_ids()
                 };
                 if ids.len() > 1 || id.starts_with("group:") {
+                    if ids.is_empty() {
+                        return;
+                    }
+                    let mut count = 0usize;
                     for bid in &ids {
                         if let Some(book) = self.library.get_mut(bid) {
                             book.mark_read();
                             self.progress
                                 .set(bid, book.current_page, book.opened, book.last_read);
+                            count += 1;
                         }
+                    }
+                    if count == 0 {
+                        return;
                     }
                     self.save_progress(cx);
                     self.save_library(cx);
@@ -369,7 +346,12 @@ impl Yomu {
                         self.selection.remove(bid);
                     }
                     self.dismiss();
-                    self.show_toast(format!("Marked {} books as read", ids.len()), cx);
+                    let msg = if count == 1 {
+                        "Marked 1 book as read".to_string()
+                    } else {
+                        format!("Marked {count} books as read")
+                    };
+                    self.show_toast(msg, cx);
                     return;
                 }
             }
@@ -380,20 +362,35 @@ impl Yomu {
                     self.selected_ids()
                 };
                 if ids.len() > 1 || id.starts_with("group:") {
-                    for bid in &ids {
-                        if let Some(book) = self.library.get_mut(bid) {
-                            book.reset_progress();
-                            self.progress
-                                .set(bid, book.current_page, book.opened, book.last_read);
-                        }
+                    if ids.is_empty() {
+                        return;
                     }
-                    self.save_progress(cx);
-                    self.save_library(cx);
-                    for bid in &ids {
-                        self.selection.remove(bid);
+                    let has_progress = ids
+                        .iter()
+                        .filter_map(|bid| self.library.get(bid))
+                        .any(|book| book.has_progress());
+                    if has_progress {
+                        let count = ids.len();
+                        let message = if count == 1 {
+                            "Reset reading progress for this book? You'll start from page 1 next time.".to_string()
+                        } else {
+                            format!(
+                                "Reset reading progress for {count} books? You'll start from page 1 next time."
+                            )
+                        };
+                        self.open_confirm_alert(
+                            ConfirmDialog {
+                                title: "Mark as Unread?".into(),
+                                message: message.into(),
+                                confirm_label: "Reset Progress",
+                                action: ConfirmAction::MarkUnreadBooks(ids),
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
                     }
-                    self.dismiss();
-                    self.show_toast(format!("Marked {} books as unread", ids.len()), cx);
+                    self.mark_books_unread(&ids, cx);
                     return;
                 }
             }
@@ -525,7 +522,12 @@ impl Yomu {
 
         let yomu = cx.entity().clone();
         let content_rows = rows.clone();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
+        let initial_focus = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = yomu.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
             let yomu_close = yomu.clone();
             dialog
                 .title(title.clone())
@@ -584,7 +586,12 @@ impl Yomu {
                 | ConfirmAction::Book(BookAction::Remove | BookAction::RemoveSelected, _)
         );
 
-        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+        let initial_focus = std::cell::Cell::new(true);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if initial_focus.replace(false) {
+                let focus = yomu.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
             let yomu_ok = yomu.clone();
             let yomu_cancel = yomu.clone();
             let action_cancel = action.clone();
@@ -667,6 +674,7 @@ impl Yomu {
         self.confirm_return_to_settings = false;
         match dialog.action {
             ConfirmAction::Book(action, id) => self.perform_book_action(action, &id, window, cx),
+            ConfirmAction::MarkUnreadBooks(ids) => self.mark_books_unread(&ids, cx),
             ConfirmAction::RemoveBooks(ids) => self.remove_books(&ids, cx),
             ConfirmAction::RemoveSelected => self.remove_selected(cx),
             ConfirmAction::ResetSettings => self.reset_settings(cx),
@@ -707,6 +715,9 @@ impl Yomu {
             }
         }
         for id in ids {
+            if let Some(book) = self.library.get(id) {
+                yomu::archive::evict_archive_pool(&book.path);
+            }
             self.library.remove(id, &self.dirs);
             self.progress.remove(id);
             self.selection.remove(id);
@@ -759,6 +770,36 @@ impl Yomu {
     pub(crate) fn request_remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.selected_ids();
         self.request_remove_books(&ids, window, cx);
+    }
+
+    pub(crate) fn mark_books_unread(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut count = 0usize;
+        for bid in ids {
+            if let Some(book) = self.library.get_mut(bid) {
+                book.reset_progress();
+                self.progress
+                    .set(bid, book.current_page, book.opened, book.last_read);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        self.save_progress(cx);
+        self.save_library(cx);
+        for bid in ids {
+            self.selection.remove(bid);
+        }
+        self.dismiss();
+        let msg = if count == 1 {
+            "Marked 1 book as unread".to_string()
+        } else {
+            format!("Marked {count} books as unread")
+        };
+        self.show_toast(msg, cx);
     }
 
     pub(crate) fn remove_books(&mut self, ids: &[String], cx: &mut Context<Self>) {

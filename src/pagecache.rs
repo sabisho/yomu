@@ -341,10 +341,15 @@ impl DecodeReservation {
     pub fn adjust(&mut self, new_bytes: u64) -> bool {
         if new_bytes > self.reserved_bytes {
             let diff = new_bytes - self.reserved_bytes;
+            let prefetch_cap = (self.admission.budget * 3) / 4;
             let mut current = self.admission.active_bytes.load(Ordering::Acquire);
             loop {
-                let new_total = current.saturating_add(diff);
-                let allowed = if new_total <= self.admission.budget {
+                let Some(new_total) = current.checked_add(diff) else {
+                    return false;
+                };
+                let allowed = if new_total <= self.admission.budget
+                    && (self.is_active_visible || new_bytes <= prefetch_cap)
+                {
                     true
                 } else {
                     self.is_active_visible
@@ -483,10 +488,10 @@ pub fn plan_eviction_with_keep(
     let mut total: u64 = 0;
 
     for entry in entries {
-        if !keep.contains(&entry.index) {
+        if !keep.contains(&entry.index) && entry.index != current {
             evict.push(entry.index);
         } else {
-            total += entry.bytes;
+            total = total.saturating_add(entry.bytes);
         }
     }
 
@@ -855,5 +860,34 @@ mod tests {
         }];
         let evict = plan_eviction(&entries, usize::MAX, 1024);
         assert_eq!(evict, vec![0]);
+    }
+
+    #[test]
+    fn prefetch_adjust_respects_prefetch_cap_and_eviction_preserves_current() {
+        let controller = Arc::new(DecodeAdmissionController::with_budget_and_active_cap(
+            100 * 1024 * 1024,
+            4,
+            2,
+        ));
+        let mut prefetch = controller
+            .try_admit_prefetch(50 * 1024 * 1024)
+            .expect("prefetch within 75% cap");
+        // Expanding prefetch beyond 75 MiB must be rejected even though total budget is 100 MiB.
+        assert!(!prefetch.adjust(80 * 1024 * 1024));
+        assert_eq!(prefetch.reserved_bytes(), 50 * 1024 * 1024);
+
+        let entries = vec![
+            Entry {
+                index: 5,
+                bytes: 2048,
+            },
+            Entry {
+                index: 6,
+                bytes: 2048,
+            },
+        ];
+        // Even if keep range omits current (5), current must never be evicted.
+        let evict = plan_eviction_with_keep(&entries, 5, 1024, &(0..=1));
+        assert_eq!(evict, vec![6]);
     }
 }

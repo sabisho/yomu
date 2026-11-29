@@ -11,8 +11,7 @@ use crate::app::state::Yomu;
 use crate::ui;
 use crate::ui::overlays::{ConfirmAction, ConfirmDialog};
 use crate::ui::theme::{
-    BUILT_IN_THEMES, DEFAULT_THEME_NAME, UiColors, built_in_theme, ensure_custom_theme_file,
-    load_custom_themes,
+    BUILT_IN_THEMES, UiColors, built_in_theme, ensure_custom_theme_file, load_custom_themes,
 };
 
 impl Yomu {
@@ -112,16 +111,16 @@ impl Yomu {
         KitTheme::update(cx, |theme| theme.apply_config(&config));
         Self::apply_corner_rounding(self.library.settings().corner_rounding, cx);
         self.library.settings_mut().theme_name = name.to_string();
-        if name.starts_with("Catppuccin") {
-            self.library.settings_mut().color_scheme = "Catppuccin".to_string();
-        } else if name.starts_with("Gruvbox") {
-            self.library.settings_mut().color_scheme = "Gruvbox".to_string();
-        } else if self.custom_themes.contains_key(name) {
+        if self.custom_themes.contains_key(name) {
             let base = name
                 .strip_suffix(" Dark")
                 .or_else(|| name.strip_suffix(" Light"))
                 .unwrap_or(name);
             self.library.settings_mut().color_scheme = base.to_string();
+        } else if name.starts_with("Catppuccin") {
+            self.library.settings_mut().color_scheme = "Catppuccin".to_string();
+        } else if name.starts_with("Gruvbox") {
+            self.library.settings_mut().color_scheme = "Gruvbox".to_string();
         }
         self.colors = UiColors::from_app(cx);
         self.colors.widget_opacity = self.library.settings().opacity;
@@ -165,9 +164,9 @@ impl Yomu {
     }
 
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_quitting {
-            return;
+            return false;
         }
         let themes = match ensure_custom_theme_file(&self.custom_theme_path)
             .and_then(|()| load_custom_themes(&self.custom_theme_path, cx))
@@ -176,7 +175,7 @@ impl Yomu {
             Err(error) => {
                 self.theme_status = Some(format!("Custom theme file error: {error:#}"));
                 cx.notify();
-                return;
+                return false;
             }
         };
 
@@ -195,9 +194,14 @@ impl Yomu {
             self.colors = UiColors::from_app(cx);
             self.colors.widget_opacity = self.library.settings().opacity;
         } else if was_custom {
-            self.apply_theme(DEFAULT_THEME_NAME, cx);
+            let scheme = self.library.settings().color_scheme.clone();
+            let mode = self.library.settings().theme_mode;
+            let resolved =
+                ui::theme::resolve_theme_name(&scheme, mode, self.system_dark, &self.custom_themes);
+            self.apply_theme(&resolved, cx);
         }
         cx.notify();
+        true
     }
 
     /// Fully opaque windows use the opaque appearance, which lets the compositor skip blending;

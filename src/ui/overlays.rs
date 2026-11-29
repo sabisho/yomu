@@ -15,6 +15,7 @@ use crate::ui::theme::UiColors;
 #[derive(Clone)]
 pub enum ConfirmAction {
     Book(BookAction, String),
+    MarkUnreadBooks(Vec<String>),
     RemoveBooks(Vec<String>),
     /// Constructed in UI integration tests for bulk removal confirmation.
     #[allow(dead_code)]

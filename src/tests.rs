@@ -2466,44 +2466,44 @@ fn library_pinch_adjusts_thumbnail_size(cx: &mut TestAppContext) {
             this.library.settings().thumbnail_size,
             ThumbnailSize::Medium
         );
+        assert!((this.library_pinch_scale - 1.0).abs() < 1e-4);
 
-        // TouchPhase::Started resets accumulator
+        // TouchPhase::Started preserves current scale for continuous multi-pinch zooming
         this.on_library_pinch(0.0, TouchPhase::Started, cx);
-        assert_eq!(this.library_pinch_accum, 0.0);
+        assert!((this.library_pinch_scale - 1.0).abs() < 1e-4);
 
-        // Accumulate positive pinch until threshold (> 0.35)
+        // Continuous 1:1 scaling during Moved before Ended
         this.on_library_pinch(0.2, TouchPhase::Moved, cx);
-        assert_eq!(
-            this.library.settings().thumbnail_size,
-            ThumbnailSize::Medium
-        );
-        this.on_library_pinch(0.2, TouchPhase::Moved, cx);
-        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Large);
-
-        // Stepping up again caps at Large (maximum size)
-        this.on_library_pinch(0.4, TouchPhase::Moved, cx);
-        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Large);
-
-        // Step down towards Medium (< -0.35)
-        this.on_library_pinch(-0.4, TouchPhase::Moved, cx);
+        assert!((this.library_pinch_scale - 1.2).abs() < 1e-4);
         assert_eq!(
             this.library.settings().thumbnail_size,
             ThumbnailSize::Medium
         );
 
-        // Step down towards Small
-        this.on_library_pinch(-0.4, TouchPhase::Moved, cx);
-        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Small);
-
-        // Stepping down again caps at Small (minimum size)
-        this.on_library_pinch(-0.4, TouchPhase::Moved, cx);
-        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Small);
-
-        // Pinch ended clears accumulator
-        this.on_library_pinch(0.1, TouchPhase::Moved, cx);
-        assert_ne!(this.library_pinch_accum, 0.0);
+        // TouchPhase::Ended updates cover bucket to Large while preserving exact effective width
+        let effective_up = 220.0 * this.library_pinch_scale;
         this.on_library_pinch(0.0, TouchPhase::Ended, cx);
-        assert_eq!(this.library_pinch_accum, 0.0);
+        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Large);
+        assert!(
+            (this.library.settings().thumbnail_size.card_width() * this.library_pinch_scale
+                - effective_up)
+                .abs()
+                < 1e-3
+        );
+
+        // Subsequent pinch continues smoothly from current scale down to Small
+        this.on_library_pinch(0.0, TouchPhase::Started, cx);
+        this.on_library_pinch(-0.3, TouchPhase::Moved, cx);
+        let effective_down =
+            this.library.settings().thumbnail_size.card_width() * this.library_pinch_scale;
+        this.on_library_pinch(0.0, TouchPhase::Ended, cx);
+        assert_eq!(this.library.settings().thumbnail_size, ThumbnailSize::Small);
+        assert!(
+            (this.library.settings().thumbnail_size.card_width() * this.library_pinch_scale
+                - effective_down)
+                .abs()
+                < 1e-3
+        );
     });
 }
 
@@ -11132,4 +11132,64 @@ fn test_phase5_remove_open_book_thumbnail_cancel_and_reader_cycle_stability(
             assert!(this.garbage.is_empty());
         });
     }
+}
+
+#[gpui_kit::test]
+fn phase2_settings_ctrl_comma_no_double_toggle_and_bulk_mark_unread_confirms(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture("phase2_regression");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Opening Settings and pressing ctrl-, closes Settings cleanly without re-opening.
+    view.update_in(cx, |this, window, cx| {
+        this.open_settings_window(window, cx);
+        assert!(matches!(this.overlay, Some(Overlay::Settings)));
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.overlay.is_none(),
+            "ctrl-, while Settings is open must close it without double-toggling"
+        );
+    });
+
+    // 2. Bulk MarkUnread with existing progress prompts for confirmation rather than wiping silently.
+    view.update(cx, |this, _| {
+        let book = this.library.get_mut(&fx.ids[0]).unwrap();
+        book.current_page = 1;
+        book.opened = true;
+    });
+    view.update_in(cx, |this, window, cx| {
+        this.run_book_action(
+            yomu::menu::BookAction::MarkUnread,
+            &format!("group:all:{}", fx.ids[0]),
+            &[fx.ids[0].clone()],
+            window,
+            cx,
+        );
+    });
+    view.read_with(cx, |this, _| {
+        assert!(
+            matches!(
+                this.overlay,
+                Some(Overlay::Confirm(ref d)) if matches!(d.action, ConfirmAction::MarkUnreadBooks(_))
+            ),
+            "bulk MarkUnread with progress must open confirmation dialog"
+        );
+        assert!(this.library.get(&fx.ids[0]).unwrap().opened);
+    });
+
+    // Confirming resets progress.
+    view.update_in(cx, |this, window, cx| {
+        this.confirm_accept(window, cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(this.overlay.is_none());
+        assert!(!this.library.get(&fx.ids[0]).unwrap().opened);
+        assert_eq!(this.library.get(&fx.ids[0]).unwrap().current_page, 0);
+    });
 }

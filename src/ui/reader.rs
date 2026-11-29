@@ -279,10 +279,6 @@ pub fn reader_header(
         .left_0()
         .right_0()
         .h(px(56.))
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .when(header_menu_open, |s| s.opacity(1.0))
@@ -379,10 +375,10 @@ pub fn reader_header(
                                 .rounded(ButtonRounded::Size(btn_radius))
                                 .dropdown_caret(true)
                                 .tooltip("Page layout & reading direction")
-                                .accessibility_label(format!(
-                                    "Page layout: {}",
-                                    page_layout.label()
-                                ))
+                                .accessibility_label(match page_layout {
+                                    PageLayout::Single => "Page layout: Single Page",
+                                    PageLayout::Double => "Page layout: Double Page",
+                                })
                                 .label(page_layout.label())
                                 .dropdown_menu_with_anchor(Anchor::TopRight, {
                                     let on_set_layout = on_set_layout.clone();
@@ -463,7 +459,12 @@ pub fn reader_header(
                                 .rounded(ButtonRounded::Size(btn_radius))
                                 .dropdown_caret(true)
                                 .tooltip("Fit mode (Tab)")
-                                .accessibility_label(format!("Fit mode: {}", fit_mode.label()))
+                                .accessibility_label(match fit_mode {
+                                    FitMode::Page => "Fit mode: Fit Page",
+                                    FitMode::Width => "Fit mode: Fit Width",
+                                    FitMode::Height => "Fit mode: Fit Height",
+                                    FitMode::Original => "Fit mode: Original",
+                                })
                                 .label(fit_mode.label())
                                 .dropdown_menu_with_anchor(Anchor::TopRight, {
                                     let on_set_fit = on_set_fit.clone();
@@ -560,9 +561,6 @@ pub fn lateral_turners(
         .top(relative(0.35))
         .bottom(relative(0.35))
         .w(px(72.))
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .pl_4()
@@ -581,9 +579,6 @@ pub fn lateral_turners(
         .top(relative(0.35))
         .bottom(relative(0.35))
         .w(px(72.))
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .justify_end()
@@ -684,19 +679,132 @@ pub fn render_reader(
                                 height + overlap,
                                 props.colors,
                             ));
+                        } else {
+                            content.push(
+                                div()
+                                    .absolute()
+                                    .left(px(left))
+                                    .top(px(top - reader.off.1))
+                                    .w(px(width))
+                                    .h(px(height + overlap))
+                                    .bg(with_alpha(props.colors.surface, 0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Spinner::new().small().color(props.colors.muted))
+                                    .into_any_element(),
+                            );
                         }
                     }
                 }
             }
         }
     } else {
+        let drag_x = if reader.transition.is_none() {
+            reader.swipe.offset_x()
+        } else {
+            0.0
+        };
         let (shift_out, shift_in) = match &reader.transition {
             Some(transition) => (
                 transition.outgoing_shift() * vp.width,
                 transition.incoming_shift() * vp.width,
             ),
-            None => (0.0, 0.0),
+            None => (0.0, drag_x),
         };
+        if drag_x.abs() > 0.01 && vp.width >= 1.0 {
+            let swiping_left = drag_x < 0.0;
+            let forward = if reader.reading_direction.is_rtl() {
+                !swiping_left
+            } else {
+                swiping_left
+            };
+            if let Some(neighbor_primary) = reader.neighbor_page(forward) {
+                let neighbor_shift = if swiping_left {
+                    drag_x + vp.width
+                } else {
+                    drag_x - vp.width
+                };
+                let arrive = if forward {
+                    yomu::layout::Arrive::Start
+                } else {
+                    yomu::layout::Arrive::End
+                };
+                if reader.is_double_page_active() {
+                    let s_idx = reader.spread_index_for_page(neighbor_primary);
+                    if let Some(spread) = reader.pages_for_spread(s_idx) {
+                        let vis = layout::visual_spread(spread, reader.reading_direction);
+                        if let (Some(l_idx), Some(r_idx)) = (vis.left_page, vis.right_page) {
+                            if let (Some(left), Some(right)) =
+                                (reader.images.get(&l_idx), reader.images.get(&r_idx))
+                            {
+                                let (left_display, right_display) = layout::spread_display_sizes(
+                                    reader.fit,
+                                    reader.zoom,
+                                    Reader::orig_of(left),
+                                    Reader::orig_of(right),
+                                    layout::SPREAD_GAP,
+                                    &vp,
+                                );
+                                let max = layout::spread_max_offset(
+                                    left_display,
+                                    right_display,
+                                    layout::SPREAD_GAP,
+                                    &vp,
+                                );
+                                let off = layout::arrival_offset(arrive, max);
+                                let (left_pos, right_pos) = layout::spread_origins(
+                                    off,
+                                    left_display,
+                                    right_display,
+                                    layout::SPREAD_GAP,
+                                    &vp,
+                                );
+                                content.push(page_layer(
+                                    &left.image,
+                                    left_pos.0 + neighbor_shift,
+                                    left_pos.1,
+                                    left_display,
+                                ));
+                                content.push(page_layer(
+                                    &right.image,
+                                    right_pos.0 + neighbor_shift,
+                                    right_pos.1,
+                                    right_display,
+                                ));
+                            }
+                        } else {
+                            let single_idx =
+                                vis.left_page.or(vis.right_page).unwrap_or(neighbor_primary);
+                            if let Some(page) = reader.images.get(&single_idx) {
+                                let display = layout::display_size(
+                                    reader.fit,
+                                    reader.zoom,
+                                    Reader::orig_of(page),
+                                    &vp,
+                                );
+                                let max = layout::max_offset(display, &vp);
+                                let off = layout::arrival_offset(arrive, max);
+                                let (left, top) = layout::origin(off, display, &vp);
+                                content.push(page_layer(
+                                    &page.image,
+                                    left + neighbor_shift,
+                                    top,
+                                    display,
+                                ));
+                            }
+                        }
+                    }
+                } else if let Some(page) = reader.images.get(&neighbor_primary) {
+                    let display =
+                        layout::display_size(reader.fit, reader.zoom, Reader::orig_of(page), &vp);
+                    let max = layout::max_offset(display, &vp);
+                    let off = layout::arrival_offset(arrive, max);
+                    let (left, top) = layout::origin(off, display, &vp);
+                    content.push(page_layer(&page.image, left + neighbor_shift, top, display));
+                }
+            }
+        }
         if let Some(outgoing) = &reader.outgoing {
             content.push(page_layer(
                 &outgoing.image,
@@ -913,7 +1021,7 @@ pub fn render_reader(
         .on_scroll(move |event, window, cx| {
             on_scroll(event, window, cx);
         })
-        .on_pinch(move |event, window, cx| {
+        .capture_pinch(move |event, window, cx| {
             on_pinch(event, window, cx);
         })
         .children(content)

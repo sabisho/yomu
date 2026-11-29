@@ -151,8 +151,8 @@ pub fn render_main_toolbar(
         .child(
             div()
                 .flex()
-                .flex_1()
-                .min_w_0()
+                .when(props.selection_count == 0, |this| this.flex_1().min_w_0())
+                .when(props.selection_count > 0, |this| this.flex_none())
                 .items_center()
                 .justify_end()
                 .gap(SPACE_SM)
@@ -203,7 +203,7 @@ pub fn render_main_toolbar(
                     .child(
                         div().debug_selector(|| "select-remove".into()).child(
                             Button::new("select-remove")
-                                .ghost()
+                                .danger()
                                 .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                 .rounded(ButtonRounded::Size(button_radius))
                                 .icon(control_icon(IconName::Trash))

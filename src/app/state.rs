@@ -187,10 +187,12 @@ pub struct Yomu {
     pub(crate) reader_scroll_sync: Rc<Cell<Option<f32>>>,
     pub(crate) library_scroll_controller: ui::scroll::PlatformScrollController,
     pub(crate) library_stillness_seq: u64,
-    pub(crate) reader_stillness_seq: u64,
+    pub(crate) reader_stillness_timer_active: bool,
+    pub(crate) reader_swipe_timer_active: bool,
     pub(crate) reader_header_menu_mask: u8,
-    #[cfg(test)]
-    pub(crate) library_pinch_accum: f32,
+    pub(crate) library_pinch_scale: f32,
+    pub(crate) view_back_swipe: yomu::motion::HorizontalSwipe,
+    pub(crate) view_back_swipe_timer_active: bool,
     pub(crate) cursor_pos: Option<(f32, f32)>,
     pub(crate) save_seq: u64,
     pub(crate) last_saved_seq: Arc<AtomicU64>,
@@ -206,6 +208,7 @@ pub struct Yomu {
     pub(crate) progress_save_pending: bool,
     pub(crate) progress_save_pending_since: Option<Instant>,
     pub(crate) save_error_notified: bool,
+    pub(crate) progress_save_error_notified: bool,
     pub(crate) is_quitting: bool,
     // Two-pane redesign fields:
     pub(crate) active_section: ui::sidebar::SidebarSection,
@@ -425,10 +428,12 @@ impl Yomu {
             reader_scroll_sync: Rc::new(Cell::new(None)),
             library_scroll_controller: ui::scroll::PlatformScrollController::new(),
             library_stillness_seq: 0,
-            reader_stillness_seq: 0,
+            reader_stillness_timer_active: false,
+            reader_swipe_timer_active: false,
             reader_header_menu_mask: 0,
-            #[cfg(test)]
-            library_pinch_accum: 0.0,
+            library_pinch_scale: 1.0,
+            view_back_swipe: yomu::motion::HorizontalSwipe::new(),
+            view_back_swipe_timer_active: false,
             cursor_pos: None,
             save_seq: 0,
             last_saved_seq: Arc::new(AtomicU64::new(0)),
@@ -444,6 +449,7 @@ impl Yomu {
             progress_save_pending: false,
             progress_save_pending_since: None,
             save_error_notified: false,
+            progress_save_error_notified: false,
             is_quitting: false,
             active_section: ui::sidebar::SidebarSection::ContinueReading,
             active_view: ui::sidebar::MainView::ContinueReading,
@@ -734,15 +740,15 @@ impl Yomu {
             let mut last_meta = custom_theme_metadata(&path);
             let mut last_hash = custom_theme_fingerprint(&path);
             loop {
-                let is_quitting = this
-                    .read_with(cx, |this, _| this.is_quitting)
-                    .unwrap_or(true);
-                if is_quitting {
+                let Ok(is_quitting) = this.read_with(cx, |this, _| this.is_quitting) else {
                     break;
-                }
+                };
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(1500))
                     .await;
+                if is_quitting {
+                    continue;
+                }
 
                 let check_path = path.clone();
                 let next_meta = cx
@@ -781,13 +787,13 @@ impl Yomu {
                     continue;
                 }
 
-                if this
-                    .update(cx, |this, cx| this.reload_custom_themes(cx))
-                    .is_err()
-                {
-                    break;
+                let reloaded_ok = match this.update(cx, |this, cx| this.reload_custom_themes(cx)) {
+                    Ok(ok) => ok,
+                    Err(_) => break,
+                };
+                if reloaded_ok {
+                    last_hash = next_hash;
                 }
-                last_hash = next_hash;
                 last_meta = stable_meta;
             }
         })

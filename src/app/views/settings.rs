@@ -2,7 +2,7 @@
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Window, div, px};
+use gpui_kit::{AnyElement, Context, Window, div};
 
 use crate::app::state::Yomu;
 use crate::ui;
@@ -39,7 +39,7 @@ impl Yomu {
             props,
             {
                 let yomu = yomu.clone();
-                move |tab, window, cx| {
+                move |tab, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.settings_tab = tab;
                         if tab == crate::ui::overlays::SettingsTab::Advanced {
@@ -47,146 +47,130 @@ impl Yomu {
                         }
                         cx.notify();
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |layout, window, cx| {
+                move |layout, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_page_layout(layout, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |dir, window, cx| {
+                move |dir, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_reading_direction(dir, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |cover, window, cx| {
+                move |cover, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_first_page_is_cover(cover, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |threshold, window, cx| {
+                move |threshold, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_spread_ratio_threshold(threshold, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_continuous(Some(checked), cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_webcomics(Some(checked), cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.toggle_group_series(checked, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.library.settings_mut().remember_zoom = checked;
                         this.save_library(cx);
                         cx.notify();
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.toggle_vim_mode(checked, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |checked, window, cx| {
+                move |checked, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.library.settings_mut().show_status_bar = checked;
                         this.save_library(cx);
                         cx.notify();
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |mode, window, cx| {
+                move |mode, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_theme_mode(mode, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |scheme, window, cx| {
+                move |scheme, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_color_scheme(&scheme, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |size, window, cx| {
+                move |size, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_thumbnail_size(size, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |rounding, window, cx| {
+                move |rounding, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_corner_rounding(rounding, cx);
                     });
-                    window.refresh();
                 }
             },
             {
                 let yomu = yomu.clone();
-                move |border, window, cx| {
+                move |border, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_border_size(border, cx);
                     });
-                    window.refresh();
                 }
             },
             {
@@ -216,8 +200,7 @@ impl Yomu {
         );
 
         div()
-            .w(px(838.))
-            .h(px(518.))
+            .size_full()
             .overflow_hidden()
             .child(view)
             .into_any_element()

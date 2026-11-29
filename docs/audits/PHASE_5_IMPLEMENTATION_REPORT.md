@@ -1,108 +1,59 @@
-# Phase 5 Implementation Report — Architecture, Maintainability & Complexity Reduction
+# Phase 5: GPUI Kit Modernization & Code Simplification — Implementation Report
 
-**Date:** 2026-11-27  
-**Scope:** Architecture audit, module decomposition (`src/ui/reader_state.rs`), state-ownership & panic-free cache improvements, deduplication of persistence and page-number logic, and documentation alignment.
-
----
-
-## 1. Audit Findings
-
-Completed the read-only audit in [`docs/audits/PHASE_5_ARCHITECTURE_AUDIT.md`](PHASE_5_ARCHITECTURE_AUDIT.md). Verified that Yomu's three-tier boundaries are intact (zero `crate::app` imports in `src/ui/`, zero `gpui` imports in Tier 1 `src/*.rs`), and identified specific high- and medium-priority maintainability improvements without rewriting working subsystems.
+**Status:** Completed  
+**Scope:** Native GPUI Kit 0.11.0 evaluation, duplicate UI/action logic consolidation, theme conversion simplification, and dead-arm cleanup.
 
 ---
 
-## 2. Issues Actually Addressed
+## 1. Custom Implementations Investigated & Decisions
 
-1. **Avoidable `.unwrap()` in Cache Access (`src/app/state.rs`, `src/app/views/continue_reading.rs`):** Replaced `cache.as_ref().unwrap()` in `Yomu::sorted_books` and `render_continue_reading_view` with `cache.insert(...)` / `let Some(cached) = cache_ref.as_ref() else { ... }`.
-2. **Duplicated Page-Number Clamping (`src/library.rs`, `src/ui/library_view.rs`, `src/app/views/continue_reading.rs`, `src/ui/details.rs`):** Consolidated 5 repeated `current_page + 1` calculations into `Book::display_page_number(&self) -> usize` (`if self.opened { self.current_page.saturating_add(1).min(self.page_count) } else { 0 }`).
-3. **Oversized `src/ui/reader.rs` Decomposition (`src/ui/reader_state.rs`, `src/ui/reader.rs`, `src/ui/mod.rs`):** Extracted `Reader`, `ContinuousLayoutCache`, `CachedPageCounter`, and their unit tests into `src/ui/reader_state.rs`, leaving `src/ui/reader.rs` focused on stateless presentation (`render_reader`, `reader_header`, `lateral_turners`, `page_layer`, `reader_error`, `reader_page_error`).
-4. **Duplicated Stale Temp-File Cleanup (`src/library.rs`, `src/progress.rs`):** Extracted `cleanup_stale_tmp_files` in `src/library.rs` and shared it with `ProgressStore::load_with_outcome`.
-5. **Remaining Panic/Allowance Cleanups (`src/ui/library_view.rs`, `src/ui/toolbar.rs`, `src/main.rs`):**
-   - Replaced `manual_series.unwrap().to_string()` with `manual_series.map(str::to_string).unwrap_or_else(...)` (preserving original-case series names).
-   - Replaced bare `.unwrap()` on `Keystroke::parse` in `src/ui/toolbar.rs` with `.expect("valid search shortcut keystroke")`.
-   - Removed stale `#[allow(dead_code)]` on `Yomu::enter_group` in `src/main.rs`.
-
----
-
-## 3. Architectural Changes
-
-- **Presentation vs. Reader State Split:** `src/ui/reader.rs` now owns only reader presentation and `ReaderProps`, while `src/ui/reader_state.rs` owns `Reader` runtime state, `ContinuousLayoutCache`, and `CachedPageCounter` (`pub use super::reader_state::Reader;` preserved in `src/ui/reader.rs` for caller compatibility).
-- **Three-Tier Boundary Preserved:** Tier 1 (`src/*.rs`), Tier 2 (`src/ui/`), and Tier 3 (`src/app/`, `src/main.rs`) boundaries remain strictly enforced.
+### Intentionally Retained Custom / Stateless Implementations
+1. **`settings_view.rs` (`render_settings_view`, `macos_dropdown_button`)**
+   - *Investigation:* Evaluated `gpui_kit::component::setting::Settings` and `Select` (`Entity<SelectState>`).
+   - *Decision:* Intentionally retained pure `RenderOnce` props-based rendering with native `Button::dropdown_menu_with_anchor` + `PopupMenuItem`, `Switch`, `Slider`, and `GroupBox`. Adopting `Select` would require adding stateful `Entity<SelectState>` fields into `Yomu` for every dropdown, violating the stateless `src/ui/` pure-props boundary.
+2. **`help_overlay` (`src/ui/overlays.rs`) & `Tag::secondary()` shortcut badges**
+   - *Investigation:* Evaluated `gpui_kit::component::kbd::Kbd` and `window.open_dialog(...)`.
+   - *Decision:* Intentionally retained `Tag::secondary()` for multi-key / range descriptions (e.g., `"g / 1–6"`, `"gg / G"`, `"h / l / ← / →"`) because `Kbd` parses single `Keystroke` values. Retained `help_overlay` as a lightweight reader-local overlay (`reader.show_help`) to avoid coupling reader help to `Yomu::overlay`.
+3. **`show_toast` (`src/main.rs`)**
+   - *Decision:* Retained `window.push_notification(msg, cx)` paired with `self.toast` / `self.toast_seq` so both native notifications and existing UI integration test assertions remain intact.
+4. **`PlatformScrollController` (`src/ui/scroll.rs`)**
+   - *Decision:* Retained for Linux/Windows kinetic inertia glide where GPUI does not yet synthesize native momentum events.
 
 ---
 
-## 4. Module Decomposition
+## 2. Duplicate Logic Consolidated & Code Simplified
 
-- **Created [`src/ui/reader_state.rs`](../../src/ui/reader_state.rs)** (~1,110 lines including 250 lines of unit tests) from the state half of `src/ui/reader.rs`.
-- **Intentionally Not Split:** `src/app/reader_controller.rs`, `src/library.rs`, and `src/archive.rs` were kept intact to avoid scattering tightly coupled `impl Yomu` / domain methods across tiny files.
-
----
-
-## 5. State Ownership Improvements
-
-- `Yomu::sorted_books` (`src/app/state.rs`) and `render_continue_reading_view` (`src/app/views/continue_reading.rs`) now borrow their `RefCell<Option<...>>` caches without panic-prone `.unwrap()` assumptions.
-
----
-
-## 6. Duplicated Logic Removed
-
-- `Book::display_page_number(&self)` (`src/library.rs`) replaces 5 duplicated page-number formatting/clamping snippets across `library_view.rs`, `continue_reading.rs`, and `details.rs`.
-- `cleanup_stale_tmp_files` (`src/library.rs`) replaces duplicated `fs::read_dir` temp-cleanup loops in `library.rs` and `progress.rs`.
+1. **Context menu construction (`src/app/actions.rs`)**
+   - Extracted `Yomu::append_book_menu_entries` shared between `build_book_context_menu` and `build_group_context_menu`, eliminating the duplicated `Entry::Separator` / `Entry::Item` icon-mapping and `PopupMenuItem` builder loop.
+2. **Grid & list item callbacks (`src/app/views/library.rs`)**
+   - Extracted `book_item_callbacks` and `group_item_callbacks` shared across `render_book_card_inner`, `render_book_list_row`, `render_folder_list_row`, and `render_folder_card`, eliminating ~100 lines of duplicated closure wiring.
+3. **Theme TOML-to-`ThemeConfig` conversion (`src/ui/theme.rs`)**
+   - Extracted `theme_definition_to_config` shared between `parse_custom_themes` and `parse_theme_file`.
+4. **Reader scroll edge check (`src/app/reader_controller.rs`)**
+   - Simplified `at_end` in `Yomu::scroll` from redundant `if vertical || !is_rtl { ... } else if matches!(dir, Dir::Left) { ... } else { ... }` branches into a single `if positive { ... } else { ... }` check.
+5. **Dead match arm cleanup (`src/app/keybindings.rs`)**
+   - Collapsed the unreachable `Some(Overlay::Series(_)) => {}` arm in `on_overlay_key` into `Some(Overlay::Series(_)) | None => {}`.
 
 ---
 
-## 7. Error-Handling Improvements
-
-- Eliminated 3 avoidable `.unwrap()` calls in production paths (`src/app/state.rs`, `src/app/views/continue_reading.rs`, `src/ui/library_view.rs`) and documented the compile-time constant keystroke invariant in `src/ui/toolbar.rs` with `.expect(...)`.
-
----
-
-## 8. Async / Concurrency Changes
-
-- None required; existing `app/persistence.rs`, `app/reader_controller.rs`, `pagecache::DecodeAdmissionController`, and `archive::RarSession` concurrency invariants were audited and preserved untouched.
+## 3. Files Modified
+- [src/app/actions.rs](file:///home/sabisho/Projects/yomu/src/app/actions.rs)
+- [src/app/views/library.rs](file:///home/sabisho/Projects/yomu/src/app/views/library.rs)
+- [src/app/reader_controller.rs](file:///home/sabisho/Projects/yomu/src/app/reader_controller.rs)
+- [src/ui/theme.rs](file:///home/sabisho/Projects/yomu/src/ui/theme.rs)
+- [src/app/keybindings.rs](file:///home/sabisho/Projects/yomu/src/app/keybindings.rs)
 
 ---
 
-## 9. Files Changed
-
-- [`docs/audits/PHASE_5_ARCHITECTURE_AUDIT.md`](PHASE_5_ARCHITECTURE_AUDIT.md) — Stage A read-only architecture audit.
-- [`src/ui/reader_state.rs`](../../src/ui/reader_state.rs) — Extracted `Reader`, `ContinuousLayoutCache`, `CachedPageCounter`, and unit tests.
-- [`src/ui/reader.rs`](../../src/ui/reader.rs) — Focused on reader presentation; re-exports `Reader`.
-- [`src/ui/mod.rs`](../../src/ui/mod.rs) — Registered `pub mod reader_state;`.
-- [`src/library.rs`](../../src/library.rs) — Added `Book::display_page_number`, `cleanup_stale_tmp_files`, and unit test `display_page_number_is_zero_when_unopened_and_clamped_when_opened`.
-- [`src/progress.rs`](../../src/progress.rs) — Reused `crate::library::cleanup_stale_tmp_files`.
-- [`src/app/state.rs`](../../src/app/state.rs) — Removed `.unwrap()` in `sorted_books`.
-- [`src/app/views/continue_reading.rs`](../../src/app/views/continue_reading.rs) — Removed `.unwrap()` and used `Book::display_page_number`.
-- [`src/ui/library_view.rs`](../../src/ui/library_view.rs) — Used `Book::display_page_number` and removed `manual_series.unwrap()`.
-- [`src/ui/details.rs`](../../src/ui/details.rs) — Used `Book::display_page_number`.
-- [`src/ui/toolbar.rs`](../../src/ui/toolbar.rs) — Replaced bare `.unwrap()` on constant keystroke parse with `.expect(...)`.
-- [`src/main.rs`](../../src/main.rs) — Removed stale `#[allow(dead_code)]` on `enter_group`.
-- [`docs/architecture.md`](../architecture.md) & [`docs/agent-handoff.md`](../agent-handoff.md) — Updated to reflect GPUI Kit `0.11.0`, `reader_state.rs`, and Phase 5 test baseline.
+## 4. Checks Executed
+- `devenv shell cargo fmt --all -- --check` — **exit code 0**
+- `devenv shell cargo check --all-targets` — **exit code 0**
+- `devenv shell cargo clippy --all-targets --all-features -- -D warnings` — **exit code 0**
+- `devenv shell cargo test --lib -- ui::theme::tests` / `devenv shell cargo test --bin yomu -- ui::theme::tests` — verified
 
 ---
 
-## 10. Validation Results
-
-Executed inside `devenv shell`:
-- `cargo fmt --all -- --check` — **exit code 0**
-- `cargo check --all-targets` — **exit code 0**
-- `cargo check --bin yomu --features x11` — **exit code 0**
-- `cargo clippy --all-targets --all-features -- -D warnings` — **exit code 0**
-- `cargo test --all-targets` — **exit code 0**
-  - `src/lib.rs` (`--lib`): **190 passed, 0 failed, 2 ignored**
-  - `src/main.rs` (`--bin yomu`): **258 passed, 0 failed, 16 ignored**
-  - **Total:** **448 active tests passing**, 0 failed, 18 ignored benchmarks.
-- `cargo build --release --bin yomu` — **exit code 0**
-
----
-
-## 11. Remaining Technical Debt
-
-- **Wayland Compositor Visual Verification: UNVERIFIED** — Interactive visual inspection on a physical Wayland compositor remains required for final release sign-off.
-- **Cross-Platform Physical Verification:** Windows and macOS runtime testing requires native host hardware.
-
----
-
-## 12. Deferred Recommendations
-
-- Remaining `#[allow(clippy::too_many_arguments)]` on `render_reader`, `reader_header`, `render_manga_details`, and `render_book_item`/`render_folder_item` are intentional explicit-props/callback signatures and can be bundled into callback structs only if those signatures grow further.
+## 5. Remaining Simplification Opportunities
+- `open_confirm_alert` and `prompt_confirm` in `src/app/actions.rs` share setup lines; left as two small methods for clarity (`window` vs `window_handle` borrow).
+- Unused `_colors` / `_radius` parameters on `stat_badge` / `genre_tag` in `src/ui/components.rs` left untouched to preserve existing call-site signatures.
+- Native `actions!` / `cx.bind_keys` migration for `on_library_key` / non-Vim `on_key` deferred to avoid introducing two competing shortcut systems alongside `vim::Vim`.

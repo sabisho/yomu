@@ -19,6 +19,7 @@ impl Yomu {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(book) = self.library.get(book_id) else {
+            let yomu = cx.entity();
             return Empty::new()
                 .header(
                     EmptyHeader::new()
@@ -32,6 +33,16 @@ impl Yomu {
                             EmptyDescription::new()
                                 .child("The requested book could not be found in your library."),
                         ),
+                )
+                .content(
+                    gpui_kit::component::empty::EmptyContent::new().child(
+                        gpui_kit::component::button::Button::new("details-not-found-back")
+                            .outline()
+                            .label("Back to Library")
+                            .on_click(move |_, _, cx| {
+                                yomu.update(cx, |this, cx| this.navigate_back(cx));
+                            }),
+                    ),
                 )
                 .into_any_element();
         };

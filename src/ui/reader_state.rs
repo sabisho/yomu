@@ -134,7 +134,7 @@ pub struct ReaderSyncKey {
     pub vp_width_bits: u32,
     pub vp_height_bits: u32,
     pub vp_scale_bits: u32,
-    pub zoom_bits: u32,
+    pub zoom_tier: u32,
     pub layout_version: u64,
     pub fit: FitMode,
     pub continuous: bool,
@@ -541,7 +541,9 @@ impl Reader {
             }
             let width = (vp.width * self.zoom).max(1.0);
             let page = self.page.min(self.total - 1);
-            if let Some(arrive) = self.arrive.take() {
+            let target_ready = self.pages.is_some()
+                && (self.orig_sizes.get(page).is_some() || self.failed.contains_key(&page));
+            if target_ready && let Some(arrive) = self.arrive.take() {
                 let (top, page_h) = {
                     let cache = self.ensure_continuous_cache(vp);
                     (cache.tops[page], cache.heights[page])
@@ -562,17 +564,23 @@ impl Reader {
             self.off.1 = self.off.1.clamp(0.0, max_y);
             self.scroll_target.0 = self.scroll_target.0.clamp(0.0, max_x);
             self.scroll_target.1 = self.scroll_target.1.clamp(0.0, max_y);
-            let mid_y = self.off.1 + vp.height * 0.5;
-            let (page, current_h) = {
+            let current_h = if self.arrive.is_some() {
                 let cache = self.ensure_continuous_cache(vp);
-                let p = cache
-                    .bottoms
-                    .partition_point(|&b| b <= mid_y)
-                    .min(self.total.saturating_sub(1));
-                let h = cache.heights.get(p).copied().unwrap_or(0.0);
-                (p, h)
+                cache.heights.get(page).copied().unwrap_or(0.0)
+            } else {
+                let mid_y = self.off.1 + vp.height * 0.5;
+                let (resolved_page, h) = {
+                    let cache = self.ensure_continuous_cache(vp);
+                    let p = cache
+                        .bottoms
+                        .partition_point(|&b| b <= mid_y)
+                        .min(self.total.saturating_sub(1));
+                    let h = cache.heights.get(p).copied().unwrap_or(0.0);
+                    (p, h)
+                };
+                self.page = resolved_page;
+                h
             };
-            self.page = page;
             return Some((width, current_h));
         }
         if self.is_double_page_active() {
@@ -671,7 +679,47 @@ impl Reader {
     /// page on screen is not decoded yet, or when the window has no size. If a slide is already
     /// running it is replaced, never queued: the page that was sliding in takes over as the
     /// outgoing page from exactly where it is, so rapid turns stay smooth and cannot fall behind.
+    /// Primary page index of the next (`forward = true`) or previous (`forward = false`)
+    /// page/spread, or `None` if already at the boundary.
+    pub fn neighbor_page(&self, forward: bool) -> Option<usize> {
+        if self.total == 0 {
+            return None;
+        }
+        if self.is_double_page_active() {
+            let current_s = self.current_spread_index();
+            let total_s = self.total_spreads();
+            let target_s = if forward {
+                (current_s + 1 < total_s).then_some(current_s + 1)
+            } else {
+                current_s.checked_sub(1)
+            }?;
+            self.pages_for_spread(target_s).map(|p| p.primary)
+        } else if forward {
+            (self.page + 1 < self.total).then_some(self.page + 1)
+        } else {
+            self.page.checked_sub(1)
+        }
+    }
+
+    /// Whether swiping left (`dx < 0`) or right (`dx > 0`) has an adjacent page/spread,
+    /// accounting for LTR vs RTL reading direction.
+    pub fn can_swipe_directions(&self) -> (bool, bool) {
+        let has_next = self.neighbor_page(true).is_some();
+        let has_prev = self.neighbor_page(false).is_some();
+        if self.reading_direction.is_rtl() {
+            (has_prev, has_next)
+        } else {
+            (has_next, has_prev)
+        }
+    }
+
     pub fn begin_transition(&mut self, forward: bool, enabled: bool) {
+        self.begin_transition_from(forward, enabled, 0.0);
+    }
+
+    /// Start the slide for a page turn, optionally continuing from an interactive 1:1 swipe
+    /// offset `out_start` (in viewport widths). Call *before* `page` changes.
+    pub fn begin_transition_from(&mut self, forward: bool, enabled: bool, out_start: f32) {
         let vp = self.viewport;
         if !enabled || vp.width < 1.0 || vp.height < 1.0 {
             self.cancel_transition();
@@ -682,6 +730,16 @@ impl Reader {
             -motion::travel(forward)
         } else {
             motion::travel(forward)
+        };
+
+        let make_transition = |current: Option<PageTransition>| -> PageTransition {
+            if out_start.abs() > 1e-4 {
+                PageTransition::from_drag(travel, out_start)
+            } else if let Some(running) = current {
+                running.interrupted_by(travel)
+            } else {
+                PageTransition::starting(travel)
+            }
         };
 
         if self.is_double_page_active() {
@@ -716,10 +774,7 @@ impl Reader {
                     layout::SPREAD_GAP,
                     &vp,
                 );
-                let next = match self.transition {
-                    Some(running) => running.interrupted_by(travel),
-                    None => PageTransition::starting(travel),
-                };
+                let next = make_transition(self.transition);
                 if let Some(previous) = self.outgoing.take() {
                     self.release(previous.image);
                     if let Some(sec) = previous.second {
@@ -752,10 +807,7 @@ impl Reader {
 
         let display = layout::display_size(self.fit, self.zoom, orig, &vp);
         let origin = layout::origin(self.off, display, &vp);
-        let next = match self.transition {
-            Some(running) => running.interrupted_by(travel),
-            None => PageTransition::starting(travel),
-        };
+        let next = make_transition(self.transition);
         if let Some(previous) = self.outgoing.take() {
             self.release(previous.image);
             if let Some(sec) = previous.second {
@@ -795,12 +847,16 @@ impl Reader {
         }
         if !self.animate {
             self.cancel_transition();
+            self.swipe.reset();
             self.kinetic.cancel_inertia();
             self.off = self.scroll_target;
             return false;
         }
 
         let mut animating = false;
+        if self.swipe.step_settle(dt) {
+            animating = true;
+        }
         if let Some(mut transition) = self.transition {
             // The clock only runs once the new page can be shown, so a slow decode keeps the old
             // page on screen instead of showing a blank.
@@ -1276,5 +1332,41 @@ mod tests {
             assert!(reader.arrive.is_none());
             assert_eq!(reader.off.1, 0.0);
         }
+    }
+
+    #[test]
+    fn continuous_settle_preserves_arrive_until_target_dimensions_known() {
+        let mut book = make_test_book("c1", 3);
+        book.current_page = 2;
+        book.opened = true;
+        let settings = Settings {
+            continuous: true,
+            fit: FitMode::Width,
+            ..Default::default()
+        };
+        let mut reader = Reader::new(&book, &settings);
+        let vp = Viewport {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+
+        // Before pages/orig_sizes are populated, settle must preserve Arrive::Start and page 2.
+        assert!(reader.settle(&vp).is_some());
+        assert_eq!(reader.arrive, Some(Arrive::Start));
+        assert_eq!(reader.page, 2);
+
+        // Once pages and target page dimensions arrive, settle consumes arrive and scrolls to page 2.
+        reader.pages = Some(Arc::new(vec![
+            "0.jpg".into(),
+            "1.jpg".into(),
+            "2.jpg".into(),
+        ]));
+        reader.orig_sizes = vec![Some((800, 1200)), Some((800, 1200)), Some((800, 1200))];
+        reader.layout_version += 1;
+        assert!(reader.settle(&vp).is_some());
+        assert!(reader.arrive.is_none());
+        assert_eq!(reader.page, 2);
+        assert!(reader.off.1 > 1000.0);
     }
 }

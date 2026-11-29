@@ -44,7 +44,6 @@ impl Yomu {
                     self.close_overlay_window(window, cx);
                 }
             }
-            Some(Overlay::Series(_)) => {}
             Some(Overlay::Settings) => match token {
                 "escape" | "q" | "C-," => self.close_overlay_window(window, cx),
                 "up" | "k" => {
@@ -66,7 +65,7 @@ impl Yomu {
                 }
                 _ => {}
             },
-            None => {}
+            Some(Overlay::Series(_)) | None => {}
         }
     }
 
@@ -84,7 +83,37 @@ impl Yomu {
         }
         let is_library_view = matches!(self.active_view, crate::ui::sidebar::MainView::AllManga);
         if !is_library_view {
-            self.search_active = false;
+            if self.search_active {
+                self.search_active = false;
+                cx.notify();
+            }
+            match token {
+                "escape" => {
+                    if !self.selection.is_empty() {
+                        self.selection.clear();
+                        cx.notify();
+                    } else if matches!(
+                        self.active_view,
+                        crate::ui::sidebar::MainView::Details(_)
+                            | crate::ui::sidebar::MainView::Settings
+                    ) {
+                        self.navigate_back(cx);
+                    }
+                }
+                "backspace" => {
+                    if matches!(
+                        self.active_view,
+                        crate::ui::sidebar::MainView::Details(_)
+                            | crate::ui::sidebar::MainView::Settings
+                    ) {
+                        self.navigate_back(cx);
+                    }
+                }
+                "delete" if !self.selection.is_empty() => {
+                    self.request_remove_selected(window, cx);
+                }
+                _ => {}
+            }
             return;
         }
         if matches!(token, "C-f" | "/" | "slash" | "C-k") {
@@ -164,6 +193,9 @@ impl Yomu {
 
         // An open menu or dialog gets every key; nothing leaks through.
         if self.overlay.is_some() {
+            if token != "C-q" {
+                cx.stop_propagation();
+            }
             if matches!(self.overlay, Some(Overlay::Series(_))) {
                 if token == "escape" {
                     self.close_overlay_window(window, cx);
@@ -188,6 +220,9 @@ impl Yomu {
         };
 
         if reader.show_help {
+            if token != "C-q" {
+                cx.stop_propagation();
+            }
             if matches!(token.as_str(), "escape" | "?" | "q") {
                 reader.show_help = false;
                 cx.notify();
@@ -197,8 +232,12 @@ impl Yomu {
 
         let vp = viewport_of(window);
         if vim_enabled {
+            let prev_status = reader.vim.status();
             let actions = reader.vim.feed(&token);
-            cx.notify();
+            let status_changed = reader.vim.status() != prev_status;
+            if !actions.is_empty() || status_changed {
+                cx.notify();
+            }
             for action in actions {
                 self.apply(action, vp, window, cx);
             }
@@ -295,6 +334,10 @@ impl Yomu {
                 }
                 "f" => {
                     window.toggle_fullscreen();
+                }
+                "i" => {
+                    reader.show_info = !reader.show_info;
+                    cx.notify();
                 }
                 _ => {}
             }

@@ -27,6 +27,79 @@ use crate::ui::library_view::{
 use crate::ui::theme::UiColors;
 use yomu::library::Book;
 
+#[allow(clippy::type_complexity)]
+fn book_item_callbacks(
+    book_id: Arc<str>,
+    yomu: &Entity<Yomu>,
+) -> (
+    impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) {
+    let yomu_click = yomu.clone();
+    let id_click = Arc::clone(&book_id);
+    let on_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+        let ctrl = event.modifiers().control || event.modifiers().platform;
+        let shift = event.modifiers().shift;
+        yomu_click.update(cx, |this, cx| {
+            if this.select_click(&id_click, ctrl, shift, cx) {
+                return;
+            }
+            this.open_book(&id_click, window, cx);
+        });
+    };
+
+    let yomu_menu = yomu.clone();
+    let id_menu = book_id;
+    let context_menu = move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
+        let id = Arc::clone(&id_menu);
+        let yomu = yomu_menu.clone();
+        yomu_menu.update(cx, |this, cx| {
+            this.build_book_context_menu(&id, menu, yomu, cx)
+        })
+    };
+
+    (on_click, context_menu)
+}
+
+#[allow(clippy::type_complexity)]
+fn group_item_callbacks(
+    key_arc: Arc<str>,
+    name_arc: Arc<str>,
+    member_ids: Arc<[String]>,
+    yomu: &Entity<Yomu>,
+) -> (
+    impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) {
+    let yomu_click = yomu.clone();
+    let key_click = Arc::clone(&key_arc);
+    let on_click = move |event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+        let ctrl = event.modifiers().control || event.modifiers().platform;
+        yomu_click.update(cx, |this, cx| {
+            if !this.selection.is_empty() || ctrl {
+                this.toggle_group_selection(&member_ids, cx);
+                return;
+            }
+            let key = key_click.to_string();
+            this.enter_group(key, cx);
+        });
+    };
+
+    let yomu_menu = yomu.clone();
+    let key_menu = key_arc;
+    let name_menu = name_arc;
+    let context_menu = move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
+        let key = Arc::clone(&key_menu);
+        let name = Arc::clone(&name_menu);
+        let yomu = yomu_menu.clone();
+        yomu_menu.update(cx, |this, cx| {
+            this.build_group_context_menu(&key, &name, menu, yomu, cx)
+        })
+    };
+
+    (on_click, context_menu)
+}
+
 impl Yomu {
     pub(crate) fn render_book_card(
         &self,
@@ -85,29 +158,7 @@ impl Yomu {
         let is_selected = self.selection.contains(&book.id);
         let border_px = self.border_px();
 
-        let yomu_click = yomu.clone();
-        let id_click = Arc::clone(&book_id);
-        let on_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let ctrl = event.modifiers().control || event.modifiers().platform;
-            let shift = event.modifiers().shift;
-            yomu_click.update(cx, |this, cx| {
-                if this.select_click(&id_click, ctrl, shift, cx) {
-                    return;
-                }
-                this.open_book(&id_click, window, cx);
-            });
-        };
-
-        let yomu_menu = yomu.clone();
-        let id_menu = book_id;
-        let context_menu =
-            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let id = Arc::clone(&id_menu);
-                let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, cx| {
-                    this.build_book_context_menu(&id, menu, yomu, cx)
-                })
-            };
+        let (on_click, context_menu) = book_item_callbacks(book_id, yomu);
 
         render_book_card(
             BookCardProps {
@@ -146,29 +197,7 @@ impl Yomu {
         let is_selected = self.selection.contains(&book.id);
         let border_px = self.border_px();
 
-        let yomu_click = yomu.clone();
-        let id_click = Arc::clone(&book_id);
-        let on_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let ctrl = event.modifiers().control || event.modifiers().platform;
-            let shift = event.modifiers().shift;
-            yomu_click.update(cx, |this, cx| {
-                if this.select_click(&id_click, ctrl, shift, cx) {
-                    return;
-                }
-                this.open_book(&id_click, window, cx);
-            });
-        };
-
-        let yomu_menu = yomu.clone();
-        let id_menu = book_id;
-        let context_menu =
-            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let id = Arc::clone(&id_menu);
-                let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, cx| {
-                    this.build_book_context_menu(&id, menu, yomu, cx)
-                })
-            };
+        let (on_click, context_menu) = book_item_callbacks(book_id, yomu);
 
         render_book_list_row(
             book,
@@ -205,33 +234,7 @@ impl Yomu {
             (Arc::from(group_key), Arc::from(group_name))
         };
 
-        let yomu_click = yomu.clone();
-        let key_click = Arc::clone(&key_arc);
-        let member_ids_click = Arc::clone(&member_ids);
-        let on_click = move |event: &ClickEvent, _window: &mut Window, cx: &mut App| {
-            let ctrl = event.modifiers().control || event.modifiers().platform;
-            yomu_click.update(cx, |this, cx| {
-                if !this.selection.is_empty() || ctrl {
-                    this.toggle_group_selection(&member_ids_click, cx);
-                    return;
-                }
-                let key = key_click.to_string();
-                this.enter_group(key, cx);
-            });
-        };
-
-        let yomu_menu = yomu.clone();
-        let key_menu = Arc::clone(&key_arc);
-        let name_menu = Arc::clone(&name_arc);
-        let context_menu =
-            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let key = Arc::clone(&key_menu);
-                let name = Arc::clone(&name_menu);
-                let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, cx| {
-                    this.build_group_context_menu(&key, &name, menu, yomu, cx)
-                })
-            };
+        let (on_click, context_menu) = group_item_callbacks(key_arc, name_arc, member_ids, yomu);
 
         render_folder_list_row(
             group_key,
@@ -272,33 +275,7 @@ impl Yomu {
             (Arc::from(group_key), Arc::from(group_name))
         };
 
-        let yomu_click = yomu.clone();
-        let key_click = Arc::clone(&key_arc);
-        let member_ids_click = Arc::clone(&member_ids);
-        let on_click = move |event: &ClickEvent, _window: &mut Window, cx: &mut App| {
-            let ctrl = event.modifiers().control || event.modifiers().platform;
-            yomu_click.update(cx, |this, cx| {
-                if !this.selection.is_empty() || ctrl {
-                    this.toggle_group_selection(&member_ids_click, cx);
-                    return;
-                }
-                let key = key_click.to_string();
-                this.enter_group(key, cx);
-            });
-        };
-
-        let yomu_menu = yomu.clone();
-        let key_menu = key_arc;
-        let name_menu = name_arc;
-        let context_menu =
-            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let key = Arc::clone(&key_menu);
-                let name = Arc::clone(&name_menu);
-                let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, cx| {
-                    this.build_group_context_menu(&key, &name, menu, yomu, cx)
-                })
-            };
+        let (on_click, context_menu) = group_item_callbacks(key_arc, name_arc, member_ids, yomu);
 
         render_folder_card(
             group_key,
@@ -427,10 +404,11 @@ impl Yomu {
 
         let thumb_size = self.library.settings().thumbnail_size;
         let sidebar_collapsed = self.is_sidebar_collapsed(window);
-        let grid = ui::components::compute_responsive_grid(
+        let grid = ui::components::compute_responsive_grid_scaled(
             f32::from(window.viewport_size().width),
             !sidebar_collapsed,
             thumb_size,
+            self.library_pinch_scale,
         );
         let card_w = grid.card_w;
         let cover_h = grid.cover_h;

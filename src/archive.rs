@@ -186,6 +186,20 @@ fn checkin_archive(
     }
 }
 
+/// Evict any pooled ZIP archive handle for `path` (e.g. when a book is removed from the library).
+pub fn evict_archive_pool(path: &Path) {
+    if let Ok(mut pool) = ARCHIVE_POOL.lock() {
+        pool.retain(|c| c.path != path);
+    }
+}
+
+/// Clear all pooled ZIP archive handles.
+pub fn clear_archive_pool() {
+    if let Ok(mut pool) = ARCHIVE_POOL.lock() {
+        pool.clear();
+    }
+}
+
 fn list_zip_pages(path: &Path) -> Result<Vec<String>> {
     let (archive, len, modified) = checkout_archive(path)?;
     let pages: Vec<String> = archive
@@ -270,7 +284,7 @@ fn walk_folder(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> 
             if depth < MAX_FOLDER_DEPTH {
                 walk_folder(root, &entry.path(), depth + 1, out)?;
             }
-        } else if is_image_name(&name) {
+        } else if file_type.is_file() && is_image_name(&name) {
             let relative = entry.path();
             let relative = relative.strip_prefix(root).unwrap_or(&relative);
             let s = relative.to_string_lossy();
@@ -279,7 +293,9 @@ fn walk_folder(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> 
             } else {
                 s.into_owned()
             };
-            out.push(normalized);
+            if is_safe_archive_entry_name(&normalized) {
+                out.push(normalized);
+            }
         }
     }
     Ok(())
@@ -358,16 +374,21 @@ struct RarTask {
 /// the worker thread to exit immediately, call `RARCloseArchive`, and terminate.
 pub struct RarSession {
     path: PathBuf,
+    cancelled: Arc<AtomicBool>,
     sender: Option<SyncSender<RarTask>>,
     worker: Option<JoinHandle<()>>,
 }
 
-fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>) {
+fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>, session_cancelled: Arc<AtomicBool>) {
     let mut proc: Option<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>> = None;
     let mut current_physical_index: usize = 0;
     let mut known_positions: HashMap<String, usize> = HashMap::new();
 
     while let Ok(task) = receiver.recv() {
+        if session_cancelled.load(Ordering::Relaxed) {
+            let _ = task.reply.send(Err(anyhow::anyhow!("session closed")));
+            break;
+        }
         let RarTask {
             name,
             cancel,
@@ -414,8 +435,8 @@ fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>) {
         let mut has_retried_from_start = target_is_behind;
 
         loop {
-            if let Some(ref c) = cancel
-                && c.load(Ordering::Relaxed)
+            if session_cancelled.load(Ordering::Relaxed)
+                || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
             {
                 found_data = Some(Err(anyhow::anyhow!("page cancelled")));
                 proc = Some(archive);
@@ -530,15 +551,18 @@ impl RarSession {
                 .unwrap_or("worker")
         );
 
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let worker = Builder::new()
             .name(thread_name)
             .spawn(move || {
-                rar_worker_loop(worker_path, receiver);
+                rar_worker_loop(worker_path, receiver, worker_cancelled);
             })
             .with_context(|| format!("spawning rar worker for {}", path.display()))?;
 
         Ok(Self {
             path: path_buf,
+            cancelled,
             sender: Some(sender),
             worker: Some(worker),
         })
@@ -569,6 +593,7 @@ impl RarSession {
 
 impl Drop for RarSession {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         drop(self.sender.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -651,7 +676,7 @@ fn resolve_safe_folder_entry_with_root(
             root.display()
         );
     }
-    Ok(full)
+    Ok(canon_full)
 }
 
 fn resolve_safe_folder_entry(root: &Path, name: &str) -> Result<PathBuf> {
@@ -768,8 +793,40 @@ pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Resul
                     res
                 }
                 ArchiveFormat::Rar => {
-                    let bytes = read_rar_page(path, name)?;
-                    crate::imaging::probe_dimensions(&bytes)
+                    if !is_safe_archive_entry_name(name) {
+                        bail!("unsafe page entry name: {name}");
+                    }
+                    let normalized_target = if name.contains('\\') {
+                        std::borrow::Cow::Owned(name.replace('\\', "/"))
+                    } else {
+                        std::borrow::Cow::Borrowed(name)
+                    };
+                    let mut proc = unrar::Archive::new(path)
+                        .open_for_processing()
+                        .with_context(|| format!("opening {}", path.display()))?;
+                    loop {
+                        let header = match proc.read_header() {
+                            Ok(Some(h)) => h,
+                            Ok(None) => bail!("page {name} missing from archive"),
+                            Err(e) => bail!("reading header from {}: {e}", path.display()),
+                        };
+                        let current_name = normalize_entry_path(&header.entry().filename);
+                        if current_name.as_ref() == normalized_target.as_ref() {
+                            if header.entry().is_encrypted() {
+                                bail!(
+                                    "page {name} is password-protected or encrypted in {}",
+                                    path.display()
+                                );
+                            }
+                            let data = header.read_prefix(64 * 1024).with_context(|| {
+                                format!("probing {name} from {}", path.display())
+                            })?;
+                            return crate::imaging::probe_dimensions(&data);
+                        }
+                        proc = header
+                            .skip()
+                            .with_context(|| format!("skipping entry in {}", path.display()))?;
+                    }
                 }
             }
         }
@@ -855,15 +912,27 @@ pub fn probe_pages_dimensions(
                                 _ => break,
                             };
                             let current_name = normalize_entry_path(&header.entry().filename);
-                            let matched_key = target_map
-                                .get_key_value(current_name.as_ref())
-                                .filter(|_| {
-                                    header.entry().unpacked_size <= MAX_PAGE_BYTES
-                                        && !header.entry().is_encrypted()
+                            let matched_key = is_safe_archive_entry_name(current_name.as_ref())
+                                .then(|| {
+                                    target_map
+                                        .get_key_value(current_name.as_ref())
+                                        .filter(|_| {
+                                            header.entry().unpacked_size <= MAX_PAGE_BYTES
+                                                && !header.entry().is_encrypted()
+                                        })
+                                        .map(|(&k, &ix)| (k, ix))
                                 })
-                                .map(|(&k, &ix)| (k, ix));
+                                .flatten();
 
                             if let Some((name, ix)) = matched_key {
+                                if target_map.len() == 1 {
+                                    if let Ok(data) = header.read_prefix(64 * 1024)
+                                        && let Ok(dims) = crate::imaging::probe_dimensions(&data)
+                                    {
+                                        results.push((ix, name.to_string(), dims));
+                                    }
+                                    break;
+                                }
                                 match header.read_bounded(MAX_PAGE_BYTES as usize) {
                                     Ok((data, next)) => {
                                         if let Ok(dims) = crate::imaging::probe_dimensions(&data) {
@@ -2074,6 +2143,78 @@ mod tests {
         zip2.finish().unwrap();
         let pages = list_pages(&cbz, SourceKind::Archive).unwrap();
         assert_eq!(pages, vec!["01.png".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_folder_and_resolve_ignore_symlinks_and_unsafe_names() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yomu-folder-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = tmp.join("book");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(root.join("01.png"), b"ok").unwrap();
+        fs::write(root.join("02:unsafe.png"), b"colon").unwrap();
+        fs::write(outside.join("secret.png"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.png"), root.join("03_link.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub_link")).unwrap();
+
+        let pages = list_pages(&root, SourceKind::Folder).unwrap();
+        assert_eq!(pages, vec!["01.png".to_string()]);
+
+        let resolved = resolve_safe_folder_entry(&root, "01.png").unwrap();
+        assert_eq!(resolved, root.join("01.png").canonicalize().unwrap());
+
+        assert!(resolve_safe_folder_entry(&root, "03_link.png").is_err());
+        assert!(resolve_safe_folder_entry(&root, "02:unsafe.png").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn probe_page_dimensions_cbr_uses_prefix_and_reads_valid_dims() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yomu-cbr-prefix-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let cbr = tmp.join("prefix.cbr");
+        let cbr_bytes = make_multi_page_cbr(&["01.png", "02.png"]);
+        fs::write(&cbr, &cbr_bytes).unwrap();
+
+        let proc = unrar::Archive::new(&cbr).open_for_processing().unwrap();
+        let header = proc.read_header().unwrap().unwrap();
+        let prefix = header.read_prefix(4).unwrap();
+        assert_eq!(prefix.len(), 4);
+        assert_eq!(&prefix, b"unra");
+
+        assert!(probe_page_dimensions(&cbr, SourceKind::Archive, "../evil.png").is_err());
+
+        // Pool eviction removes cached handles for the given path.
+        let cbz = tmp.join("pooled.cbz");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&cbz).unwrap());
+        zip.start_file("01.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"abc").unwrap();
+        zip.finish().unwrap();
+        assert_eq!(
+            list_pages(&cbz, SourceKind::Archive).unwrap(),
+            vec!["01.png"]
+        );
+        evict_archive_pool(&cbz);
+        assert!(ARCHIVE_POOL.lock().unwrap().iter().all(|c| c.path != cbz));
 
         let _ = fs::remove_dir_all(&tmp);
     }

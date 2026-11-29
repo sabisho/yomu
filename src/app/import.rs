@@ -24,6 +24,7 @@ impl Yomu {
             return;
         }
         self.library.settings_mut().thumbnail_size = size;
+        self.library_pinch_scale = 1.0;
         self.invalidate_cover_cache_size();
         self.save_library(cx);
         cx.notify();
@@ -79,6 +80,8 @@ impl Yomu {
         if let Some(prev) = self.cover_gen_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cover_gen_cancel = Some(Arc::clone(&cancel));
         let size = self.library.settings().thumbnail_size;
         let jobs: Vec<library::CoverJob> = self
             .library
@@ -103,7 +106,7 @@ impl Yomu {
                 .background_executor()
                 .spawn(async move {
                     let _ = dirs.clear_covers();
-                    library::ensure_covers_for_jobs(&jobs, &dirs, size);
+                    library::ensure_covers_for_jobs_cancellable(&jobs, &dirs, size, Some(&cancel));
                     dirs.try_cache_size_bytes()
                 })
                 .await;
@@ -187,13 +190,40 @@ impl Yomu {
         self.details_cover_available = false;
         self.details_cover_seq += 1;
         self.invalidate_cover_cache_size();
-        self.cover_size.cached_bytes = Some(0);
+        self.cover_size.scanning = true;
+        self.cover_size.cached_bytes = None;
+        let seq = self.cover_size.seq;
         let dirs = Arc::clone(&self.dirs);
-        cx.background_executor()
-            .spawn(async move {
-                let _ = dirs.clear_covers();
-            })
-            .detach();
+        yomu::archive::clear_archive_pool();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    dirs.clear_covers()?;
+                    dirs.try_cache_size_bytes()
+                })
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.cover_size.seq == seq && !this.is_quitting {
+                        this.cover_size.scanning = false;
+                        match result {
+                            Ok(bytes) => {
+                                this.cover_size.cached_bytes = Some(bytes);
+                                this.cover_size.error = false;
+                            }
+                            Err(err) => {
+                                eprintln!("yomu: failed to clear cover cache: {err:#}");
+                                this.cover_size.cached_bytes = None;
+                                this.cover_size.error = true;
+                            }
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
         self.save_progress(cx);
         self.save_library(cx);
         self.show_toast("Application data reset to defaults", cx);

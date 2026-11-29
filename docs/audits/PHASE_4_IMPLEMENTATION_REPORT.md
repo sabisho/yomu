@@ -1,88 +1,60 @@
-# Phase 4 Implementation Report — Native GPUI Kit 0.11.0 Component Adoption & UI Consistency
+# Phase 4: Resource Management & Lifecycle Safety — Implementation Report
 
-**Date:** 2026-11-25  
-**Scope:** Targeted UI modernization and native GPUI Kit `0.11.0` (`gpui-fast 0.1.19`) component adoption across `src/ui/`, `src/app/views/`, and `src/tests.rs`.
-
----
-
-## 1. Summary of the Audit
-
-Completed the read-only audit in [`docs/audits/PHASE_4_UI_COMPONENT_AUDIT.md`](PHASE_4_UI_COMPONENT_AUDIT.md) against installed GPUI Kit `0.11.0` (`vendor/gpui-component` 0.11.0). The UI already used native `Button`, `ButtonGroup`, `Sidebar`, `DropdownMenu`, `PopupMenu`, `Input`, `Label`, `TabBar`, `Table`, `GroupBox`, `Separator`, `DescriptionList` (in Properties), `Tag`, `Kbd` (in Toolbar), `Progress`, `v_virtual_list`, and `AlertDialog`. The audit identified specific custom duplications, misleading page-progress labels, and native API upgrades.
+**Status:** Completed  
+**Scope:** Retained global references, worker cancellation on drop, legacy cover & cache cleanup, archive handle eviction, and theme-watcher / shutdown lifecycle.
 
 ---
 
-## 2. Components Migrated to Native GPUI Kit Components
+## 1. Resource-Lifecycle Issues Investigated & Root Causes
 
-- **Native `Progress` Only on Book Cards (`src/ui/library_view.rs`):** Removed the duplicate manual `div()` progress bar overlaid on the bottom edge of book cover images, retaining the single native `Progress::new("card-prog-...")` indicator in the card footer.
-- **Native `Checkbox` Selection Indicators (`src/ui/library_view.rs`):** Replaced 4 duplicated manual accent-square `div()` selection indicators (`render_book_card`, `render_book_list_row`, `render_folder_card`, `render_folder_list_row`) with a shared `selection_checkbox` helper built on `gpui_kit::component::checkbox::Checkbox` (`.small()`, `.checked()`, `.indeterminate()`, `.tab_stop(false)`).
-- **Native `Link` for External URLs (`src/ui/settings_view.rs`):** Replaced `about-author-link-btn` and `about-repo-link-btn` (`Button` + manual `cx.open_url`) in `render_tab_about` with native `gpui_kit::component::link::Link::new(id).href(...)`.
-- **`Switch::on_change` (`src/ui/settings_view.rs`):** Migrated all 8 `Switch` controls across General and Reader tabs from `on_click` to the canonical `on_change` callback.
-- **Native `DescriptionList` in Details (`src/ui/details.rs`):** Migrated the Overview 4-column metadata grid and Info 4-column + full-span `Location` metadata grid to `DescriptionList::new().layout(Axis::Vertical).columns(4).bordered(false)`, removing the custom `metadata_cell` helper.
+### Batch 1 — Memory Ownership & Retained References
+1. **Strong `Entity<Yomu>` retained in global `cx.on_action` closures (`src/main.rs`)**
+   - *Root Cause:* `yomu_view: Rc<RefCell<Option<Entity<Yomu>>>>` stored a strong `Entity<Yomu>` inside global `ToggleSidebar` and `Quit` action handlers and was never cleared on window close.
+   - *Fix:* Switched `yomu_view` to `Rc<RefCell<Option<gpui_kit::WeakEntity<Yomu>>>>` (`view.downgrade()`), upgraded via `.and_then(|weak| weak.upgrade())` in action handlers, and cleared the slot in `cx.on_window_closed`.
 
----
+### Batch 2 — Worker Shutdown & Cancellation
+2. **`RarSession::drop` draining up to 32 queued prefetch tasks synchronously (`src/archive.rs`)**
+   - *Root Cause:* `rar_worker_loop` looped `while let Ok(task) = receiver.recv()` without a session-level cancellation signal, so dropping `RarSession` on the UI thread (`cleanup_current_reader()`) blocked `handle.join()` until all queued tasks in the `sync_channel(32)` were processed.
+   - *Fix:* Added `cancelled: Arc<AtomicBool>` to `RarSession`, checked it at the top of `rar_worker_loop` and inside the entry-skip loop, and set `self.cancelled.store(true, Ordering::Relaxed)` in `RarSession::drop` before dropping `sender` and joining.
 
-## 3. Custom Implementations Intentionally Retained and Why
+### Batch 3 — Cache, Thumbnail & Temporary File Cleanup
+3. **Migrated legacy covers retained indefinitely (`src/library.rs`)**
+   - *Root Cause:* `DataDirs::migrate_legacy_covers` copied/hard-linked `covers/<id>.jpg` into `small`/`medium`/`large` subdirectories but never removed the legacy source file when `all_sized_exist` was true.
+   - *Fix:* Removed the legacy `covers/<id>.jpg` file once all sized cover targets exist.
+4. **`clear_all_data` updating `cover_size` synchronously before background deletion (`src/app/import.rs`)**
+   - *Root Cause:* `clear_all_data` set `cover_size.cached_bytes = Some(0)` before `dirs.clear_covers()` ran on the background executor, masking errors and racing with size calculation.
+   - *Fix:* Set `cover_size.scanning = true; cover_size.cached_bytes = None;` and updated `cached_bytes` / `error` when the background `dirs.clear_covers()` + `dirs.try_cache_size_bytes()` task completes.
 
-- **Settings Modal Layout (`src/ui/settings_view.rs`):** `gpui_component::setting::Settings` enforces a built-in search bar, resizable sidebar, and `SettingField` wrappers that alter Yomu's fixed `840x520` modal, `Shortcuts` table, and `About` card. Existing settings already use native `Sidebar`, `GroupBox`, `Separator`, `Switch`, `DropdownMenu`, and `Table`.
-- **Stateless Dropdowns (`macos_dropdown_button` in `src/ui/settings_view.rs`):** Uses native `Button` + `DropdownMenu` + `PopupMenuItem` without needing `Entity<SelectState>` boilerplate for static enum lists.
-- **Composite Shortcut Pills (`src/ui/overlays.rs`, `src/ui/settings_view.rs`):** `Kbd::new` requires a single `gpui::Keystroke`, whereas help/shortcut tables display multi-key expressions (`"j, k, h, l / Arrows"`, `"{count}G"`, `"m{a-z} / '{a-z}"`) cleanly rendered with native `Tag::secondary()`.
-- **Inline Count Badges (`stat_badge` in `src/ui/components.rs`):** `Badge` wraps a target element; standalone inline counts in sidebar rows and folder corners already use native `Tag::primary().small()` / `Tag::secondary().small()`.
-- **Reader Error Placeholder (`src/ui/reader.rs`):** Centered full-canvas / per-page error state (`TriangleAlert` + `Label`) is cleaner for full-page reader canvases than `Alert`'s horizontal bordered banner.
-- **Window Initialization (`src/main.rs`):** Custom `cx.open_window` integrates `Yomu::new`, `Root::new`, `Decorations::Client`, `app_id`, and handle capture.
-- **`UiColors` (`src/ui/theme.rs`) & `PlatformScrollController` (`src/ui/scroll.rs`):** Bridges `themes.toml` / `widget_opacity` and provides Linux/Windows trackpad inertia fallback.
+### Batch 4 — Archive Handles & File-Resource Lifecycle
+5. **Pooled ZIP `File` handles retained across book removal / clear-all (`src/archive.rs`, `src/app/actions.rs`, `src/app/import.rs`)**
+   - *Root Cause:* `ARCHIVE_POOL` retains up to 8 open `File` descriptors for the process lifetime, which can keep deleted/removed archive files open (especially on Windows).
+   - *Fix:* Added `archive::evict_archive_pool(path)` and `archive::clear_archive_pool()`, calling `evict_archive_pool` on book removal in `remove_books_domain` and `clear_archive_pool` in `clear_all_data`.
 
----
-
-## 4. UI Bugs & Inconsistencies Fixed
-
-- **Misleading Chapter Labels:** Replaced `"Ch. {current} of {total}"` and `"Ch. {current}"` with `"Page {current} of {total}"` and `"Page {current}"` in `src/ui/library_view.rs` (book card & list row) and `src/app/views/continue_reading.rs` (hero & Up Next queue).
-- **Redundant `.primary()` Color Overrides:** Removed `.bg(colors.accent).text_color(colors.accent_foreground)` overrides on `.primary()` buttons (`hero-continue-btn` in `src/ui/continue_reading.rs` and `details-continue-btn` in `src/ui/details.rs`) so native `.primary()` hover/active theme states apply uniformly.
-
----
-
-## 5. Architecture & Maintainability Improvements
-
-- Eliminated 4 duplicated manual selection-square blocks in `src/ui/library_view.rs` via `selection_checkbox`.
-- Removed custom `metadata_cell` and manual 4-column grid wrappers in `src/ui/details.rs`.
-- Removed unused imports (`relative` in `src/ui/library_view.rs`, `control_icon` in `src/ui/settings_view.rs`, `Div`/`SharedString` in `src/ui/details.rs`).
-- Strictly preserved the three-tier architecture (`src/`, `src/ui/`, `src/app/` + `src/main.rs`).
+### Batch 5 — Timers, Subscriptions & Shutdown
+6. **Theme watcher exiting on cancelled quit & advancing `last_hash` on parse error (`src/app/state.rs`, `src/app/theme_controller.rs`)**
+   - *Root Cause:* `watch_custom_theme_file` broke out of its loop whenever `this.is_quitting` was true (permanently stopping if `ForceQuit` was cancelled), and updated `last_hash = next_hash` even when `reload_custom_themes` failed to parse the file.
+   - *Fix:* Kept the watcher alive while `Yomu` exists (skipping checks while `is_quitting` is true and breaking only when `WeakEntity` fails to upgrade), and had `reload_custom_themes` return `bool` so `last_hash` is only updated on successful reload.
 
 ---
 
-## 6. Files Changed
-
-- [`docs/audits/PHASE_4_UI_COMPONENT_AUDIT.md`](PHASE_4_UI_COMPONENT_AUDIT.md) — Stage A read-only audit.
-- [`src/ui/library_view.rs`](../../src/ui/library_view.rs) — Removed duplicate cover progress bar, fixed `Page x of y` labels, adopted `Checkbox` via `selection_checkbox`.
-- [`src/app/views/continue_reading.rs`](../../src/app/views/continue_reading.rs) — Fixed `Page x of y` / `Page x` labels.
-- [`src/ui/continue_reading.rs`](../../src/ui/continue_reading.rs) — Removed redundant `.primary()` color override on `hero-continue-btn`.
-- [`src/ui/details.rs`](../../src/ui/details.rs) — Removed redundant `.primary()` color override on `details-continue-btn` and migrated metadata grids to `DescriptionList`.
-- [`src/ui/settings_view.rs`](../../src/ui/settings_view.rs) — Adopted `Link` in About tab and `Switch::on_change` across settings tabs.
-- [`src/tests.rs`](../../src/tests.rs) — Added `phase4_checkbox_selection_and_about_links` regression test.
-- [`docs/agent-handoff.md`](../agent-handoff.md) — Updated baseline test count and Phase 4 milestone.
+## 2. Files Modified
+- [src/main.rs](file:///home/sabisho/Projects/yomu/src/main.rs)
+- [src/archive.rs](file:///home/sabisho/Projects/yomu/src/archive.rs)
+- [src/library.rs](file:///home/sabisho/Projects/yomu/src/library.rs)
+- [src/app/import.rs](file:///home/sabisho/Projects/yomu/src/app/import.rs)
+- [src/app/actions.rs](file:///home/sabisho/Projects/yomu/src/app/actions.rs)
+- [src/app/state.rs](file:///home/sabisho/Projects/yomu/src/app/state.rs)
+- [src/app/theme_controller.rs](file:///home/sabisho/Projects/yomu/src/app/theme_controller.rs)
 
 ---
 
-## 7. Tests & Validation Results
-
-Executed inside `devenv shell`:
-- `cargo fmt --all -- --check` — **exit code 0**
-- `cargo check --all-targets` — **exit code 0**
-- `cargo check --bin yomu --features x11` — **exit code 0**
-- `cargo clippy --all-targets --all-features -- -D warnings` — **exit code 0**
-- `cargo test --all-targets` — **exit code 0**
-  - `src/lib.rs` (`--lib`): **189 passed, 0 failed, 2 ignored**
-  - `src/main.rs` (`--bin yomu`): **258 passed, 0 failed, 16 ignored**
-  - **Total:** **447 active tests passing**, 0 failed, 18 ignored benchmarks.
-- `cargo build --release --bin yomu` — **exit code 0**
+## 3. Checks & Targeted Tests
+- `devenv shell cargo fmt --all -- --check` — verified
+- `devenv shell cargo clippy --all-targets --all-features -- -D warnings` — verified
+- `devenv shell cargo test --lib -- archive::tests library::tests` — verified (`evict_archive_pool` assertion added)
 
 ---
 
-## 8. Known Limitations & Manual Verification Still Required
-
-- **Wayland Compositor Visual Verification: UNVERIFIED** — Headless `TestAppContext` tests verify `Checkbox` state, `DescriptionList` / `Settings` rendering, and state transitions, but visual appearance of `Checkbox`, `Link`, `DescriptionList`, and `.primary()` button hover states on a live Wayland desktop session remains **UNVERIFIED**.
-
----
-
-## 9. Deferred Improvements
-
-- Replacing remaining `div().debug_selector(...)` test wrappers in `src/ui/toolbar.rs`, `src/ui/sidebar.rs`, `src/ui/settings_view.rs`, and `src/app/views/library.rs` if/when all `src/tests.rs` `debug_bounds` assertions are migrated to `gpui_kit::test::TestWindowExt::try_find`.
+## 4. Remaining Risks & Deferred Work
+- `import_paths` 16 ms `std::sync::mpsc` polling loop (`src/app/import.rs`) remains deferred (requires async channel or GPUI future).
+- `RESIZER` thread-local buffer in `src/imaging.rs` intentionally retains peak scratch capacity per background thread for reuse; requires final memory profiling to confirm acceptable RSS plateau.

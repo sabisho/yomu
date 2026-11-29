@@ -1127,7 +1127,7 @@ pub fn render_folder_list_row(
                                                 ),
                                         ),
                                 )
-                                .child(div().text_xs().text_color(colors.muted).child(
+                                .child(div().text_xs().text_color(colors.muted).truncate().child(
                                     meta.map(|m| m.list_subtitle.clone()).unwrap_or_else(|| {
                                         format!("{count} volumes · Series folder").into()
                                     }),

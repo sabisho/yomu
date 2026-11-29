@@ -246,12 +246,12 @@ impl<Mode: OpenMode> OpenArchive<Mode, CursorBeforeHeader> {
             Some(OpenArchive {
                 handle: Handle(handle),
                 damaged: false,
-                flags: ArchiveFlags::from_bits(data.flags).unwrap(),
+                flags: ArchiveFlags::from_bits_truncate(data.flags),
                 extra: CursorBeforeHeader,
                 marker: std::marker::PhantomData,
             })
         });
-        let result = Code::from(data.open_result as i32).unwrap();
+        let result = Code::from(data.open_result as i32).unwrap_or(Code::Unknown);
 
         match (arc, result) {
             (Some(arc), Code::Success) => Ok(arc),
@@ -407,6 +407,43 @@ impl OpenArchive<Process, CursorBeforeFile> {
         Ok((output.data, next))
     }
 
+    /// Reads at most `max_bytes` from the underlying file and aborts decompression early.
+    ///
+    /// Intended for lightweight header/dimension probing without decompressing an entire entry.
+    /// Consumes the archive handle because early abort leaves the native stream stopped.
+    pub fn read_prefix(self, max_bytes: usize) -> UnrarResult<Vec<u8>> {
+        let mut user_data: Userdata<PrefixBuffer> = (
+            PrefixBuffer {
+                data: Vec::with_capacity(max_bytes.min(64 * 1024)),
+                max_bytes,
+                complete: false,
+            },
+            None,
+        );
+        unsafe {
+            native::RARSetCallback(
+                self.handle.0.as_ptr(),
+                Some(Internal::<ReadPrefixToVec>::callback),
+                &mut user_data as *mut _ as native::LPARAM,
+            );
+        }
+        let process_result = Code::from(pathed::process_file(
+            self.handle.0.as_ptr(),
+            native::RAR_TEST as i32,
+            None,
+            None,
+        ))
+        .unwrap_or(Code::Unknown);
+
+        if process_result == Code::Success
+            || (user_data.0.complete && process_result == Code::Unknown)
+        {
+            Ok(user_data.0.data)
+        } else {
+            Err(UnrarError::from(process_result, When::Process))
+        }
+    }
+
     /// Reads the underlying file into a `Vec<u8>`
     /// Returns the data as well as the owned Archive that can be processed further.
     pub fn read(self) -> UnrarResult<(Vec<u8>, OpenArchive<Process, CursorBeforeHeader>)> {
@@ -474,7 +511,7 @@ fn read_header(handle: &Handle) -> UnrarResult<Option<FileHeader>> {
     let mut header = native::HeaderDataEx::default();
     let read_result =
         Code::from(unsafe { native::RARReadHeaderEx(handle.0.as_ptr(), &mut header as *mut _) })
-            .unwrap();
+            .unwrap_or(Code::Unknown);
     match read_result {
         Code::Success => Ok(Some(header.into())),
         Code::EndArchive => Ok(None),
@@ -549,6 +586,41 @@ impl BoundedBuffer {
 /// Process mode that extracts decompressed data into a `BoundedBuffer` with a hard byte ceiling.
 #[derive(Debug)]
 pub struct ReadBoundedToVec;
+
+#[derive(Debug, Default)]
+struct PrefixBuffer {
+    data: Vec<u8>,
+    max_bytes: usize,
+    complete: bool,
+}
+
+impl PrefixBuffer {
+    fn process_chunk(&mut self, chunk: &[u8]) -> bool {
+        let remaining = self.max_bytes.saturating_sub(self.data.len());
+        if remaining > 0 {
+            let take = chunk.len().min(remaining);
+            self.data.extend_from_slice(&chunk[..take]);
+        }
+        if self.data.len() >= self.max_bytes {
+            self.complete = true;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReadPrefixToVec;
+
+impl ProcessMode for ReadPrefixToVec {
+    const OPERATION: private::Operation = private::Operation::Test;
+    type Output = PrefixBuffer;
+
+    fn process_data(my: &mut Self::Output, other: &[u8]) -> bool {
+        my.process_chunk(other)
+    }
+}
 
 trait ProcessMode: core::fmt::Debug {
     const OPERATION: private::Operation;
@@ -643,7 +715,10 @@ impl<M: ProcessMode> Internal<M> {
                 }
             }
             native::UCM_PROCESSDATA => {
-                let raw_slice = std::ptr::slice_from_raw_parts(p1 as *const u8, p2 as _);
+                let Ok(len) = usize::try_from(p2) else {
+                    return -1;
+                };
+                let raw_slice = std::ptr::slice_from_raw_parts(p1 as *const u8, len);
                 if M::process_data(&mut user_data.0, unsafe { &*raw_slice as &_ }) {
                     0
                 } else {
@@ -674,7 +749,7 @@ impl<M: ProcessMode> Internal<M> {
             path,
             file,
         ))
-        .unwrap();
+        .unwrap_or(Code::Unknown);
 
         if let Some(err) = M::check_result(&user_data.0) {
             return Err(err);
@@ -778,7 +853,7 @@ impl From<native::HeaderDataEx> for FileHeader {
 
         FileHeader {
             filename: PathBuf::from(filename.to_os_string()),
-            flags: EntryFlags::from_bits(header.flags).unwrap(),
+            flags: EntryFlags::from_bits_truncate(header.flags),
             unpacked_size: unpack_unp_size(header.unp_size, header.unp_size_high),
             file_crc: header.file_crc,
             file_time: header.file_time,

@@ -148,10 +148,24 @@ pub fn compute_responsive_grid(
     sidebar_visible: bool,
     thumb_size: ThumbnailSize,
 ) -> ResponsiveGrid {
+    compute_responsive_grid_scaled(viewport_width, sidebar_visible, thumb_size, 1.0)
+}
+
+pub fn compute_responsive_grid_scaled(
+    viewport_width: f32,
+    sidebar_visible: bool,
+    thumb_size: ThumbnailSize,
+    scale: f32,
+) -> ResponsiveGrid {
     let sidebar_w = if sidebar_visible { 240.0 } else { 0.0 };
     let content_w = (viewport_width - sidebar_w).max(200.0);
 
-    let base_card_w = thumb_size.card_width();
+    let scale = if scale.is_finite() {
+        scale.clamp(0.65, 1.65)
+    } else {
+        1.0
+    };
+    let base_card_w = (thumb_size.card_width() * scale).clamp(130.0, 360.0);
     let aspect_ratio = thumb_size.card_height() / thumb_size.card_width();
 
     let pad_x = if content_w < 600.0 { 16.0 } else { 24.0 };
@@ -160,11 +174,19 @@ pub fn compute_responsive_grid(
     let avail_w = (content_w - 2.0 * pad_x).max(100.0);
     let slot_w = base_card_w + gap;
 
-    // Calculate optimal column count to fill available content width
-    let cols = ((avail_w + gap) / slot_w).round().max(1.0) as usize;
-
-    // Distribute available width evenly among columns to eliminate dead margin space
-    let card_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32).max(120.0);
+    let (cols, card_w) = if (scale - 1.0).abs() <= 1e-3 {
+        // Calculate optimal column count to fill available content width
+        let cols = ((avail_w + gap) / slot_w).round().max(1.0) as usize;
+        // Distribute available width evenly among columns to eliminate dead margin space
+        let card_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32).max(120.0);
+        (cols, card_w)
+    } else {
+        // Continuous 1:1 pinch scaling: let card width track the pinch factor smoothly
+        let cols = ((avail_w + gap) / slot_w).floor().max(1.0) as usize;
+        let max_card_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32).max(120.0);
+        let card_w = base_card_w.min(max_card_w).max(120.0);
+        (cols, card_w)
+    };
     let cover_h = (card_w * aspect_ratio).round();
 
     ResponsiveGrid {

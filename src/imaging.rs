@@ -132,22 +132,6 @@ pub struct Decoded {
     pub orig: (u32, u32),
 }
 
-fn rgb_to_bgra(rgb: &[u8], nw: u32, nh: u32) -> Result<RgbaImage> {
-    let chunks = rgb.as_chunks::<3>().0;
-    let total = nw as usize * nh as usize;
-    if chunks.len() < total {
-        bail!("rgb buffer smaller than nw * nh * 3");
-    }
-    let mut bgra = vec![0u8; total * 4];
-    for (dst, src) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(&chunks[..total]) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 255;
-    }
-    RgbaImage::from_raw(nw, nh, bgra).context("failed to create bgra buffer from raw bytes")
-}
-
 fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
@@ -199,14 +183,7 @@ fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded>
 /// The returned buffer is already **BGRA**, the channel order gpui expects.
 pub fn decode_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> {
     if bytes.starts_with(&[0xff, 0xd8]) {
-        match decode_jpeg_fit_bgra(bytes, max_w, max_h) {
-            Ok(decoded) => return Ok(decoded),
-            Err(e) => {
-                if e.to_string().contains("image is too large") {
-                    return Err(e);
-                }
-            }
-        }
+        return decode_jpeg_fit_bgra(bytes, max_w, max_h);
     }
 
     let img = decode(bytes)?;
@@ -217,37 +194,20 @@ pub fn decode_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> 
     let alpha = img.color().has_alpha();
     let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
 
-    let bgra = if alpha {
-        let mut rgba = img.into_rgba8();
-        if scale < 1.0 {
-            let nw = ((w as f32 * scale).round() as u32).max(1);
-            let nh = ((h as f32 * scale).round() as u32).max(1);
-            if (nw, nh) != (w, h) {
-                rgba = resize_rgba(rgba, nw, nh, ResizeFilter::CatmullRom, true)?;
-            }
+    let mut rgba = img.into_rgba8();
+    if scale < 1.0 {
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        if (nw, nh) != (w, h) {
+            rgba = resize_rgba(rgba, nw, nh, ResizeFilter::CatmullRom, alpha)?;
         }
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        rgba
-    } else {
-        let rgb = img.into_rgb8();
-        if scale < 1.0 {
-            let nw = ((w as f32 * scale).round() as u32).max(1);
-            let nh = ((h as f32 * scale).round() as u32).max(1);
-            if (nw, nh) != (w, h) {
-                let resized = resize_rgb(rgb, nw, nh, ResizeFilter::CatmullRom)?;
-                rgb_to_bgra(resized.as_raw(), nw, nh)?
-            } else {
-                rgb_to_bgra(rgb.as_raw(), w, h)?
-            }
-        } else {
-            rgb_to_bgra(rgb.as_raw(), w, h)?
-        }
-    };
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
 
     Ok(Decoded {
-        image: bgra,
+        image: rgba,
         orig: (w, h),
     })
 }

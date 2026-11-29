@@ -43,6 +43,7 @@ impl Yomu {
         };
 
         self.selection.clear();
+        self.view_back_swipe.reset();
         self.search_active = false;
         self.search_query.clear();
         if let Some(input) = &self.search_input {
@@ -286,6 +287,8 @@ impl Yomu {
 
     pub(crate) fn cleanup_current_reader(&mut self) {
         self.reader_header_menu_mask = 0;
+        self.reader_stillness_timer_active = false;
+        self.reader_swipe_timer_active = false;
         if let Some(reader) = self.reader.take() {
             if let Some(ref cancel) = reader.init_cancel {
                 cancel.store(true, Ordering::Relaxed);
@@ -327,6 +330,16 @@ impl Yomu {
     // ------------------------------------------------------------------------------------
 
     pub(crate) fn goto_page(&mut self, target: usize, arrive: Arrive, cx: &mut Context<Self>) {
+        self.goto_page_inner(target, arrive, 0.0, cx);
+    }
+
+    fn goto_page_inner(
+        &mut self,
+        target: usize,
+        arrive: Arrive,
+        out_start: f32,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_quitting {
             return;
         }
@@ -337,6 +350,9 @@ impl Yomu {
             return;
         }
         let target = target.min(reader.total - 1);
+        if out_start == 0.0 {
+            reader.swipe.reset();
+        }
         if target == reader.page {
             reader.arrive = Some(arrive);
             reader.drag = None;
@@ -347,7 +363,11 @@ impl Yomu {
         let same_spread = reader.is_double_page_active()
             && reader.current_spread_index() == reader.spread_index_for_page(target);
         if !same_spread {
-            reader.begin_transition(target > reader.page, !reader.continuous);
+            if out_start == 0.0 {
+                reader.begin_transition(target > reader.page, !reader.continuous);
+            } else {
+                reader.begin_transition_from(target > reader.page, !reader.continuous, out_start);
+            }
         }
         reader.page = target;
         reader.arrive = Some(arrive);
@@ -378,6 +398,17 @@ impl Yomu {
         arrive: Arrive,
         cx: &mut Context<Self>,
     ) {
+        self.turn_by_inner(forward, count, arrive, 0.0, cx);
+    }
+
+    fn turn_by_inner(
+        &mut self,
+        forward: bool,
+        count: usize,
+        arrive: Arrive,
+        out_start: f32,
+        cx: &mut Context<Self>,
+    ) {
         let Some(reader) = self.reader.as_ref() else {
             return;
         };
@@ -402,7 +433,7 @@ impl Yomu {
         } else {
             page.saturating_sub(count)
         };
-        self.goto_page(target, arrive, cx);
+        self.goto_page_inner(target, arrive, out_start, cx);
     }
 
     /// Screen-edge clicks: left goes back in LTR (forward in RTL), right advances in LTR (back in RTL).
@@ -477,16 +508,10 @@ impl Yomu {
             self.turn_by(turn_forward, count, arrive, cx);
             return;
         }
-        let at_end = if vertical || !is_rtl {
-            if positive {
-                current >= axis_max - EDGE_EPS
-            } else {
-                current <= EDGE_EPS
-            }
-        } else if matches!(dir, Dir::Left) {
-            current <= EDGE_EPS
-        } else {
+        let at_end = if positive {
             current >= axis_max - EDGE_EPS
+        } else {
+            current <= EDGE_EPS
         };
         if at_end && !(reader.continuous && vertical) {
             self.turn_by(turn_forward, count, arrive, cx);
@@ -807,8 +832,12 @@ impl Yomu {
         let now = Instant::now();
         if touch_phase == TouchPhase::Started || touch_phase == TouchPhase::Cancelled || discrete {
             reader.swipe.reset();
-        } else if touch_phase == TouchPhase::Ended {
-            reader.swipe.end_gesture();
+        } else if touch_phase == TouchPhase::Ended && !reader.continuous && reader.swipe.is_active()
+        {
+            let (can_left, can_right) = reader.can_swipe_directions();
+            let rel = reader.swipe.release(vp.width, can_left, can_right);
+            self.apply_swipe_release(rel, cx);
+            return;
         }
         if touch_phase == TouchPhase::Started
             || touch_phase == TouchPhase::Cancelled
@@ -844,6 +873,7 @@ impl Yomu {
         let can_scroll_x = max.0 > EDGE_EPS;
         let can_scroll_y = max.1 > EDGE_EPS || reader.continuous;
         if !discrete
+            && !reader.swipe.is_active()
             && (can_scroll_x || can_scroll_y)
             && (dx.abs() > 0.001 || dy.abs() > 0.001)
             && touch_phase != TouchPhase::Cancelled
@@ -854,6 +884,7 @@ impl Yomu {
 
         let animate = self.library.settings().animate;
         if touch_phase == TouchPhase::Ended
+            && !reader.swipe.is_active()
             && (can_scroll_x || can_scroll_y)
             && reader.kinetic.end_touch(now, animate)
         {
@@ -875,7 +906,7 @@ impl Yomu {
                 }
             }
         } else {
-            if max.1 > EDGE_EPS {
+            if max.1 > EDGE_EPS && !reader.swipe.is_active() {
                 // Wheel down gives a negative dy and should move further down the page.
                 let at_bottom = reader.scroll_target.1 >= max.1 - EDGE_EPS;
                 let at_top = reader.scroll_target.1 <= EDGE_EPS;
@@ -903,20 +934,16 @@ impl Yomu {
                 let at_left_edge = reader.scroll_target.0 <= EDGE_EPS;
                 let can_pan_x = max.0 > EDGE_EPS
                     && ((dx < 0.0 && !at_right_edge) || (dx > 0.0 && !at_left_edge));
-                if can_pan_x {
+                if can_pan_x && !reader.swipe.is_active() {
                     let target = (reader.scroll_target.0 - dx).clamp(0.0, max.0);
                     reader.scroll_target.0 = target;
                     if !discrete {
                         reader.off.0 = target;
                         reader.swipe.mark_locked(now);
                     }
-                } else {
-                    let swiped_left = if discrete {
-                        (dx.abs() > dy.abs() || dy == 0.0).then_some(dx < 0.0)
-                    } else {
-                        reader.swipe.feed(now, dx, dy)
-                    };
-                    if let Some(swiped_left) = swiped_left {
+                } else if discrete {
+                    if dx.abs() > dy.abs() || dy == 0.0 {
+                        let swiped_left = dx < 0.0;
                         let forward = if reader.reading_direction.is_rtl() {
                             !swiped_left
                         } else {
@@ -926,41 +953,144 @@ impl Yomu {
                         self.turn_by(forward, 1, arrive, cx);
                         return;
                     }
+                } else if touch_phase != TouchPhase::Ended {
+                    let (can_left, can_right) = reader.can_swipe_directions();
+                    if reader
+                        .swipe
+                        .feed_drag(now, dx, dy, can_left, can_right, vp.width)
+                    {
+                        reader.cancel_transition();
+                    }
                 }
             }
         }
+        let awaiting_swipe_release = !cfg!(target_os = "macos")
+            && !discrete
+            && !reader.continuous
+            && reader.swipe.is_awaiting_release();
         let awaiting_stillness = !cfg!(target_os = "macos")
             && !discrete
             && (can_scroll_x || can_scroll_y)
             && reader.animate
             && reader.kinetic.is_awaiting_release();
+        if awaiting_swipe_release {
+            self.schedule_reader_swipe_release_check(cx);
+        }
         if awaiting_stillness {
             self.schedule_reader_stillness_check(cx);
         }
         cx.notify();
     }
 
-    fn schedule_reader_stillness_check(&mut self, cx: &mut Context<Self>) {
-        self.reader_stillness_seq = self.reader_stillness_seq.wrapping_add(1);
-        let seq = self.reader_stillness_seq;
+    fn apply_swipe_release(&mut self, release: yomu::motion::SwipeRelease, cx: &mut Context<Self>) {
+        match release {
+            yomu::motion::SwipeRelease::None => {}
+            yomu::motion::SwipeRelease::SnapBack => {
+                cx.notify();
+            }
+            yomu::motion::SwipeRelease::Commit {
+                swiped_left,
+                start_shift,
+            } => {
+                let Some(reader) = self.reader.as_ref() else {
+                    return;
+                };
+                let forward = if reader.reading_direction.is_rtl() {
+                    !swiped_left
+                } else {
+                    swiped_left
+                };
+                let arrive = if forward { Arrive::Start } else { Arrive::End };
+                self.turn_by_inner(forward, 1, arrive, start_shift, cx);
+            }
+        }
+    }
+
+    fn schedule_reader_swipe_release_check(&mut self, cx: &mut Context<Self>) {
+        if self.reader_swipe_timer_active {
+            return;
+        }
+        self.reader_swipe_timer_active = true;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(yomu::motion::INERTIA_STILLNESS_THRESHOLD)
-                .await;
-            let _ = this
-                .update(cx, |this, cx| {
-                    if this.is_quitting || this.reader_stillness_seq != seq {
+            let mut wait = yomu::motion::SWIPE_RELEASE_TIMEOUT;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let mut next_wait = None;
+                let updated = this.update(cx, |this, cx| {
+                    if this.is_quitting {
+                        this.reader_swipe_timer_active = false;
                         return;
                     }
-                    if let Some(reader) = this.reader.as_mut()
-                        && reader
-                            .kinetic
-                            .check_stillness_timeout(Instant::now(), reader.animate)
+                    let Some(reader) = this.reader.as_mut() else {
+                        this.reader_swipe_timer_active = false;
+                        return;
+                    };
+                    let now = Instant::now();
+                    if let Some(remaining) = reader.swipe.remaining_release_timeout(now)
+                        && !remaining.is_zero()
                     {
+                        next_wait = Some(remaining);
+                        return;
+                    }
+                    this.reader_swipe_timer_active = false;
+                    let vp_w = reader.viewport.width;
+                    let (can_left, can_right) = reader.can_swipe_directions();
+                    let release = reader
+                        .swipe
+                        .check_release_timeout(now, vp_w, can_left, can_right);
+                    this.apply_swipe_release(release, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+                match next_wait {
+                    Some(rem) => wait = rem,
+                    None => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_reader_stillness_check(&mut self, cx: &mut Context<Self>) {
+        if self.reader_stillness_timer_active {
+            return;
+        }
+        self.reader_stillness_timer_active = true;
+        cx.spawn(async move |this, cx| {
+            let mut wait = yomu::motion::INERTIA_STILLNESS_THRESHOLD;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let mut next_wait = None;
+                let updated = this.update(cx, |this, cx| {
+                    if this.is_quitting {
+                        this.reader_stillness_timer_active = false;
+                        return;
+                    }
+                    let Some(reader) = this.reader.as_mut() else {
+                        this.reader_stillness_timer_active = false;
+                        return;
+                    };
+                    let now = Instant::now();
+                    if let Some(remaining) = reader.kinetic.remaining_stillness_timeout(now)
+                        && !remaining.is_zero()
+                    {
+                        next_wait = Some(remaining);
+                        return;
+                    }
+                    this.reader_stillness_timer_active = false;
+                    if reader.kinetic.check_stillness_timeout(now, reader.animate) {
                         cx.notify();
                     }
-                })
-                .ok();
+                });
+                if updated.is_err() {
+                    break;
+                }
+                match next_wait {
+                    Some(rem) => wait = rem,
+                    None => break,
+                }
+            }
         })
         .detach();
     }
@@ -973,15 +1103,20 @@ impl Yomu {
         vp: Viewport,
         cx: &mut Context<Self>,
     ) {
-        if self.is_quitting {
+        if self.is_quitting || self.overlay.is_some() {
             return;
         }
+        let cursor_pos = self.cursor_pos;
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
+        if reader.show_help {
+            return;
+        }
 
         if phase == TouchPhase::Started || phase == TouchPhase::Cancelled {
             reader.kinetic.reset();
+            reader.swipe.reset();
             return;
         }
 
@@ -1005,9 +1140,14 @@ impl Yomu {
 
         if delta.abs() > 1e-5 {
             reader.kinetic.cancel_inertia();
+            let anchor = if at.0.abs() < 1e-3 && at.1.abs() < 1e-3 {
+                cursor_pos.unwrap_or((vp.width * 0.5, vp.height * 0.5))
+            } else {
+                at
+            };
             let factor = (1.0 + delta).clamp(0.2, 5.0);
             let zoom = reader.zoom * factor;
-            self.zoom_to_inner(zoom, at, vp, false, cx);
+            self.zoom_to_inner(zoom, anchor, vp, false, cx);
         }
     }
 
@@ -1161,7 +1301,16 @@ impl Yomu {
                     ..=(max_p + pagecache::KEEP_AHEAD).min(pages_len.saturating_sub(1))
             } else {
                 reader.page.saturating_sub(pagecache::KEEP_BEHIND)
-                    ..=reader.page + pagecache::KEEP_AHEAD
+                    ..=(reader.page + pagecache::KEEP_AHEAD).min(pages_len.saturating_sub(1))
+            };
+
+            let zoom_tier = if reader.continuous {
+                layout::tier_for(vp.width * reader.zoom * vp.scale)
+            } else if let Some(orig) = reader.page_orig_size(reader.page) {
+                let d = layout::display_size(reader.fit, reader.zoom, orig, &vp);
+                layout::tier_for(d.0.max(d.1) * vp.scale)
+            } else {
+                layout::tier_for(vp.width.max(vp.height) * vp.scale * reader.zoom)
             };
 
             let sync_key = crate::ui::reader_state::ReaderSyncKey {
@@ -1171,7 +1320,7 @@ impl Yomu {
                 vp_width_bits: vp.width.to_bits(),
                 vp_height_bits: vp.height.to_bits(),
                 vp_scale_bits: vp.scale.to_bits(),
-                zoom_bits: reader.zoom.to_bits(),
+                zoom_tier,
                 layout_version: reader.layout_version,
                 fit: reader.fit,
                 continuous: reader.continuous,
@@ -2041,51 +2190,65 @@ mod tests {
                     WheelParams::new((dx, dy), false, (600.0, 450.0), discrete, phase, vp)
                 };
 
-                // 1. LTR: horizontal trackpad swipe left turns exactly 1 page forward; momentum is ignored.
-                this.on_wheel(wheel(-25.0, 0.0, false, TouchPhase::Started), cx);
+                // 1. LTR: horizontal trackpad swipe tracks 1:1 and commits on Ended; trailing momentum is ignored.
+                this.on_wheel(wheel(-150.0, 0.0, false, TouchPhase::Started), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 2);
-                this.on_wheel(wheel(-25.0, 0.0, false, TouchPhase::Moved), cx);
+                assert!((this.reader.as_ref().unwrap().swipe.offset_x() - (-150.0)).abs() < 1e-3);
+                this.on_wheel(wheel(-200.0, 0.0, false, TouchPhase::Moved), cx);
+                assert!((this.reader.as_ref().unwrap().swipe.offset_x() - (-350.0)).abs() < 1e-3);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 3);
-                this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Ended), cx);
                 this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Moved), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 3);
 
-                // 2. LTR: horizontal trackpad swipe right turns 1 page backward.
-                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                // 2. LTR: horizontal trackpad swipe right tracks 1:1 and turns 1 page backward on Ended.
+                this.on_wheel(wheel(350.0, 0.0, false, TouchPhase::Started), cx);
+                assert!((this.reader.as_ref().unwrap().swipe.offset_x() - 350.0).abs() < 1e-3);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 2);
 
                 // 3. RTL: swipe right advances forward, swipe left goes backward.
                 this.reader.as_mut().unwrap().reading_direction = ReadingDirection::RightToLeft;
-                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(350.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 3);
-                this.on_wheel(wheel(-50.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(-350.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 2);
 
-                // 4. Discrete horizontal wheel (Shift+Wheel / tilt wheel) turns 1 page.
+                // 4. Discrete horizontal wheel (Shift+Wheel / tilt wheel) turns 1 page immediately.
                 this.reader.as_mut().unwrap().reading_direction = ReadingDirection::LeftToRight;
                 this.on_wheel(wheel(-96.0, 0.0, true, TouchPhase::Moved), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 3);
 
-                // 5. Zoomed in: horizontal swipe pans first, only turning at the horizontal edge.
+                // 5. Zoomed in: horizontal swipe pans first, only swiping at the horizontal edge.
                 this.zoom_to(3.0, (600.0, 450.0), vp, cx);
                 this.reader.as_mut().unwrap().set_scroll((0.0, 0.0));
                 this.on_wheel(wheel(-50.0, 0.0, false, TouchPhase::Started), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 3);
                 assert!(this.reader.as_ref().unwrap().off.0 > 0.0);
 
-                // At left edge (off.0 == 0), swiping right turns backward.
+                // At left edge (off.0 == 0), swiping right turns backward on Ended.
                 this.reader.as_mut().unwrap().set_scroll((0.0, 0.0));
-                this.on_wheel(wheel(50.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(350.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, 2);
 
                 // 6. Continuous mode: horizontal swipe never turns pages, and lateral click is disabled.
                 this.set_continuous(Some(true), cx);
                 let page_before = this.reader.as_ref().unwrap().page;
-                this.on_wheel(wheel(-80.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(-350.0, 0.0, false, TouchPhase::Started), cx);
+                this.on_wheel(wheel(0.0, 0.0, false, TouchPhase::Ended), cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, page_before);
                 this.drag_start((100.0, 450.0));
                 this.drag_end(100.0, vp, cx);
                 assert_eq!(this.reader.as_ref().unwrap().page, page_before);
+
+                // 7. Late TouchPhase::Ended with non-zero delta after release never starts a new swipe.
+                this.set_continuous(Some(false), cx);
+                this.on_wheel(wheel(-50.0, 0.0, false, TouchPhase::Ended), cx);
+                assert!(!this.reader.as_ref().unwrap().swipe.is_active());
+                assert_eq!(this.reader.as_ref().unwrap().swipe.offset_x(), 0.0);
             });
             let _ = window;
         });
