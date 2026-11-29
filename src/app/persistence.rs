@@ -34,8 +34,11 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        let prev_prog_seq = self.progress.mutation_seq();
         self.progress.harvest_from_library(&self.library);
-        self.save_progress(cx);
+        if self.progress.mutation_seq() != prev_prog_seq {
+            self.save_progress(cx);
+        }
 
         self.save_seq += 1;
         self.save_pending = false;
@@ -75,6 +78,7 @@ impl Yomu {
             } else {
                 self.last_saved_library_mutation_seq
                     .store(mutation_seq, Ordering::Release);
+                self.library_saved_once.store(true, Ordering::Release);
                 self.last_saved_seq.store(seq, Ordering::Release);
             }
         } else {
@@ -119,6 +123,7 @@ impl Yomu {
             return;
         }
         self.progress_seq += 1;
+        let scheduled_seq = self.progress_seq;
         let now = Instant::now();
         let pending_since = *self.progress_save_pending_since.get_or_insert(now);
 
@@ -129,22 +134,23 @@ impl Yomu {
             return;
         }
 
-        if !self.progress_save_pending {
-            self.progress_save_pending = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
-                let _ = this
-                    .update(cx, |this, cx| {
-                        if this.progress_save_pending {
-                            this.progress_save_pending = false;
-                            this.progress_save_pending_since = None;
-                            this.flush_progress_background(cx);
-                        }
-                    })
-                    .ok();
-            })
-            .detach();
-        }
+        self.progress_save_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if !this.is_quitting
+                        && this.progress_save_pending
+                        && this.progress_seq == scheduled_seq
+                    {
+                        this.progress_save_pending = false;
+                        this.progress_save_pending_since = None;
+                        this.flush_progress_background(cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Spawns background task to persist `progress.json` on the background executor.
@@ -198,10 +204,14 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        let prev_prog_seq = self.progress.mutation_seq();
         self.progress.harvest_from_library(&self.library);
-        self.save_progress_debounced(cx);
+        if self.progress.mutation_seq() != prev_prog_seq {
+            self.save_progress_debounced(cx);
+        }
 
         self.save_seq += 1;
+        let scheduled_seq = self.save_seq;
         let now = Instant::now();
         let pending_since = *self.save_pending_since.get_or_insert(now);
 
@@ -212,22 +222,20 @@ impl Yomu {
             return;
         }
 
-        if !self.save_pending {
-            self.save_pending = true;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
-                let _ = this
-                    .update(cx, |this, cx| {
-                        if this.save_pending {
-                            this.save_pending = false;
-                            this.save_pending_since = None;
-                            this.flush_save_background(cx);
-                        }
-                    })
-                    .ok();
-            })
-            .detach();
-        }
+        self.save_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if !this.is_quitting && this.save_pending && this.save_seq == scheduled_seq {
+                        this.save_pending = false;
+                        this.save_pending_since = None;
+                        this.flush_save_background(cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     /// Spawns background serialization and atomic disk write task on the background executor.
@@ -237,11 +245,19 @@ impl Yomu {
     /// out-of-order writes from clobbering newer state.
     pub(crate) fn flush_save_background(&mut self, cx: &mut Context<Self>) {
         let seq = self.save_seq;
+        let mutation_seq = self.library.mutation_seq();
+        if mutation_seq <= self.last_saved_library_mutation_seq.load(Ordering::Acquire)
+            && self.library_saved_once.load(Ordering::Acquire)
+        {
+            self.last_saved_seq.store(seq, Ordering::Release);
+            return;
+        }
         let library = self.library.clone();
         let dirs = Arc::clone(&self.dirs);
         let last_saved_seq = Arc::clone(&self.last_saved_seq);
         let write_lock = Arc::clone(&self.write_lock);
         let last_saved_mutation_seq = Arc::clone(&self.last_saved_library_mutation_seq);
+        let library_saved_once = Arc::clone(&self.library_saved_once);
 
         cx.spawn(async move |this, cx| {
             let err_msg = cx
@@ -258,8 +274,10 @@ impl Yomu {
                                 return Some(format!("Failed to save library: {err:#}"));
                             }
                             last_saved_mutation_seq.store(mutation_seq, Ordering::Release);
+                            library_saved_once.store(true, Ordering::Release);
                             last_saved_seq.store(seq, Ordering::Release);
                         } else {
+                            library_saved_once.store(true, Ordering::Release);
                             last_saved_seq.store(seq, Ordering::Release);
                         }
                     }
@@ -299,24 +317,28 @@ impl Yomu {
         self.save_pending_since = None;
         self.progress_save_pending = false;
         self.progress_save_pending_since = None;
-        self.overlay = None;
-        self.toast = None;
-        self.cleanup_current_reader();
         if let Some(token) = &self.import_cancel {
+            token.store(true, Ordering::Relaxed);
+        }
+        if let Some(token) = &self.cover_gen_cancel {
             token.store(true, Ordering::Relaxed);
         }
 
         let target_seq = self.save_seq;
-        let library = self.library.clone();
-        let dirs = Arc::clone(&self.dirs);
         let last_saved_seq = Arc::clone(&self.last_saved_seq);
         let write_lock = Arc::clone(&self.write_lock);
         let last_saved_mutation_seq = Arc::clone(&self.last_saved_library_mutation_seq);
+        let need_library_clone = target_seq > last_saved_seq.load(Ordering::Acquire)
+            && (self.library.mutation_seq() > last_saved_mutation_seq.load(Ordering::Acquire)
+                || !self.library_saved_once.load(Ordering::Acquire));
+        let library = need_library_clone.then(|| self.library.clone());
+        let dirs = Arc::clone(&self.dirs);
 
         let target_progress_seq = self.progress_seq;
-        let progress = self.progress.clone();
         let last_saved_progress_seq = Arc::clone(&self.last_saved_progress_seq);
         let progress_write_lock = Arc::clone(&self.progress_write_lock);
+        let progress = (target_progress_seq > last_saved_progress_seq.load(Ordering::Acquire))
+            .then(|| self.progress.clone());
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -324,14 +346,15 @@ impl Yomu {
                 .spawn(async move {
                     // 1. Flush pending reading progress to progress.json
                     let mut progress_err = None;
-                    {
+                    if let Some(progress) = progress {
                         let _guard = Self::lock_unpoisoned(&progress_write_lock);
                         if target_progress_seq > last_saved_progress_seq.load(Ordering::Acquire) {
                             if let Err(err) = progress.save(&dirs) {
                                 eprintln!("yomu: failed to save progress on quit: {err:#}");
                                 progress_err = Some(err);
                             } else {
-                                last_saved_progress_seq.store(target_progress_seq, Ordering::Release);
+                                last_saved_progress_seq
+                                    .store(target_progress_seq, Ordering::Release);
                             }
                         }
                     }
@@ -340,17 +363,23 @@ impl Yomu {
                     let lib_res = {
                         let _guard = Self::lock_unpoisoned(&write_lock);
                         if target_seq > last_saved_seq.load(Ordering::Acquire) {
-                            let mutation_seq = library.mutation_seq();
-                            if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
-                                || !dirs.library_file().exists()
-                            {
-                                match library.save(&dirs) {
-                                    Ok(()) => {
-                                        last_saved_mutation_seq.store(mutation_seq, Ordering::Release);
-                                        last_saved_seq.store(target_seq, Ordering::Release);
-                                        Ok(())
+                            if let Some(library) = library {
+                                let mutation_seq = library.mutation_seq();
+                                if mutation_seq > last_saved_mutation_seq.load(Ordering::Acquire)
+                                    || !dirs.library_file().exists()
+                                {
+                                    match library.save(&dirs) {
+                                        Ok(()) => {
+                                            last_saved_mutation_seq
+                                                .store(mutation_seq, Ordering::Release);
+                                            last_saved_seq.store(target_seq, Ordering::Release);
+                                            Ok(())
+                                        }
+                                        Err(err) => Err(err),
                                     }
-                                    Err(err) => Err(err),
+                                } else {
+                                    last_saved_seq.store(target_seq, Ordering::Release);
+                                    Ok(())
                                 }
                             } else {
                                 last_saved_seq.store(target_seq, Ordering::Release);
@@ -376,6 +405,9 @@ impl Yomu {
                 .update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
+                            this.overlay = None;
+                            this.toast = None;
+                            this.cleanup_current_reader();
                             cx.quit();
                         }
                         Err(err) => {

@@ -1,7 +1,7 @@
 //! The library: which books exist, where reading progress is, and how new ones get imported.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -156,23 +156,21 @@ impl DataDirs {
         };
         let mut migrated = 0;
         for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str.strip_suffix(".jpg") else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jpg") {
-                continue;
-            }
-            let Some(file_name) = path.file_name() else {
-                continue;
-            };
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
 
             let mut all_sized_exist = true;
             for size in ThumbnailSize::ALL {
-                let target = self.cover_dir(size).join(file_name);
+                let target = self.cover_dir(size).join(&file_name);
                 if !target.exists() {
                     if fs::hard_link(&path, &target).is_ok() || fs::copy(&path, &target).is_ok() {
                         migrated += 1;
@@ -800,7 +798,7 @@ impl Settings {
         };
         if let Some(mode) = object
             .get("theme_mode")
-            .and_then(|v| serde_json::from_value::<ThemeModePreference>(v.clone()).ok())
+            .and_then(|v| ThemeModePreference::deserialize(v).ok())
         {
             settings.theme_mode = mode;
         }
@@ -838,19 +836,19 @@ impl Settings {
         }
         if let Some(size) = object
             .get("thumbnail_size")
-            .and_then(|v| serde_json::from_value::<ThumbnailSize>(v.clone()).ok())
+            .and_then(|v| ThumbnailSize::deserialize(v).ok())
         {
             settings.thumbnail_size = size;
         }
         if let Some(border_size) = object
             .get("border_size")
-            .and_then(|v| serde_json::from_value::<BorderSize>(v.clone()).ok())
+            .and_then(|v| BorderSize::deserialize(v).ok())
         {
             settings.border_size = border_size;
         }
         if let Some(corner_rounding) = object
             .get("corner_rounding")
-            .and_then(|v| serde_json::from_value::<CornerRounding>(v.clone()).ok())
+            .and_then(|v| CornerRounding::deserialize(v).ok())
         {
             settings.corner_rounding = corner_rounding;
         }
@@ -865,20 +863,17 @@ impl Settings {
         }
         if let Some(sort_by) = object
             .get("sort_by")
-            .and_then(|v| serde_json::from_value::<SortBy>(v.clone()).ok())
+            .and_then(|v| SortBy::deserialize(v).ok())
         {
             settings.sort_by = sort_by;
         }
         if let Some(sort_direction) = object
             .get("sort_direction")
-            .and_then(|v| serde_json::from_value::<SortDirection>(v.clone()).ok())
+            .and_then(|v| SortDirection::deserialize(v).ok())
         {
             settings.sort_direction = sort_direction;
         }
-        if let Some(fit) = object
-            .get("fit")
-            .and_then(|v| serde_json::from_value::<FitMode>(v.clone()).ok())
-        {
+        if let Some(fit) = object.get("fit").and_then(|v| FitMode::deserialize(v).ok()) {
             settings.fit = fit;
         }
         if let Some(remember_zoom) = object.get("remember_zoom").and_then(|v| v.as_bool()) {
@@ -892,13 +887,13 @@ impl Settings {
         }
         if let Some(page_layout) = object
             .get("page_layout")
-            .and_then(|v| serde_json::from_value::<PageLayout>(v.clone()).ok())
+            .and_then(|v| PageLayout::deserialize(v).ok())
         {
             settings.page_layout = page_layout;
         }
         if let Some(reading_direction) = object
             .get("reading_direction")
-            .and_then(|v| serde_json::from_value::<ReadingDirection>(v.clone()).ok())
+            .and_then(|v| ReadingDirection::deserialize(v).ok())
         {
             settings.reading_direction = reading_direction;
         } else if let Some(rtl) = object.get("rtl").and_then(|v| v.as_bool()) {
@@ -946,6 +941,8 @@ pub struct Library {
     mutation_seq: u64,
     #[serde(skip)]
     verified_on_disk: crate::progress::VerifiedDiskFlag,
+    #[serde(skip)]
+    index_by_id: HashMap<String, usize>,
 }
 
 impl Default for Library {
@@ -957,6 +954,7 @@ impl Default for Library {
             favorites: HashSet::new(),
             mutation_seq: 0,
             verified_on_disk: crate::progress::VerifiedDiskFlag::default(),
+            index_by_id: HashMap::new(),
         }
     }
 }
@@ -1004,6 +1002,15 @@ impl Library {
             Err(err) => return LibraryLoadOutcome::IoError(err.to_string()),
         };
 
+        if let Some(version) = inspect_schema_version(&text)
+            && version > LIBRARY_VERSION
+        {
+            return LibraryLoadOutcome::UnsupportedVersion {
+                found: version,
+                supported: LIBRARY_VERSION,
+            };
+        }
+
         match serde_json::from_str::<Library>(&text) {
             Ok(mut lib) => {
                 if lib.version > LIBRARY_VERSION {
@@ -1013,6 +1020,7 @@ impl Library {
                     };
                 }
                 lib.migrate();
+                lib.rebuild_index();
                 lib.verified_on_disk
                     .0
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -1074,7 +1082,8 @@ impl Library {
                 lib.reset_reading_progress();
             }
             crate::progress::ProgressLoadOutcome::Missing
-            | crate::progress::ProgressLoadOutcome::IoError(_) => {}
+            | crate::progress::ProgressLoadOutcome::IoError(_)
+            | crate::progress::ProgressLoadOutcome::UnsupportedVersion { .. } => {}
         }
 
         Ok(lib)
@@ -1167,6 +1176,15 @@ impl Library {
         {
             let existing = fs::read_to_string(&file)
                 .with_context(|| format!("refusing to overwrite unverified {}", file.display()))?;
+            if let Some(version) = inspect_schema_version(&existing)
+                && version > LIBRARY_VERSION
+            {
+                bail!(
+                    "refusing to overwrite newer-schema library.json (v{} > v{})",
+                    version,
+                    LIBRARY_VERSION
+                );
+            }
             match serde_json::from_str::<Library>(&existing) {
                 Ok(existing_lib) => {
                     if existing_lib.version > LIBRARY_VERSION {
@@ -1201,6 +1219,18 @@ impl Library {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
+}
+
+/// Inspect the top-level `"version"` field of a JSON document without full deserialization.
+pub(crate) fn inspect_schema_version(text: &str) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct SchemaVersionHeader {
+        version: Option<u32>,
+    }
+
+    serde_json::from_str::<SchemaVersionHeader>(text)
+        .ok()
+        .and_then(|h| h.version)
 }
 
 /// Removes leftover temporary files from prior crashes or ungraceful shutdowns.
@@ -1294,6 +1324,14 @@ impl Library {
         &mut self.books
     }
 
+    fn rebuild_index(&mut self) {
+        self.index_by_id.clear();
+        self.index_by_id.reserve(self.books.len());
+        for (idx, book) in self.books.iter().enumerate() {
+            self.index_by_id.insert(book.id.clone(), idx);
+        }
+    }
+
     /// Update reading progress fields in-memory without bumping library metadata mutation_seq.
     pub fn update_progress(
         &mut self,
@@ -1302,7 +1340,9 @@ impl Library {
         opened: bool,
         last_read: Option<u64>,
     ) {
-        if let Some(book) = self.books.iter_mut().find(|b| b.id == id) {
+        if let Some(&idx) = self.index_by_id.get(id)
+            && let Some(book) = self.books.get_mut(idx)
+        {
             book.current_page = current_page;
             book.opened = opened;
             book.last_read = last_read;
@@ -1331,17 +1371,20 @@ impl Library {
     }
 
     pub fn get(&self, id: &str) -> Option<&Book> {
-        self.books.iter().find(|b| b.id == id)
+        self.index_by_id
+            .get(id)
+            .and_then(|&idx| self.books.get(idx))
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Book> {
+        let idx = self.index_by_id.get(id).copied()?;
         self.bump_mutation_seq();
-        self.books.iter_mut().find(|b| b.id == id)
+        self.books.get_mut(idx)
     }
 
     /// Returns `false` (and changes nothing) if a book with the same id already exists.
     pub fn add(&mut self, mut book: Book) -> bool {
-        if self.get(&book.id).is_some() {
+        if self.index_by_id.contains_key(&book.id) {
             return false;
         }
         if let Some(s) = book.series.take() {
@@ -1355,14 +1398,21 @@ impl Library {
             book.series = Some(matched);
         }
         self.bump_mutation_seq();
+        let idx = self.books.len();
+        self.index_by_id.insert(book.id.clone(), idx);
         self.books.push(book);
         true
     }
 
     /// Remove from the library and delete the cached cover across all size tiers. The comic file itself is untouched.
     pub fn remove(&mut self, id: &str, dirs: &DataDirs) {
-        self.bump_mutation_seq();
-        self.books.retain(|b| b.id != id);
+        if let Some(idx) = self.index_by_id.remove(id) {
+            self.bump_mutation_seq();
+            self.books.remove(idx);
+            for (i, book) in self.books.iter().enumerate().skip(idx) {
+                self.index_by_id.insert(book.id.clone(), i);
+            }
+        }
         self.favorites.remove(id);
         dirs.remove_book_covers(id);
     }
@@ -1392,37 +1442,75 @@ impl Library {
     pub fn clear_all_data(&mut self) {
         self.bump_mutation_seq();
         self.books.clear();
+        self.index_by_id.clear();
         self.favorites.clear();
         self.settings = Settings::default();
     }
 
     /// Rebuild/ensure cover thumbnails exist for the requested size. Returns count of newly generated covers.
     pub fn ensure_covers_for_size(&self, dirs: &DataDirs, size: ThumbnailSize) -> usize {
-        let target_dir = dirs.cover_dir(size);
-        let _ = fs::create_dir_all(target_dir);
-        let (max_w, max_h) = size.pixel_dimensions();
-        let mut built = 0;
+        let jobs: Vec<CoverJob> = self
+            .books
+            .iter()
+            .map(|b| CoverJob {
+                id: b.id.clone(),
+                path: b.path.clone(),
+                kind: b.kind,
+            })
+            .collect();
+        ensure_covers_for_jobs(&jobs, dirs, size)
+    }
+}
 
-        for book in &self.books {
-            let cover_path = target_dir.join(format!("{}.jpg", book.id));
-            if cover_path.exists() {
-                continue;
-            }
-            if let Ok(pages) = archive::list_pages(&book.path, book.kind) {
-                for name in pages.iter().take(3) {
-                    if let Ok(bytes) = archive::read_page(&book.path, book.kind, name)
-                        && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
-                        && fs::write(&cover_path, jpeg).is_ok()
-                    {
-                        built += 1;
-                        break;
-                    }
+/// Lightweight book descriptor for background cover thumbnail generation.
+#[derive(Debug, Clone)]
+pub struct CoverJob {
+    pub id: String,
+    pub path: PathBuf,
+    pub kind: SourceKind,
+}
+
+/// Rebuild/ensure cover thumbnails exist for the requested size without cloning a full [`Library`].
+pub fn ensure_covers_for_jobs(jobs: &[CoverJob], dirs: &DataDirs, size: ThumbnailSize) -> usize {
+    ensure_covers_for_jobs_cancellable(jobs, dirs, size, None)
+}
+
+/// Rebuild/ensure cover thumbnails exist for the requested size, checking an optional cancellation flag.
+pub fn ensure_covers_for_jobs_cancellable(
+    jobs: &[CoverJob],
+    dirs: &DataDirs,
+    size: ThumbnailSize,
+    cancel: Option<&AtomicBool>,
+) -> usize {
+    let target_dir = dirs.cover_dir(size);
+    let _ = fs::create_dir_all(target_dir);
+    let (max_w, max_h) = size.pixel_dimensions();
+    let mut built = 0;
+
+    for job in jobs {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let cover_path = target_dir.join(format!("{}.jpg", job.id));
+        if cover_path.exists() {
+            continue;
+        }
+        if let Ok(pages) = archive::list_pages(&job.path, job.kind) {
+            for name in pages.iter().take(3) {
+                if let Ok(bytes) = archive::read_page(&job.path, job.kind, name)
+                    && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
+                    && Library::write_bytes_atomically(&cover_path, "cover", &jpeg).is_ok()
+                {
+                    built += 1;
+                    break;
                 }
             }
         }
-        built
     }
+    built
+}
 
+impl Library {
     /// Assign or clear a series for several books. Names are trimmed and matching existing
     /// names are reused case-insensitively so groups do not split over capitalization.
     pub fn set_series(&mut self, ids: &[String], series: Option<String>) {
@@ -1597,6 +1685,15 @@ where
     report
 }
 
+struct DirChild {
+    path: PathBuf,
+    name: String,
+    is_file: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    has_images: Option<bool>,
+}
+
 fn collect(
     path: &Path,
     depth: usize,
@@ -1606,17 +1703,40 @@ fn collect(
     errors: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) {
+    collect_inner(
+        path, depth, explicit, group, None, None, None, false, out, errors, cancel,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inner(
+    path: &Path,
+    depth: usize,
+    explicit: bool,
+    group: Option<String>,
+    known_is_file: Option<bool>,
+    known_is_dir: Option<bool>,
+    known_has_images: Option<bool>,
+    already_canonical: bool,
+    out: &mut Vec<Candidate>,
+    errors: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+) {
     if is_cancelled(cancel) {
         return;
     }
-    let path = match path.canonicalize() {
-        Ok(p) => p,
-        Err(err) => {
-            if is_cancelled(cancel) {
+    let path = if already_canonical {
+        path.to_path_buf()
+    } else {
+        match path.canonicalize() {
+            Ok(p) => p,
+            Err(err) => {
+                if is_cancelled(cancel) {
+                    return;
+                }
+                errors.push(format!("{}: {err}", display_name(path)));
                 return;
             }
-            errors.push(format!("{}: {err}", display_name(path)));
-            return;
         }
     };
 
@@ -1624,7 +1744,8 @@ fn collect(
         return;
     }
 
-    if path.is_file() {
+    let is_file = known_is_file.unwrap_or_else(|| path.is_file());
+    if is_file {
         let name = display_name(&path);
         if archive::is_archive_name(&name) {
             out.push(Candidate::Archive(path, group));
@@ -1633,15 +1754,41 @@ fn collect(
                 "{name}: unsupported file type (CBZ/CBR/ZIP/RAR archives and image folders only)"
             ));
         }
-    } else if path.is_dir() {
+        return;
+    }
+
+    let is_dir = known_is_dir.unwrap_or_else(|| path.is_dir());
+    if is_dir {
         if is_cancelled(cancel) {
             return;
         }
-        if archive::folder_has_images(&path) {
+        let has_images = known_has_images.unwrap_or_else(|| archive::folder_has_images(&path));
+        if has_images {
             out.push(Candidate::Folder(path, group));
         } else if depth < MAX_SCAN_DEPTH {
-            let mut children: Vec<PathBuf> = match fs::read_dir(&path) {
-                Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
+            let mut children: Vec<DirChild> = match fs::read_dir(&path) {
+                Ok(entries) => entries
+                    .flatten()
+                    .map(|e| {
+                        let child_path = e.path();
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        let (is_file, is_dir, is_symlink) = match e.file_type() {
+                            Ok(ft) if ft.is_symlink() => {
+                                (child_path.is_file(), child_path.is_dir(), true)
+                            }
+                            Ok(ft) => (ft.is_file(), ft.is_dir(), false),
+                            Err(_) => (child_path.is_file(), child_path.is_dir(), true),
+                        };
+                        DirChild {
+                            path: child_path,
+                            name,
+                            is_file,
+                            is_dir,
+                            is_symlink,
+                            has_images: None,
+                        }
+                    })
+                    .collect(),
                 Err(err) => {
                     if is_cancelled(cancel) {
                         return;
@@ -1653,26 +1800,33 @@ fn collect(
             if is_cancelled(cancel) {
                 return;
             }
-            children.sort_by(|a, b| natural_cmp(&display_name(a), &display_name(b)));
+            children.sort_by(|a, b| natural_cmp(&a.name, &b.name));
 
             let effective_group = if let Some(g) = group {
                 Some(g)
             } else {
-                let has_direct_volumes = children.iter().any(|child| {
-                    if child.is_file() {
-                        archive::is_archive_name(&display_name(child))
-                    } else if child.is_dir() {
-                        archive::folder_has_images(child)
-                    } else {
-                        false
+                let mut has_direct_volumes = false;
+                for child in &mut children {
+                    if child.is_file {
+                        if archive::is_archive_name(&child.name) {
+                            has_direct_volumes = true;
+                            break;
+                        }
+                    } else if child.is_dir {
+                        let imgs = archive::folder_has_images(&child.path);
+                        child.has_images = Some(imgs);
+                        if imgs {
+                            has_direct_volumes = true;
+                            break;
+                        }
                     }
-                });
+                }
 
                 if has_direct_volumes {
                     Some(display_name(&path))
                 } else if explicit && depth == 0 {
-                    let sub_dirs: Vec<&PathBuf> = children.iter().filter(|c| c.is_dir()).collect();
-                    if sub_dirs.len() == 1 {
+                    let sub_dir_count = children.iter().filter(|c| c.is_dir).count();
+                    if sub_dir_count == 1 {
                         Some(display_name(&path))
                     } else {
                         None
@@ -1686,14 +1840,18 @@ fn collect(
                 if is_cancelled(cancel) {
                     return;
                 }
-                if display_name(&child).starts_with('.') {
+                if child.name.starts_with('.') {
                     continue;
                 }
-                collect(
-                    &child,
+                collect_inner(
+                    &child.path,
                     depth + 1,
                     false,
                     effective_group.clone(),
+                    Some(child.is_file),
+                    Some(child.is_dir),
+                    child.has_images,
+                    !child.is_symlink,
                     out,
                     errors,
                     cancel,
@@ -1743,22 +1901,20 @@ fn build_book(
             let medium_path = dirs
                 .cover_dir(ThumbnailSize::Medium)
                 .join(format!("{id}.jpg"));
-            let _ = fs::write(&medium_path, &jpeg);
-            let legacy_path = dirs.covers_dir().join(format!("{id}.jpg"));
-            if fs::hard_link(&medium_path, &legacy_path).is_err() {
-                let _ = fs::write(&legacy_path, &jpeg);
+            if Library::write_bytes_atomically(&medium_path, "cover", &jpeg).is_err() {
+                continue;
             }
             let small_path = dirs
                 .cover_dir(ThumbnailSize::Small)
                 .join(format!("{id}.jpg"));
             if fs::hard_link(&medium_path, &small_path).is_err() {
-                let _ = fs::write(&small_path, &jpeg);
+                let _ = Library::write_bytes_atomically(&small_path, "cover", &jpeg);
             }
             let large_path = dirs
                 .cover_dir(ThumbnailSize::Large)
                 .join(format!("{id}.jpg"));
             if fs::hard_link(&medium_path, &large_path).is_err() {
-                let _ = fs::write(&large_path, &jpeg);
+                let _ = Library::write_bytes_atomically(&large_path, "cover", &jpeg);
             }
             cover_written = true;
             break;
@@ -1776,7 +1932,7 @@ fn build_book(
 
     Ok(Book {
         id,
-        title: title_for(path),
+        title: title_for(path, kind),
         series: group,
         path: path.to_path_buf(),
         kind,
@@ -1803,8 +1959,8 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn title_for(path: &Path) -> String {
-    let raw = if path.is_dir() {
+fn title_for(path: &Path, kind: SourceKind) -> String {
+    let raw = if matches!(kind, SourceKind::Folder) {
         display_name(path)
     } else {
         path.file_stem()
@@ -3324,6 +3480,224 @@ mod tests {
 
         assert_eq!(fs::read(&backup_path).unwrap(), corrupt);
         assert_eq!(Library::load_metadata(&dirs).unwrap().books().len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_metadata_with_outcome_handles_schema_versions_and_malformed_json() {
+        let tmp = temp_dir("schema-compat");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let lib_file = dirs.library_file();
+
+        // 1. Current schema
+        let mut current = Library::default();
+        let archive = tmp.join("current.cbz");
+        write_cbz(&archive, &["01.png"]);
+        let book = build_book(&archive, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(current.add(book));
+        current.save(&dirs).unwrap();
+        assert!(matches!(
+            Library::load_metadata_with_outcome(&dirs),
+            LibraryLoadOutcome::Loaded(_)
+        ));
+
+        // 2. Older supported schema (v1)
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "books": [],
+            "settings": {}
+        });
+        fs::write(&lib_file, serde_json::to_string(&v1_json).unwrap()).unwrap();
+        match Library::load_metadata_with_outcome(&dirs) {
+            LibraryLoadOutcome::Loaded(lib) => assert_eq!(lib.version, LIBRARY_VERSION),
+            other => panic!("expected Loaded for v1 schema, got {other:?}"),
+        }
+
+        // 3. Future schema with unchanged field shapes
+        let future_same = serde_json::json!({
+            "version": LIBRARY_VERSION + 1,
+            "books": [],
+            "settings": {}
+        });
+        let future_same_raw = serde_json::to_string(&future_same).unwrap();
+        fs::write(&lib_file, &future_same_raw).unwrap();
+        assert!(matches!(
+            Library::load_metadata_with_outcome(&dirs),
+            LibraryLoadOutcome::UnsupportedVersion { found, supported }
+                if found == LIBRARY_VERSION + 1 && supported == LIBRARY_VERSION
+        ));
+        assert_eq!(fs::read_to_string(&lib_file).unwrap(), future_same_raw);
+
+        // 4. Future schema with changed field types (would fail Library deserialization)
+        let future_changed = serde_json::json!({
+            "version": LIBRARY_VERSION + 10,
+            "books": { "unexpected_map_layout": true },
+            "settings": { "unknown_nested": [1, 2, 3] }
+        });
+        let future_changed_raw = serde_json::to_string(&future_changed).unwrap();
+        fs::write(&lib_file, &future_changed_raw).unwrap();
+        assert!(matches!(
+            Library::load_metadata_with_outcome(&dirs),
+            LibraryLoadOutcome::UnsupportedVersion { found, supported }
+                if found == LIBRARY_VERSION + 10 && supported == LIBRARY_VERSION
+        ));
+        // Must never be renamed to .corrupt
+        assert_eq!(fs::read_to_string(&lib_file).unwrap(), future_changed_raw);
+
+        // Unverified save must refuse to overwrite future schema with changed fields
+        let unverified = Library::default();
+        let err = unverified.save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("newer-schema library.json"));
+        assert_eq!(fs::read_to_string(&lib_file).unwrap(), future_changed_raw);
+
+        // 5. Malformed JSON is still classified as corrupt and backed up
+        let malformed = b"{not valid json";
+        fs::write(&lib_file, malformed).unwrap();
+        assert!(matches!(
+            Library::load_metadata_with_outcome(&dirs),
+            LibraryLoadOutcome::CorruptedRecovered { .. }
+        ));
+        assert!(!lib_file.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cover_generation_writes_atomically_without_leaving_temp_files() {
+        let tmp = temp_dir("atomic-covers");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive = tmp.join("book.cbz");
+        write_cbz(&archive, &["01.png"]);
+
+        let book = build_book(&archive, SourceKind::Archive, None, &dirs, None).unwrap();
+        for size in [
+            ThumbnailSize::Small,
+            ThumbnailSize::Medium,
+            ThumbnailSize::Large,
+        ] {
+            let cover = dirs.cover_dir(size).join(format!("{}.jpg", book.id));
+            assert!(cover.exists(), "cover missing for {size:?}");
+            // Verify no leftover temp files in cover dir
+            let has_tmp = fs::read_dir(dirs.cover_dir(size))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            assert!(!has_tmp, "leftover temp file in {size:?} cover dir");
+        }
+
+        // Remove Large cover and regenerate via ensure_covers_for_jobs
+        let large_dir = dirs.cover_dir(ThumbnailSize::Large);
+        let large_cover = large_dir.join(format!("{}.jpg", book.id));
+        fs::remove_file(&large_cover).unwrap();
+        let jobs = vec![CoverJob {
+            id: book.id.clone(),
+            path: book.path.clone(),
+            kind: book.kind,
+        }];
+        assert_eq!(
+            ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Large),
+            1
+        );
+        assert!(large_cover.exists());
+        let has_tmp = fs::read_dir(large_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::remove_file(&large_cover).unwrap();
+            fs::set_permissions(large_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::write(large_dir.join("probe"), b"x").is_err() {
+                assert_eq!(
+                    ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Large),
+                    0
+                );
+                assert!(!large_cover.exists());
+                let has_tmp = fs::read_dir(large_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+                assert!(!has_tmp);
+            }
+            fs::set_permissions(large_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn library_id_index_stays_consistent_across_mutations_and_reload() {
+        let tmp = temp_dir("id-index-consistency");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+
+        let mut lib = Library::default();
+        let mut books = Vec::new();
+        for i in 0..5 {
+            let archive = tmp.join(format!("book_{i}.cbz"));
+            write_cbz(&archive, &["01.png"]);
+            let book = build_book(&archive, SourceKind::Archive, None, &dirs, None).unwrap();
+            books.push(book.id.clone());
+            assert!(lib.add(book));
+        }
+
+        // Duplicate add is O(1) rejected
+        let dup_archive = tmp.join("book_2.cbz");
+        let dup = build_book(&dup_archive, SourceKind::Archive, None, &dirs, None).unwrap();
+        assert!(!lib.add(dup));
+
+        // Remove middle book and verify indices shift cleanly
+        lib.remove(&books[1], &dirs);
+        assert!(lib.get(&books[1]).is_none());
+        assert!(lib.get_mut(&books[1]).is_none());
+        for id in [&books[0], &books[2], &books[3], &books[4]] {
+            assert_eq!(lib.get(id).unwrap().id, *id);
+        }
+
+        // update_progress & get_mut work on shifted indices
+        lib.update_progress(&books[4], 3, true, Some(999));
+        assert_eq!(lib.get(&books[4]).unwrap().current_page, 3);
+        lib.get_mut(&books[3]).unwrap().series = Some("Series A".into());
+        assert_eq!(
+            lib.get(&books[3]).unwrap().series.as_deref(),
+            Some("Series A")
+        );
+
+        // Save and reload rebuilds index
+        lib.save(&dirs).unwrap();
+        let reloaded = Library::load_metadata(&dirs).unwrap();
+        for id in [&books[0], &books[2], &books[3], &books[4]] {
+            assert_eq!(reloaded.get(id).unwrap().id, *id);
+        }
+
+        lib.clear_all_data();
+        assert!(lib.get(&books[0]).is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_covers_for_jobs_cancellable_stops_when_cancelled() {
+        let tmp = temp_dir("cover-cancel");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let archive = tmp.join("book.cbz");
+        write_cbz(&archive, &["01.png"]);
+        let jobs = vec![CoverJob {
+            id: "cancelled-job".into(),
+            path: archive,
+            kind: SourceKind::Archive,
+        }];
+        let cancel = AtomicBool::new(true);
+        let built =
+            ensure_covers_for_jobs_cancellable(&jobs, &dirs, ThumbnailSize::Large, Some(&cancel));
+        assert_eq!(built, 0);
+        assert!(
+            !dirs
+                .cover_dir(ThumbnailSize::Large)
+                .join("cancelled-job.jpg")
+                .exists()
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

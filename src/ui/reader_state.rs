@@ -122,6 +122,25 @@ pub struct Reader {
     pub back_page: Option<usize>,
     pub show_info: bool,
     pub show_help: bool,
+    pub last_sync_key: Option<ReaderSyncKey>,
+}
+
+/// Snapshot key for skipping redundant `sync_reader` eviction/prefetch planning on idle frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderSyncKey {
+    pub page: usize,
+    pub keep_start: usize,
+    pub keep_end: usize,
+    pub vp_width_bits: u32,
+    pub vp_height_bits: u32,
+    pub vp_scale_bits: u32,
+    pub zoom_bits: u32,
+    pub layout_version: u64,
+    pub fit: FitMode,
+    pub continuous: bool,
+    pub images_len: usize,
+    pub pending_len: usize,
+    pub failed_len: usize,
 }
 
 impl Reader {
@@ -188,6 +207,7 @@ impl Reader {
             back_page: None,
             show_info: false,
             show_help: false,
+            last_sync_key: None,
         };
         reader.rebuild_spread_plan();
         reader
@@ -580,7 +600,13 @@ impl Reader {
                 );
                 let max =
                     layout::spread_max_offset(left_display, right_display, layout::SPREAD_GAP, vp);
-                if let Some(arrive) = self.arrive.take() {
+                let both_ready = (left_orig.is_some() || self.failed.contains_key(&left_idx))
+                    && (right_orig.is_some() || self.failed.contains_key(&right_idx));
+                if both_ready {
+                    if let Some(arrive) = self.arrive.take() {
+                        self.set_scroll(layout::arrival_offset(arrive, max));
+                    }
+                } else if let Some(arrive) = self.arrive {
                     self.set_scroll(layout::arrival_offset(arrive, max));
                 }
                 self.off = layout::clamp_offset(self.off, spread_size, vp);
@@ -754,7 +780,17 @@ impl Reader {
 
         let resized = vp.width != self.transition_viewport.width
             || vp.height != self.transition_viewport.height;
-        if self.transition.is_some() && (resized || self.failed.contains_key(&self.page)) {
+        let active_failed = if self.is_double_page_active() {
+            let vis = self.active_visual_spread();
+            match (vis.left_page, vis.right_page) {
+                (Some(l), Some(r)) => self.failed.contains_key(&l) || self.failed.contains_key(&r),
+                (Some(p), None) | (None, Some(p)) => self.failed.contains_key(&p),
+                (None, None) => self.failed.contains_key(&self.page),
+            }
+        } else {
+            self.failed.contains_key(&self.page)
+        };
+        if self.transition.is_some() && (resized || active_failed) {
             self.cancel_transition();
         }
         if !self.animate {
@@ -1109,5 +1145,136 @@ mod tests {
             reader.off.0 > 0.0,
             "horizontal kinetic scroll must use current vp.width (1200*2 - 1200 = 1200), not stale self.viewport.width (400*2 - 1200 <= 0)"
         );
+    }
+
+    fn make_test_book(id: &str, pages: usize) -> Book {
+        Book {
+            id: id.into(),
+            title: "Test Book".into(),
+            series: None,
+            path: PathBuf::from("/nonexistent/test.cbz"),
+            kind: SourceKind::Archive,
+            page_count: pages,
+            current_page: 0,
+            opened: true,
+            added_at: 1,
+            last_read: None,
+            marks: BTreeMap::new(),
+            spread_overrides: BTreeMap::new(),
+            page_dimensions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_advance_animations_cancels_on_primary_or_secondary_spread_failure() {
+        let vp = Viewport {
+            width: 1000.0,
+            height: 800.0,
+            scale: 1.0,
+        };
+
+        // Single-page primary failure cancels transition.
+        let book_single = make_test_book("single-fail", 2);
+        let single_settings = Settings {
+            page_layout: PageLayout::Single,
+            ..Default::default()
+        };
+        let mut r_single = Reader::new(&book_single, &single_settings);
+        r_single.pages = Some(Arc::new(vec!["01.png".into(), "02.png".into()]));
+        r_single.orig_sizes = vec![Some((800, 1200)), Some((800, 1200))];
+        r_single.page = 1;
+        r_single.transition = Some(motion::PageTransition::starting(1.0));
+        r_single.transition_viewport = vp;
+        assert!(r_single.transition.is_some());
+        r_single.failed.insert(1, "decode error".into());
+        r_single.advance_animations(0.016, &vp);
+        assert!(r_single.transition.is_none());
+
+        // Double-page secondary failure cancels transition even when primary succeeded.
+        let book_double = make_test_book("double-fail", 3);
+        let double_settings = Settings {
+            page_layout: PageLayout::Double,
+            first_page_is_cover: true,
+            ..Default::default()
+        };
+        let mut r_double = Reader::new(&book_double, &double_settings);
+        r_double.viewport = vp;
+        r_double.pages = Some(Arc::new(vec![
+            "01.png".into(),
+            "02.png".into(),
+            "03.png".into(),
+        ]));
+        r_double.orig_sizes = vec![Some((800, 1200)), Some((800, 1200)), Some((800, 1200))];
+        r_double.rebuild_spread_plan();
+        r_double.page = 1; // spread pairs pages 1 & 2
+        r_double.transition = Some(motion::PageTransition::starting(1.0));
+        r_double.transition_viewport = vp;
+        assert!(r_double.transition.is_some());
+        r_double.failed.insert(2, "secondary decode error".into());
+        r_double.advance_animations(0.016, &vp);
+        assert!(
+            r_double.transition.is_none(),
+            "transition must cancel when secondary spread page fails"
+        );
+    }
+
+    #[test]
+    fn test_settle_preserves_arrive_until_both_spread_dimensions_known_in_ltr_and_rtl() {
+        let vp = Viewport {
+            width: 1000.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        for dir in [ReadingDirection::LeftToRight, ReadingDirection::RightToLeft] {
+            let book = make_test_book("spread-arrive", 3);
+            let settings = Settings {
+                page_layout: PageLayout::Double,
+                reading_direction: dir,
+                first_page_is_cover: true,
+                fit: FitMode::Width,
+                ..Default::default()
+            };
+            let mut reader = Reader::new(&book, &settings);
+            reader.viewport = vp;
+            reader.pages = Some(Arc::new(vec![
+                "01.png".into(),
+                "02.png".into(),
+                "03.png".into(),
+            ]));
+            reader.orig_sizes = vec![Some((800, 1200)), None, None];
+            reader.rebuild_spread_plan();
+            reader.page = 1; // spread (1, 2)
+            reader.arrive = Some(Arrive::End);
+
+            // Both dimensions missing -> returns None and preserves Arrive::End
+            assert!(reader.settle(&vp).is_none());
+            assert_eq!(reader.arrive, Some(Arrive::End));
+
+            // Only one dimension known -> settles provisionally, preserves Arrive::End
+            reader.orig_sizes[1] = Some((800, 1200));
+            assert!(reader.settle(&vp).is_some());
+            assert_eq!(
+                reader.arrive,
+                Some(Arrive::End),
+                "arrive must not be consumed before secondary spread dimension arrives ({dir:?})"
+            );
+
+            // Second dimension arrives (taller page!) -> applies Arrive::End with true spread height and consumes arrive
+            reader.orig_sizes[2] = Some((800, 2400));
+            let spread_size = reader.settle(&vp).unwrap();
+            assert!(reader.arrive.is_none());
+            let expected_max_y = (spread_size.1 - vp.height).max(0.0);
+            assert!(
+                (reader.off.1 - expected_max_y).abs() < 1.0,
+                "Arrive::End must scroll to bottom of taller spread ({dir:?}): off.1={}, expected={expected_max_y}",
+                reader.off.1
+            );
+
+            // Subsequent settle with Arrive::Start also works once consumed
+            reader.arrive = Some(Arrive::Start);
+            assert!(reader.settle(&vp).is_some());
+            assert!(reader.arrive.is_none());
+            assert_eq!(reader.off.1, 0.0);
+        }
     }
 }

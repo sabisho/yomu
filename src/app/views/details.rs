@@ -93,8 +93,8 @@ impl Yomu {
                 let book_id = book.id.clone();
                 move |_, menu, _window, cx| {
                     let yomu_menu = yomu.clone();
-                    yomu.update(cx, |this, _cx| {
-                        this.build_book_context_menu(&book_id, menu, yomu_menu)
+                    yomu.update(cx, |this, cx| {
+                        this.build_book_context_menu(&book_id, menu, yomu_menu, cx)
                     })
                 }
             },

@@ -29,14 +29,35 @@ pub enum SourceKind {
     Folder,
 }
 
+fn normalize_entry_path(entry_fn: &Path) -> std::borrow::Cow<'_, str> {
+    if let Some(s) = entry_fn.to_str() {
+        if s.contains('\\') {
+            std::borrow::Cow::Owned(s.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(s)
+        }
+    } else {
+        let name_str = entry_fn.to_string_lossy();
+        if name_str.contains('\\') {
+            std::borrow::Cow::Owned(name_str.replace('\\', "/"))
+        } else {
+            name_str
+        }
+    }
+}
+
+fn has_ascii_extension(name: &str, extensions: &[&str]) -> bool {
+    let name_bytes = name.as_bytes();
+    extensions.iter().any(|ext| {
+        let ext_bytes = ext.as_bytes();
+        name_bytes.len() >= ext_bytes.len()
+            && name_bytes[name_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    })
+}
+
 pub fn is_image_name(name: &str) -> bool {
     const EXTENSIONS: [&str; 6] = [".jpg", ".jpeg", ".jfif", ".png", ".webp", ".gif"];
-    EXTENSIONS.iter().any(|ext| {
-        if name.len() < ext.len() {
-            return false;
-        }
-        name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-    })
+    has_ascii_extension(name, &EXTENSIONS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +67,11 @@ pub enum ArchiveFormat {
 }
 
 pub fn detect_archive_format(path: &Path) -> ArchiveFormat {
+    if let Ok(pool) = ARCHIVE_POOL.lock()
+        && pool.iter().any(|c| c.path == path)
+    {
+        return ArchiveFormat::Zip;
+    }
     if let Ok(mut file) = File::open(path) {
         let mut magic = [0u8; 7];
         let n = file.read(&mut magic).unwrap_or(0);
@@ -60,12 +86,11 @@ pub fn detect_archive_format(path: &Path) -> ArchiveFormat {
             return ArchiveFormat::Rar;
         }
     }
-    let lower = path.to_string_lossy();
-    if lower.ends_with(".cbr")
-        || lower.ends_with(".CBR")
-        || lower.ends_with(".rar")
-        || lower.ends_with(".RAR")
-    {
+    let is_rar_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cbr") || ext.eq_ignore_ascii_case("rar"));
+    if is_rar_ext {
         ArchiveFormat::Rar
     } else {
         ArchiveFormat::Zip
@@ -74,12 +99,7 @@ pub fn detect_archive_format(path: &Path) -> ArchiveFormat {
 
 pub fn is_archive_name(name: &str) -> bool {
     const EXTENSIONS: [&str; 4] = [".cbz", ".zip", ".cbr", ".rar"];
-    EXTENSIONS.iter().any(|ext| {
-        if name.len() < ext.len() {
-            return false;
-        }
-        name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
-    })
+    has_ascii_extension(name, &EXTENSIONS)
 }
 
 /// Reject path traversal, absolute paths, null bytes, Windows drive specifications, and hidden junk.
@@ -118,7 +138,13 @@ fn file_stamp(meta: &fs::Metadata) -> (u64, Option<std::time::SystemTime>) {
     (meta.len(), meta.modified().ok())
 }
 
-fn checkout_archive(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
+fn checkout_archive(
+    path: &Path,
+) -> Result<(
+    zip::ZipArchive<BufReader<File>>,
+    u64,
+    Option<std::time::SystemTime>,
+)> {
     let meta = fs::metadata(path).with_context(|| format!("opening {}", path.display()))?;
     let (len, modified) = file_stamp(&meta);
     if let Ok(mut pool) = ARCHIVE_POOL.lock()
@@ -126,35 +152,42 @@ fn checkout_archive(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
     {
         let cached = pool.swap_remove(idx);
         if cached.len == len && cached.modified == modified {
-            return Ok(cached.archive);
+            return Ok((cached.archive, len, modified));
         }
     }
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = BufReader::with_capacity(64 * 1024, file);
-    zip::ZipArchive::new(reader)
-        .with_context(|| format!("{} is not a valid zip/cbz", path.display()))
+    let archive = zip::ZipArchive::new(reader)
+        .with_context(|| format!("{} is not a valid zip/cbz", path.display()))?;
+    Ok((archive, len, modified))
 }
 
-fn checkin_archive(path: PathBuf, archive: zip::ZipArchive<BufReader<File>>) {
-    let Ok(meta) = fs::metadata(&path) else {
-        return;
-    };
-    let (len, modified) = file_stamp(&meta);
+fn checkin_archive(
+    path: PathBuf,
+    archive: zip::ZipArchive<BufReader<File>>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+) {
     if let Ok(mut pool) = ARCHIVE_POOL.lock() {
-        if pool.len() >= 8 {
-            pool.remove(0);
-        }
-        pool.push(CachedArchive {
+        let entry = CachedArchive {
             path,
             len,
             modified,
             archive,
-        });
+        };
+        if let Some(idx) = pool.iter().position(|c| c.path == entry.path) {
+            pool[idx] = entry;
+            return;
+        }
+        if pool.len() >= 8 {
+            pool.remove(0);
+        }
+        pool.push(entry);
     }
 }
 
 fn list_zip_pages(path: &Path) -> Result<Vec<String>> {
-    let archive = checkout_archive(path)?;
+    let (archive, len, modified) = checkout_archive(path)?;
     let pages: Vec<String> = archive
         .file_names()
         .filter_map(std::result::Result::ok)
@@ -163,7 +196,7 @@ fn list_zip_pages(path: &Path) -> Result<Vec<String>> {
         })
         .map(std::borrow::Cow::into_owned)
         .collect();
-    checkin_archive(path.to_path_buf(), archive);
+    checkin_archive(path.to_path_buf(), archive, len, modified);
     Ok(pages)
 }
 
@@ -227,7 +260,8 @@ pub fn list_pages(path: &Path, kind: SourceKind) -> Result<Vec<String>> {
 fn walk_folder(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
@@ -256,8 +290,19 @@ pub fn folder_has_images(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|entries| {
             entries.flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                !name.starts_with('.') && is_image_name(&name) && e.path().is_file()
+                let fname = e.file_name();
+                let name = fname.to_string_lossy();
+                !name.starts_with('.')
+                    && is_image_name(&name)
+                    && e.file_type()
+                        .map(|ft| {
+                            if ft.is_symlink() {
+                                e.path().is_file()
+                            } else {
+                                ft.is_file()
+                            }
+                        })
+                        .unwrap_or(false)
             })
         })
         .unwrap_or(false)
@@ -267,7 +312,7 @@ fn read_zip_page(path: &Path, name: &str) -> Result<Vec<u8>> {
     if !is_safe_archive_entry_name(name) {
         bail!("invalid or unsafe page name: {name}");
     }
-    let mut archive = checkout_archive(path)?;
+    let (mut archive, len, modified) = checkout_archive(path)?;
 
     let read_res = (|| -> Result<Vec<u8>> {
         let entry = archive
@@ -289,9 +334,7 @@ fn read_zip_page(path: &Path, name: &str) -> Result<Vec<u8>> {
         Ok(buf)
     })();
 
-    if read_res.is_ok() {
-        checkin_archive(path.to_path_buf(), archive);
-    }
+    checkin_archive(path.to_path_buf(), archive, len, modified);
     read_res
 }
 
@@ -410,26 +453,12 @@ fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>) {
                 }
             };
 
-            let entry_fn = &header.entry().filename;
-            let current_name: std::borrow::Cow<'_, str> = if let Some(s) = entry_fn.to_str() {
-                if s.contains('\\') {
-                    std::borrow::Cow::Owned(s.replace('\\', "/"))
-                } else {
-                    std::borrow::Cow::Borrowed(s)
-                }
-            } else {
-                let name_str = entry_fn.to_string_lossy();
-                if name_str.contains('\\') {
-                    std::borrow::Cow::Owned(name_str.replace('\\', "/"))
-                } else {
-                    name_str
-                }
-            };
+            let current_name = normalize_entry_path(&header.entry().filename);
 
             let entry_name_str = current_name.as_ref();
-            known_positions
-                .entry(entry_name_str.to_string())
-                .or_insert(current_physical_index);
+            if !known_positions.contains_key(entry_name_str) {
+                known_positions.insert(entry_name_str.to_string(), current_physical_index);
+            }
 
             let is_match = entry_name_str == normalized_target;
 
@@ -440,6 +469,9 @@ fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>) {
                         "page {name} is password-protected or encrypted in {}",
                         path.display()
                     )));
+                    if let Ok(next) = header.skip() {
+                        proc = Some(next);
+                    }
                     break;
                 }
                 if header.entry().unpacked_size > MAX_PAGE_BYTES {
@@ -601,24 +633,32 @@ fn read_rar_page(path: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 /// Raw (still encoded) bytes of one page, optionally reusing a worker-confined `RarSession`.
-fn resolve_safe_folder_entry(root: &Path, name: &str) -> Result<PathBuf> {
+fn resolve_safe_folder_entry_with_root(
+    root: &Path,
+    canon_root: &Path,
+    name: &str,
+) -> Result<PathBuf> {
     if !is_safe_archive_entry_name(name) {
         bail!("unsafe page entry name: {name}");
     }
     let full = root.join(name);
-    let canon_root = root
-        .canonicalize()
-        .with_context(|| format!("canonicalizing source folder {}", root.display()))?;
     let canon_full = full
         .canonicalize()
         .with_context(|| format!("resolving page entry {name} in {}", root.display()))?;
-    if !canon_full.starts_with(&canon_root) {
+    if !canon_full.starts_with(canon_root) {
         bail!(
             "page entry {name} resolves outside source folder {}",
             root.display()
         );
     }
     Ok(full)
+}
+
+fn resolve_safe_folder_entry(root: &Path, name: &str) -> Result<PathBuf> {
+    let canon_root = root
+        .canonicalize()
+        .with_context(|| format!("canonicalizing source folder {}", root.display()))?;
+    resolve_safe_folder_entry_with_root(root, &canon_root, name)
 }
 
 pub fn read_page_with_session(
@@ -630,6 +670,9 @@ pub fn read_page_with_session(
 ) -> Result<Vec<u8>> {
     match kind {
         SourceKind::Archive => {
+            if let Some(s) = session {
+                return s.read_page(name, cancel);
+            }
             let format = detect_archive_format(path);
             match format {
                 ArchiveFormat::Zip => match read_zip_page(path, name) {
@@ -637,22 +680,14 @@ pub fn read_page_with_session(
                     Err(err) => {
                         let msg = format!("{err:#}");
                         if msg.contains("not a valid zip") {
-                            if let Some(s) = session {
-                                s.read_page(name, cancel)
-                            } else {
-                                read_rar_page(path, name)
-                            }
+                            read_rar_page(path, name)
                         } else {
                             Err(err)
                         }
                     }
                 },
                 ArchiveFormat::Rar => {
-                    let res = if let Some(s) = session {
-                        s.read_page(name, cancel)
-                    } else {
-                        read_rar_page(path, name)
-                    };
+                    let res = read_rar_page(path, name);
                     match res {
                         Ok(data) => Ok(data),
                         Err(err) => {
@@ -720,7 +755,7 @@ pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Resul
                     if !is_safe_archive_entry_name(name) {
                         bail!("unsafe page entry name: {name}");
                     }
-                    let mut archive = checkout_archive(path)?;
+                    let (mut archive, len, modified) = checkout_archive(path)?;
                     let res = (|| -> Result<(u32, u32)> {
                         let entry = archive
                             .by_name(name)
@@ -729,9 +764,7 @@ pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Resul
                         entry.take(64 * 1024).read_to_end(&mut buf)?;
                         crate::imaging::probe_dimensions(&buf)
                     })();
-                    if res.is_ok() {
-                        checkin_archive(path.to_path_buf(), archive);
-                    }
+                    checkin_archive(path.to_path_buf(), archive, len, modified);
                     res
                 }
                 ArchiveFormat::Rar => {
@@ -756,14 +789,24 @@ pub fn probe_pages_dimensions(
     let mut results = Vec::with_capacity(pages.len());
     match kind {
         SourceKind::Folder => {
-            for &(ix, ref name) in pages {
-                if let Some(c) = cancel
-                    && c.load(Ordering::Relaxed)
-                {
-                    break;
-                }
-                if let Ok(dims) = probe_page_dimensions(path, kind, name) {
-                    results.push((ix, name.clone(), dims));
+            if let Ok(canon_root) = path.canonicalize() {
+                let mut buf = Vec::with_capacity(64 * 1024);
+                for &(ix, ref name) in pages {
+                    if let Some(c) = cancel
+                        && c.load(Ordering::Relaxed)
+                    {
+                        break;
+                    }
+                    if let Ok(full) = resolve_safe_folder_entry_with_root(path, &canon_root, name)
+                        && let Ok(file) = File::open(&full)
+                    {
+                        buf.clear();
+                        if file.take(64 * 1024).read_to_end(&mut buf).is_ok()
+                            && let Ok(dims) = crate::imaging::probe_dimensions(&buf)
+                        {
+                            results.push((ix, name.clone(), dims));
+                        }
+                    }
                 }
             }
         }
@@ -771,7 +814,8 @@ pub fn probe_pages_dimensions(
             let format = detect_archive_format(path);
             match format {
                 ArchiveFormat::Zip => {
-                    if let Ok(mut archive) = checkout_archive(path) {
+                    if let Ok((mut archive, len, modified)) = checkout_archive(path) {
+                        let mut buf = Vec::with_capacity(64 * 1024);
                         for &(ix, ref name) in pages {
                             if let Some(c) = cancel
                                 && c.load(Ordering::Relaxed)
@@ -782,7 +826,7 @@ pub fn probe_pages_dimensions(
                                 continue;
                             }
                             if let Ok(entry) = archive.by_name(name) {
-                                let mut buf = Vec::with_capacity(64 * 1024);
+                                buf.clear();
                                 if entry.take(64 * 1024).read_to_end(&mut buf).is_ok()
                                     && let Ok(dims) = crate::imaging::probe_dimensions(&buf)
                                 {
@@ -790,14 +834,14 @@ pub fn probe_pages_dimensions(
                                 }
                             }
                         }
-                        checkin_archive(path.to_path_buf(), archive);
+                        checkin_archive(path.to_path_buf(), archive, len, modified);
                     }
                 }
                 ArchiveFormat::Rar => {
                     if let Ok(archive) = unrar::Archive::new(path).open_for_processing() {
-                        let mut target_map: std::collections::HashMap<String, usize> = pages
+                        let mut target_map: std::collections::HashMap<&str, usize> = pages
                             .iter()
-                            .map(|&(ix, ref name)| (name.clone(), ix))
+                            .map(|&(ix, ref name)| (name.as_str(), ix))
                             .collect();
                         let mut proc = archive;
                         while !target_map.is_empty() {
@@ -810,43 +854,22 @@ pub fn probe_pages_dimensions(
                                 Ok(Some(h)) => h,
                                 _ => break,
                             };
-                            let entry_fn = &header.entry().filename;
-                            let current_name: std::borrow::Cow<'_, str> =
-                                if let Some(s) = entry_fn.to_str() {
-                                    if s.contains('\\') {
-                                        std::borrow::Cow::Owned(s.replace('\\', "/"))
-                                    } else {
-                                        std::borrow::Cow::Borrowed(s)
-                                    }
-                                } else {
-                                    let name_str = entry_fn.to_string_lossy();
-                                    if name_str.contains('\\') {
-                                        std::borrow::Cow::Owned(name_str.replace('\\', "/"))
-                                    } else {
-                                        name_str
-                                    }
-                                };
-                            let should_extract = if let Some((name_in_map, &ix)) =
-                                target_map.get_key_value(current_name.as_ref())
-                            {
-                                if header.entry().unpacked_size <= MAX_PAGE_BYTES
-                                    && !header.entry().is_encrypted()
-                                {
-                                    Some((name_in_map.clone(), ix))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
+                            let current_name = normalize_entry_path(&header.entry().filename);
+                            let matched_key = target_map
+                                .get_key_value(current_name.as_ref())
+                                .filter(|_| {
+                                    header.entry().unpacked_size <= MAX_PAGE_BYTES
+                                        && !header.entry().is_encrypted()
+                                })
+                                .map(|(&k, &ix)| (k, ix));
 
-                            if let Some((name, ix)) = should_extract {
+                            if let Some((name, ix)) = matched_key {
                                 match header.read_bounded(MAX_PAGE_BYTES as usize) {
                                     Ok((data, next)) => {
                                         if let Ok(dims) = crate::imaging::probe_dimensions(&data) {
-                                            results.push((ix, name.clone(), dims));
+                                            results.push((ix, name.to_string(), dims));
                                         }
-                                        target_map.remove(&name);
+                                        target_map.remove(name);
                                         proc = next;
                                     }
                                     Err(_) => break,
@@ -1355,6 +1378,38 @@ mod tests {
         assert!(is_archive_name("book.cbr"));
         assert!(is_archive_name("BOOK.RAR"));
         assert!(!is_archive_name("book.tar"));
+    }
+
+    #[test]
+    fn extension_checks_handle_unicode_and_short_names() {
+        // Empty and shorter-than-extension filenames
+        assert!(!is_image_name(""));
+        assert!(!is_image_name("a"));
+        assert!(!is_image_name(".jp"));
+        assert!(!is_archive_name(""));
+        assert!(!is_archive_name("z"));
+        assert!(!is_archive_name(".cb"));
+
+        // Multi-byte UTF-8 characters whose byte offsets would split a char boundary
+        assert!(!is_image_name("aあbc"));
+        assert!(!is_image_name("あ"));
+        assert!(!is_image_name("あいう"));
+        assert!(!is_archive_name("aあbc"));
+        assert!(!is_archive_name("巻"));
+
+        // Unicode immediately before extension and mixed-case extensions
+        assert!(is_image_name("あ.jpg"));
+        assert!(is_image_name("第1話_あ.JpEg"));
+        assert!(is_image_name("絵.PnG"));
+        assert!(is_image_name("表紙.WeBp"));
+        assert!(is_image_name("動.GiF"));
+        assert!(is_image_name("画.JfIf"));
+
+        assert!(is_archive_name("巻.cbz"));
+        assert!(is_archive_name("漫画_あ.CbZ"));
+        assert!(is_archive_name("巻.ZiP"));
+        assert!(is_archive_name("巻.CbR"));
+        assert!(is_archive_name("巻.RaR"));
     }
 
     #[test]

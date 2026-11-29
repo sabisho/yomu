@@ -296,6 +296,12 @@ pub fn render_main_toolbar(
                             let on_change_sort = on_change_sort.clone();
                             let current_by = props.sort_by;
                             let current_dir = props.sort_direction;
+                            let sort_label: gpui_kit::SharedString = format!(
+                                "Sort: {} ({})",
+                                current_by.label(),
+                                current_dir.label(current_by)
+                            )
+                            .into();
                             this.child(
                                 div().debug_selector(|| "toolbar-sort".into()).child(
                                     Button::new("toolbar-sort")
@@ -303,16 +309,8 @@ pub fn render_main_toolbar(
                                         .ghost()
                                         .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                         .rounded(ButtonRounded::Size(button_radius))
-                                        .tooltip(format!(
-                                            "Sort: {} ({})",
-                                            current_by.label(),
-                                            current_dir.label(current_by)
-                                        ))
-                                        .accessibility_label(format!(
-                                            "Sort: {} ({})",
-                                            current_by.label(),
-                                            current_dir.label(current_by)
-                                        ))
+                                        .tooltip(sort_label.clone())
+                                        .accessibility_label(sort_label)
                                         .dropdown_menu_with_anchor(
                                             Anchor::TopRight,
                                             move |mut menu, _, _| {

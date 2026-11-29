@@ -31,10 +31,10 @@ impl Yomu {
                         Some(Overlay::Confirm(dialog))
                             if matches!(dialog.action, crate::ui::overlays::ConfirmAction::ForceQuit)
                     );
-                    self.confirm_accept(window, cx);
                     if !is_force_quit {
                         window.close_dialog(cx);
                     }
+                    self.confirm_accept(window, cx);
                 }
                 "escape" | "n" | "q" => self.close_overlay_window(window, cx),
                 _ => {}
@@ -83,46 +83,44 @@ impl Yomu {
             return;
         }
         let is_library_view = matches!(self.active_view, crate::ui::sidebar::MainView::AllManga);
+        if !is_library_view {
+            self.search_active = false;
+            return;
+        }
         if matches!(token, "C-f" | "/" | "slash" | "C-k") {
-            if is_library_view {
-                self.activate_search(window, cx);
-            }
+            self.activate_search(window, cx);
             return;
         }
         if self.search_active {
-            if !is_library_view {
-                self.search_active = false;
-            } else {
-                match token {
-                    "escape" => {
-                        if self.search_query.is_empty() {
-                            self.deactivate_search(window, cx);
-                        } else {
-                            self.search_query.clear();
-                            if let Some(input) = &self.search_input {
-                                input.update(cx, |state, cx| {
-                                    state.set_value("", window, cx);
-                                });
-                            }
-                            cx.notify();
-                        }
-                    }
-                    "enter" => {
+            match token {
+                "escape" => {
+                    if self.search_query.is_empty() {
                         self.deactivate_search(window, cx);
+                    } else {
+                        self.search_query.clear();
+                        if let Some(input) = &self.search_input {
+                            input.update(cx, |state, cx| {
+                                state.set_value("", window, cx);
+                            });
+                        }
+                        cx.notify();
                     }
-                    _ => {}
                 }
-                return;
+                "enter" => {
+                    self.deactivate_search(window, cx);
+                }
+                _ => {}
             }
+            return;
         }
         match token {
             "C-a" => {
-                let order = self.current_view_order();
+                let order = self.current_view_order_shared();
                 self.selection.select_all(&order);
                 cx.notify();
             }
             "x" => {
-                let order = self.current_view_order();
+                let order = self.current_view_order_shared();
                 if let Some(first) = order.first() {
                     self.selection.toggle(first);
                     cx.notify();
@@ -216,10 +214,10 @@ impl Yomu {
                     cx.notify();
                 }
                 "space" => {
-                    self.turn_by(true, 1, Arrive::Start, cx);
+                    self.scroll(Dir::Down, Amount::Page, 1, vp, cx);
                 }
                 "S-space" => {
-                    self.turn_by(false, 1, Arrive::Start, cx);
+                    self.scroll(Dir::Up, Amount::Page, 1, vp, cx);
                 }
                 "right" => {
                     self.scroll(Dir::Right, Amount::Line, 1, vp, cx);

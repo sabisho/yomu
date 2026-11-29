@@ -20,8 +20,9 @@ use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Pixels, Window, div
 use crate::app::state::Yomu;
 use crate::ui;
 use crate::ui::library_view::{
-    BookCardProps, LibraryItem, directory_groups, render_book_card, render_book_list_row,
-    render_folder_card, render_folder_list_row, sort_groups,
+    BookCardProps, CachedBookMeta, CachedFolderMeta, LibraryItem, directory_groups,
+    render_book_card, render_book_list_row, render_folder_card, render_folder_list_row,
+    sort_groups,
 };
 use crate::ui::theme::UiColors;
 use yomu::library::Book;
@@ -36,62 +37,51 @@ impl Yomu {
         colors: UiColors,
         yomu: &Entity<Self>,
     ) -> AnyElement {
-        let book_id: Arc<str> = Arc::from(book.id.as_str());
         let thumb_size = self.library.settings().thumbnail_size;
         let cover_path = self.dirs.cover_for_size(&book.id, thumb_size);
-        let is_selected = self.selection.contains(&book.id);
-        let border_px = self.border_px();
-
-        let yomu_click = yomu.clone();
-        let id_click = Arc::clone(&book_id);
-        let on_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let ctrl = event.modifiers().control || event.modifiers().platform;
-            let shift = event.modifiers().shift;
-            yomu_click.update(cx, |this, cx| {
-                if this.select_click(&id_click, ctrl, shift, cx) {
-                    return;
-                }
-                this.open_book(&id_click, window, cx);
-            });
-        };
-
-        let yomu_menu = yomu.clone();
-        let id_menu = Arc::clone(&book_id);
-        let context_menu =
-            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
-                let id = Arc::clone(&id_menu);
-                let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, _cx| {
-                    this.build_book_context_menu(&id, menu, yomu)
-                })
-            };
-
-        render_book_card(
-            BookCardProps {
-                book,
-                cover_path,
-                card_w,
-                cover_h,
-                radius,
-                border_px,
-                is_selected,
-                colors,
-            },
-            on_click,
-            context_menu,
+        let id_arc: Arc<str> = Arc::from(book.id.as_str());
+        self.render_book_card_inner(
+            book, id_arc, cover_path, card_w, cover_h, radius, colors, None, yomu,
         )
     }
 
-    pub(crate) fn render_book_list_row(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_book_card_cached(
         &self,
         book: &Book,
+        meta: &CachedBookMeta,
+        card_w: f32,
+        cover_h: f32,
         radius: Pixels,
         colors: UiColors,
         yomu: &Entity<Self>,
     ) -> AnyElement {
-        let book_id: Arc<str> = Arc::from(book.id.as_str());
-        let thumb_size = self.library.settings().thumbnail_size;
-        let cover_path = self.dirs.cover_for_size(&book.id, thumb_size);
+        self.render_book_card_inner(
+            book,
+            Arc::clone(&meta.id_arc),
+            meta.cover_path.clone(),
+            card_w,
+            cover_h,
+            radius,
+            colors,
+            Some(meta),
+            yomu,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_book_card_inner(
+        &self,
+        book: &Book,
+        book_id: Arc<str>,
+        cover_path: PathBuf,
+        card_w: f32,
+        cover_h: f32,
+        radius: Pixels,
+        colors: UiColors,
+        meta: Option<&CachedBookMeta>,
+        yomu: &Entity<Self>,
+    ) -> AnyElement {
         let is_selected = self.selection.contains(&book.id);
         let border_px = self.border_px();
 
@@ -114,8 +104,69 @@ impl Yomu {
             move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let id = Arc::clone(&id_menu);
                 let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, _cx| {
-                    this.build_book_context_menu(&id, menu, yomu)
+                yomu_menu.update(cx, |this, cx| {
+                    this.build_book_context_menu(&id, menu, yomu, cx)
+                })
+            };
+
+        render_book_card(
+            BookCardProps {
+                book,
+                cover_path,
+                card_w,
+                cover_h,
+                radius,
+                border_px,
+                is_selected,
+                colors,
+                meta,
+            },
+            on_click,
+            context_menu,
+        )
+    }
+
+    pub(crate) fn render_book_list_row(
+        &self,
+        book: &Book,
+        meta: Option<&CachedBookMeta>,
+        radius: Pixels,
+        colors: UiColors,
+        yomu: &Entity<Self>,
+    ) -> AnyElement {
+        let thumb_size = self.library.settings().thumbnail_size;
+        let (book_id, cover_path) = if let Some(m) = meta {
+            (Arc::clone(&m.id_arc), m.cover_path.clone())
+        } else {
+            (
+                Arc::from(book.id.as_str()),
+                self.dirs.cover_for_size(&book.id, thumb_size),
+            )
+        };
+        let is_selected = self.selection.contains(&book.id);
+        let border_px = self.border_px();
+
+        let yomu_click = yomu.clone();
+        let id_click = Arc::clone(&book_id);
+        let on_click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let ctrl = event.modifiers().control || event.modifiers().platform;
+            let shift = event.modifiers().shift;
+            yomu_click.update(cx, |this, cx| {
+                if this.select_click(&id_click, ctrl, shift, cx) {
+                    return;
+                }
+                this.open_book(&id_click, window, cx);
+            });
+        };
+
+        let yomu_menu = yomu.clone();
+        let id_menu = book_id;
+        let context_menu =
+            move |menu: PopupMenu, _window: &mut Window, cx: &mut Context<PopupMenu>| {
+                let id = Arc::clone(&id_menu);
+                let yomu = yomu_menu.clone();
+                yomu_menu.update(cx, |this, cx| {
+                    this.build_book_context_menu(&id, menu, yomu, cx)
                 })
             };
 
@@ -127,6 +178,7 @@ impl Yomu {
             border_px,
             is_selected,
             colors,
+            meta,
             on_click,
             context_menu,
         )
@@ -144,10 +196,14 @@ impl Yomu {
         border_px: f32,
         selection_state: ui::library_view::GroupSelectionState,
         member_ids: Arc<[String]>,
+        meta: Option<&CachedFolderMeta>,
         yomu: &Entity<Self>,
     ) -> AnyElement {
-        let key_arc: Arc<str> = Arc::from(group_key);
-        let name_arc: Arc<str> = Arc::from(group_name);
+        let (key_arc, name_arc) = if let Some(m) = meta {
+            (Arc::clone(&m.key_arc), Arc::clone(&m.name_arc))
+        } else {
+            (Arc::from(group_key), Arc::from(group_name))
+        };
 
         let yomu_click = yomu.clone();
         let key_click = Arc::clone(&key_arc);
@@ -172,8 +228,8 @@ impl Yomu {
                 let key = Arc::clone(&key_menu);
                 let name = Arc::clone(&name_menu);
                 let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, _cx| {
-                    this.build_group_context_menu(&key, &name, menu, yomu)
+                yomu_menu.update(cx, |this, cx| {
+                    this.build_group_context_menu(&key, &name, menu, yomu, cx)
                 })
             };
 
@@ -187,6 +243,7 @@ impl Yomu {
             border_px,
             selection_state,
             colors,
+            meta,
             on_click,
             context_menu,
         )
@@ -205,11 +262,15 @@ impl Yomu {
         selection_state: ui::library_view::GroupSelectionState,
         member_ids: Arc<[String]>,
         colors: UiColors,
+        meta: Option<&CachedFolderMeta>,
         yomu: &Entity<Self>,
     ) -> AnyElement {
         let border_px = self.border_px();
-        let key_arc: Arc<str> = Arc::from(group_key);
-        let name_arc: Arc<str> = Arc::from(group_name);
+        let (key_arc, name_arc) = if let Some(m) = meta {
+            (Arc::clone(&m.key_arc), Arc::clone(&m.name_arc))
+        } else {
+            (Arc::from(group_key), Arc::from(group_name))
+        };
 
         let yomu_click = yomu.clone();
         let key_click = Arc::clone(&key_arc);
@@ -234,8 +295,8 @@ impl Yomu {
                 let key = Arc::clone(&key_menu);
                 let name = Arc::clone(&name_menu);
                 let yomu = yomu_menu.clone();
-                yomu_menu.update(cx, |this, _cx| {
-                    this.build_group_context_menu(&key, &name, menu, yomu)
+                yomu_menu.update(cx, |this, cx| {
+                    this.build_group_context_menu(&key, &name, menu, yomu, cx)
                 })
             };
 
@@ -250,6 +311,7 @@ impl Yomu {
             border_px,
             selection_state,
             colors,
+            meta,
             on_click,
             context_menu,
         )
@@ -397,14 +459,7 @@ impl Yomu {
         let group_series = self.library.settings().group_series;
         let open_group_str = self.open_group.as_deref();
         let save_seq = 0;
-        let progress_seq = if matches!(
-            sort_by,
-            yomu::library::SortBy::LastRead | yomu::library::SortBy::Progress
-        ) {
-            self.progress_seq
-        } else {
-            0
-        };
+        let progress_seq = self.progress_seq;
         let books_len = self.library.books().len();
 
         let mut cache = self.library_row_cache.borrow_mut();
@@ -419,6 +474,7 @@ impl Yomu {
             group_series,
             open_group_str,
             is_grid,
+            thumb_size,
             cols,
             card_w,
             cover_h,
@@ -427,20 +483,15 @@ impl Yomu {
         );
 
         if !is_cached {
-            let has_query = !query.is_empty();
-            let matches_query = |b: &Book| {
-                if !has_query {
-                    return true;
-                }
-                yomu::search::matches(&b.title, &b.path, b.series.as_deref(), query)
-            };
+            let pq = yomu::search::PreparedQuery::new(query);
+            let matches_query = |b: &Book| pq.matches(&b.title, &b.path, b.series.as_deref());
 
             let sorted_books = self.get_sorted_books();
 
             let books: Vec<&Book> = if group_series && let Some(open_key) = open_group_str {
                 let mut group_books = Vec::new();
                 let mut group_exists = false;
-                for book in sorted_books {
+                for &book in &sorted_books {
                     if ui::library_view::book_belongs_to_group(book, open_key) {
                         group_exists = true;
                         if matches_query(book) {
@@ -451,7 +502,7 @@ impl Yomu {
                 if group_exists {
                     group_books
                 } else {
-                    self.get_sorted_books()
+                    sorted_books
                         .into_iter()
                         .filter(|book| matches_query(book))
                         .collect()
@@ -475,6 +526,7 @@ impl Yomu {
                     group_series,
                     open_group: self.open_group.clone(),
                     view_mode_grid: is_grid,
+                    thumb_size,
                     cols,
                     card_w,
                     cover_h,
@@ -512,12 +564,15 @@ impl Yomu {
                         .map(|b| b.id.clone())
                         .collect::<Vec<_>>()
                         .into();
+                    let cover_path = self.dirs.cover_for_size(&first.id, thumb_size);
+                    let meta = CachedFolderMeta::new(&group.key, &group.name, count, cover_path);
                     items.push(LibraryItem::Folder {
                         key: group.key.clone(),
                         name: group.name.clone(),
                         count,
                         cover_id: first.id.clone(),
                         member_ids,
+                        meta,
                     });
                 }
 
@@ -526,17 +581,23 @@ impl Yomu {
                     .filter(|b| !grouped_ids.contains(b.id.as_str()))
                 {
                     let index = id_to_index.get(book.id.as_str()).copied().unwrap_or(0);
+                    let cover_path = self.dirs.cover_for_size(&book.id, thumb_size);
+                    let meta = CachedBookMeta::from_book(book, cover_path);
                     items.push(LibraryItem::Book {
                         id: book.id.clone(),
                         index,
+                        meta,
                     });
                 }
             } else {
                 for book in &books {
                     let index = id_to_index.get(book.id.as_str()).copied().unwrap_or(0);
+                    let cover_path = self.dirs.cover_for_size(&book.id, thumb_size);
+                    let meta = CachedBookMeta::from_book(book, cover_path);
                     items.push(LibraryItem::Book {
                         id: book.id.clone(),
                         index,
+                        meta,
                     });
                 }
             }
@@ -561,6 +622,7 @@ impl Yomu {
                 group_series,
                 open_group: self.open_group.clone(),
                 view_mode_grid: is_grid,
+                thumb_size,
                 cols,
                 card_w,
                 cover_h,
@@ -619,10 +681,10 @@ impl Yomu {
                                     key,
                                     name,
                                     count,
-                                    cover_id,
+                                    cover_id: _,
                                     member_ids,
+                                    meta,
                                 } => {
-                                    let cover_path = this.dirs.cover_for_size(cover_id, thumb_size);
                                     let selection_state =
                                         ui::library_view::compute_group_selection_state(
                                             member_ids.iter().map(String::as_str),
@@ -632,17 +694,18 @@ impl Yomu {
                                         key,
                                         name,
                                         *count,
-                                        cover_path,
+                                        meta.cover_path.clone(),
                                         card_w,
                                         cover_h,
                                         radius,
                                         selection_state,
                                         Arc::clone(member_ids),
                                         colors,
+                                        Some(meta),
                                         &yomu,
                                     )
                                 }
-                                LibraryItem::Book { id, index } => {
+                                LibraryItem::Book { id, index, meta } => {
                                     let book = this
                                         .library
                                         .books()
@@ -650,8 +713,8 @@ impl Yomu {
                                         .filter(|b| b.id == *id)
                                         .or_else(|| this.library.get(id));
                                     if let Some(book) = book {
-                                        this.render_book_card(
-                                            book, card_w, cover_h, radius, colors, &yomu,
+                                        this.render_book_card_cached(
+                                            book, meta, card_w, cover_h, radius, colors, &yomu,
                                         )
                                     } else {
                                         div().into_any_element()
@@ -671,10 +734,10 @@ impl Yomu {
                                     key,
                                     name,
                                     count,
-                                    cover_id,
+                                    cover_id: _,
                                     member_ids,
+                                    meta,
                                 } => {
-                                    let cover_path = this.dirs.cover_for_size(cover_id, thumb_size);
                                     let selection_state =
                                         ui::library_view::compute_group_selection_state(
                                             member_ids.iter().map(String::as_str),
@@ -684,16 +747,17 @@ impl Yomu {
                                         key,
                                         name,
                                         *count,
-                                        cover_path,
+                                        meta.cover_path.clone(),
                                         radius,
                                         colors,
                                         border_px,
                                         selection_state,
                                         Arc::clone(member_ids),
+                                        Some(meta),
                                         &yomu,
                                     )
                                 }
-                                LibraryItem::Book { id, index } => {
+                                LibraryItem::Book { id, index, meta } => {
                                     let book = this
                                         .library
                                         .books()
@@ -701,7 +765,13 @@ impl Yomu {
                                         .filter(|b| b.id == *id)
                                         .or_else(|| this.library.get(id));
                                     if let Some(book) = book {
-                                        this.render_book_list_row(book, radius, colors, &yomu)
+                                        this.render_book_list_row(
+                                            book,
+                                            Some(meta),
+                                            radius,
+                                            colors,
+                                            &yomu,
+                                        )
                                     } else {
                                         div().into_any_element()
                                     }

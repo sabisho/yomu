@@ -28,11 +28,12 @@ pub fn desktop_entry_content() -> &'static str {
     include_str!("../../packaging/yomu.desktop")
 }
 
-/// Decodes and scales the embedded logo for window icon display.
+const ICON_128_PNG: &[u8] = include_bytes!("../../assets/icons/128x128.png");
+
+/// Decodes the embedded 128x128 logo for window icon display.
 pub fn app_icon() -> Option<Arc<image::RgbaImage>> {
-    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
-    let resized = image::imageops::resize(&img, 128, 128, image::imageops::FilterType::Lanczos3);
-    Some(Arc::new(resized))
+    let img = image::load_from_memory(ICON_128_PNG).ok()?.to_rgba8();
+    Some(Arc::new(img))
 }
 
 static APP_LOGO_RENDER_IMAGE: OnceLock<Arc<RenderImage>> = OnceLock::new();

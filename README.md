@@ -328,14 +328,15 @@ reproduces the numbers.
 
 `$XDG_DATA_HOME/yomu/` (usually `~/.local/share/yomu/`), or `$YOMU_DATA_DIR` if set:
 
-- `library.json` holds the books and reading progress
+- `library.json` holds library metadata and settings
+- `progress.json` holds reading progress
 - `covers/` holds generated cover thumbnails
 
 Importing never copies or modifies your comic files.
 
 ## Dependencies
 
-The UI uses GPUI Kit 0.8.0, which brings its matching GPUI snapshot and requires Rust 1.92 or newer. A local copy
+The UI uses GPUI Kit 0.11.0, which brings its matching GPUI snapshot and requires Rust 1.92 or newer. A local copy
 of `vendor/gpui-component` is maintained as a Cargo compatibility patch.
 
 ## Development

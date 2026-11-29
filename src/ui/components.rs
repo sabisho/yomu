@@ -242,13 +242,23 @@ pub fn pill(row: Div, text: impl Into<SharedString>, _colors: UiColors, radius: 
 pub fn stat_badge(
     count: usize,
     active: bool,
+    colors: UiColors,
+    radius: Pixels,
+) -> impl IntoElement {
+    stat_badge_label(count.to_string(), active, colors, radius)
+}
+
+/// Subtle count badge accepting a pre-formatted `SharedString` label.
+pub fn stat_badge_label(
+    label: impl Into<SharedString>,
+    active: bool,
     _colors: UiColors,
     _radius: Pixels,
 ) -> impl IntoElement {
     if active {
-        Tag::primary().small().child(count.to_string())
+        Tag::primary().small().child(label.into())
     } else {
-        Tag::secondary().small().child(count.to_string())
+        Tag::secondary().small().child(label.into())
     }
 }
 

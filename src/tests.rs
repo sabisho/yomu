@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
-use ui::overlays::ConfirmDialog;
+use ui::overlays::{ConfirmAction, ConfirmDialog};
 use ui::reader::Page;
 use yomu::archive::SourceKind;
 use yomu::imaging;
@@ -10765,4 +10765,371 @@ fn phase8_settings_keyboard_tab_navigation_and_more_button_accessibility(cx: &mu
         main_focused,
         "closing Settings with Esc must restore main focus"
     );
+}
+
+#[gpui_kit::test]
+fn test_phase2_continuous_loading_empty_and_non_vim_space_and_reset_settings(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt;
+
+    let fx = fixture("phase2reader");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Continuous loading & empty states
+    view.update(cx, |this, cx| {
+        this.library.settings_mut().vim_mode = false;
+        this.library.settings_mut().continuous = true;
+        this.library.settings_mut().fit = FitMode::Width;
+        let book = this.library.books()[0].clone();
+        let mut r = ui::reader_state::Reader::new(&book, this.library.settings());
+        r.pages = None;
+        r.total = 0;
+        this.reader = Some(r);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(
+        cx.update(|window, _| window.try_find("reader-back-btn").is_some()),
+        "continuous mode must render reader UI when pages are not yet listed"
+    );
+
+    view.update(cx, |this, cx| {
+        if let Some(r) = this.reader.as_mut() {
+            r.pages = Some(Arc::new(Vec::new()));
+            r.total = 0;
+        }
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(
+        cx.update(|window, _| window.try_find("reader-back-btn").is_some()),
+        "continuous mode must render reader UI when archive has zero pages"
+    );
+
+    // 2. Non-Vim Space scrolls first before turning page when page is taller than viewport
+    view.update_in(cx, |this, window, cx| {
+        this.library.settings_mut().continuous = false;
+        this.library.settings_mut().fit = FitMode::Width;
+        this.open_book(&fx.ids[0], window, cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |this, cx| {
+        if let Some(r) = this.reader.as_mut() {
+            r.orig_sizes = vec![
+                Some((1000, 4000)),
+                Some((1000, 4000)),
+                Some((1000, 4000)),
+                Some((1000, 4000)),
+                Some((1000, 4000)),
+            ];
+            r.zoom = 2.0;
+            r.off = (0.0, 0.0);
+            r.scroll_target = (0.0, 0.0);
+        }
+        cx.notify();
+    });
+    cx.simulate_keystrokes("space");
+    let (page_after_space, target_y_after_space) = view.read_with(cx, |this, _| {
+        let r = this.reader.as_ref().unwrap();
+        (r.page, r.scroll_target.1)
+    });
+    assert_eq!(
+        page_after_space, 0,
+        "Space on a tall page must scroll down first rather than immediately turning page"
+    );
+    assert!(
+        target_y_after_space > 0.0,
+        "Space must advance vertical scroll target"
+    );
+
+    // 3. reset_settings syncs layout/direction/cover/spread_ratio on open reader
+    view.update(cx, |this, cx| {
+        this.set_page_layout(PageLayout::Double, cx);
+        this.set_reading_direction(ReadingDirection::RightToLeft, cx);
+        this.set_first_page_is_cover(false, cx);
+        this.set_spread_ratio_threshold(2.2, cx);
+        this.reset_settings(cx);
+    });
+    let defaults = Settings::default();
+    view.read_with(cx, |this, _| {
+        let r = this.reader.as_ref().unwrap();
+        assert_eq!(r.page_layout, defaults.page_layout);
+        assert_eq!(r.reading_direction, defaults.reading_direction);
+        assert_eq!(r.first_page_is_cover, defaults.first_page_is_cover);
+        assert!((r.spread_ratio_threshold - defaults.spread_ratio_threshold).abs() < 1e-4);
+        assert_eq!(this.view_mode_grid, defaults.view_mode_grid);
+    });
+
+    // 4. Layout setters respect is_quitting guard
+    view.update(cx, |this, cx| {
+        this.is_quitting = true;
+        this.set_page_layout(PageLayout::Double, cx);
+        this.set_reading_direction(ReadingDirection::LeftToRight, cx);
+        this.set_first_page_is_cover(false, cx);
+        this.set_spread_ratio_threshold(2.5, cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.library.settings().page_layout, defaults.page_layout);
+        assert_eq!(
+            this.library.settings().reading_direction,
+            defaults.reading_direction
+        );
+        assert_eq!(
+            this.library.settings().first_page_is_cover,
+            defaults.first_page_is_cover
+        );
+        assert!(
+            (this.library.settings().spread_ratio_threshold - defaults.spread_ratio_threshold)
+                .abs()
+                < 1e-4
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_phase3_autosave_debounce_max_delay_and_library_only_mutations(cx: &mut TestAppContext) {
+    let fx = fixture("phase3_autosave");
+    let (view, cx) = launch(&fx, cx);
+
+    // Ensure initial library.json exists and progress is clean
+    view.update(cx, |this, cx| {
+        this.save_library(cx);
+    });
+    cx.run_until_parked();
+    let initial_prog_seq = view.read_with(cx, |this, _| this.progress.mutation_seq());
+
+    // 1. Library-only mutation must not harvest/dirty progress
+    view.update(cx, |this, cx| {
+        this.library.settings_mut().opacity = 0.75;
+        this.save_library(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |this, _| this.progress.mutation_seq()),
+        initial_prog_seq,
+        "library-only save must not bump progress mutation_seq"
+    );
+
+    // 2. True debounce: a second debounced call within 500ms invalidates the first timer
+    view.update(cx, |this, cx| {
+        this.progress.set(&fx.ids[0], 1, true, Some(100));
+        this.save_progress_debounced(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(300));
+    view.update(cx, |this, cx| {
+        this.progress.set(&fx.ids[0], 2, true, Some(101));
+        this.save_progress_debounced(cx);
+    });
+    // At t=600ms (past the first 500ms timer, but only 300ms after the second), must NOT have flushed
+    cx.executor().advance_clock(Duration::from_millis(300));
+    assert!(
+        view.read_with(cx, |this, _| this.progress_save_pending),
+        "stale first debounce timer must not flush newer pending batch"
+    );
+    // Advance past second timer (t=850ms) -> flushes
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |this, _| this.progress_save_pending));
+    assert_eq!(
+        yomu::progress::ProgressStore::load(&fx.dirs)
+            .unwrap()
+            .get(&fx.ids[0])
+            .unwrap()
+            .current_page,
+        2
+    );
+
+    // 3. Immediate save invalidates earlier debounced timer before a new debounced call
+    view.update(cx, |this, cx| {
+        this.progress.set(&fx.ids[0], 3, true, Some(102));
+        this.save_progress_debounced(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(100));
+    view.update(cx, |this, cx| {
+        this.progress.set(&fx.ids[0], 4, true, Some(103));
+        this.save_progress(cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    view.update(cx, |this, cx| {
+        this.progress.set(&fx.ids[0], 5, true, Some(104));
+        this.save_progress_debounced(cx);
+    });
+    // At t=550ms from initial debounced call (only 250ms from the new debounced call), stale timer must not flush
+    cx.executor().advance_clock(Duration::from_millis(250));
+    assert!(
+        view.read_with(cx, |this, _| this.progress_save_pending),
+        "stale timer from before immediate save must not flush new debounced batch"
+    );
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |this, _| this.progress_save_pending));
+
+    // 4. AUTOSAVE_MAX_DELAY is reachable under continuous updates every 400ms
+    view.update(cx, |this, cx| {
+        this.progress_save_pending_since =
+            Some(std::time::Instant::now() - Duration::from_millis(2100));
+        this.progress.set(&fx.ids[0], 6, true, Some(105));
+        this.save_progress_debounced(cx);
+    });
+    assert!(
+        !view.read_with(cx, |this, _| this.progress_save_pending),
+        "exceeding AUTOSAVE_MAX_DELAY must flush immediately"
+    );
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn test_phase3_modal_precedence_shortcuts_clear_all_and_quit_preservation(cx: &mut TestAppContext) {
+    let fx = fixture("phase3_modal");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Shortcuts outside AllManga (e.g. ContinueReading) must not select or delete books
+    view.update(cx, |this, cx| {
+        this.navigate_to(ui::sidebar::MainView::ContinueReading, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a x delete");
+    view.read_with(cx, |this, _| {
+        assert!(this.selection.is_empty());
+        assert!(this.overlay.is_none());
+    });
+
+    // 2. Modal precedence: OpenSettings, ToggleSidebar, ToggleFullscreen blocked while Confirm is open
+    view.update_in(cx, |this, window, cx| {
+        this.open_confirm_alert(
+            ui::overlays::ConfirmDialog {
+                title: "Confirm?".into(),
+                message: "Test".into(),
+                confirm_label: "OK",
+                action: ui::overlays::ConfirmAction::ResetSettings,
+            },
+            window,
+            cx,
+        );
+    });
+    let sidebar_before = view.read_with(cx, |this, _| this.sidebar_collapsed);
+    cx.simulate_keystrokes("ctrl-, ctrl-b");
+    assert_eq!(overlay_kind(&view, cx), "confirm");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.sidebar_collapsed),
+        sidebar_before
+    );
+
+    // 3. confirm_accept when no Settings dialog is underneath must NOT trap overlay in Settings
+    cx.simulate_keystrokes("enter");
+    assert_eq!(overlay_kind(&view, cx), "none");
+
+    // 4. clear_all_data resets navigation history, active_view, search, and view_mode_grid
+    view.update(cx, |this, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(fx.ids[0].clone()), cx);
+        this.search_query = "naruto".into();
+        this.search_active = true;
+        this.view_mode_grid = false;
+        this.clear_all_data(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.active_view, ui::sidebar::MainView::AllManga);
+        assert_eq!(this.nav_history.len(), 1);
+        assert_eq!(this.nav_history_idx, 0);
+        assert!(this.search_query.is_empty());
+        assert!(!this.search_active);
+        assert_eq!(this.view_mode_grid, Settings::default().view_mode_grid);
+    });
+
+    // 5. Concurrent import attempt shows toast instead of silently dropping
+    view.update(cx, |this, cx| {
+        this.importing = true;
+        this.import_paths(vec![fx.files[0].clone()], cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.toast.as_ref().map(|s| s.as_ref()),
+            Some("An import is already in progress")
+        );
+    });
+
+    // 6. Failed quit preserves open reader state
+    let fx_quit = fixture("phase3_quit");
+    let (view_q, cx_q) = launch(&fx_quit, cx);
+    view_q.update_in(cx_q, |this, window, cx| {
+        this.open_book(&fx_quit.ids[0], window, cx);
+        // Toggle sidebar must be ignored while reading
+        let before = this.sidebar_collapsed;
+        this.toggle_sidebar(cx);
+        assert_eq!(this.sidebar_collapsed, before);
+        // Make progress_seq dirty and remove parent dir / replace progress.json with a directory to force save error
+        this.progress.set(&fx_quit.ids[0], 2, true, Some(999));
+        this.progress_seq += 1;
+        let _ = fs::remove_file(fx_quit.dirs.progress_file());
+        let _ = fs::create_dir_all(fx_quit.dirs.progress_file());
+        this.request_quit(cx);
+    });
+    cx_q.run_until_parked();
+    view_q.read_with(cx_q, |this, _| {
+        assert!(!this.is_quitting);
+        assert!(
+            this.reader.is_some(),
+            "failed quit must preserve open reader state"
+        );
+        assert!(matches!(
+            this.overlay,
+            Some(ui::overlays::Overlay::Confirm(ref d))
+                if matches!(d.action, ui::overlays::ConfirmAction::ForceQuit)
+        ));
+    });
+    let _ = fs::remove_dir_all(fx_quit.dirs.progress_file());
+}
+
+#[gpui_kit::test]
+fn test_phase5_remove_open_book_thumbnail_cancel_and_reader_cycle_stability(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture("phase5_lifetime");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Removing an actively open book closes reader and resets Details view if active
+    view.update_in(cx, |this, window, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(fx.ids[0].clone()), cx);
+        this.open_book(&fx.ids[0], window, cx);
+        assert!(this.reader.is_some());
+        this.remove_book(&fx.ids[0], cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.reader.is_none(),
+            "removing the currently open book must clean up its reader"
+        );
+        assert!(this.selected_book_id.is_none());
+        assert_eq!(this.active_view, ui::sidebar::MainView::AllManga);
+    });
+
+    // 2. Rapid set_thumbnail_size cancels the previous cover generation token
+    let first_token = view.update(cx, |this, cx| {
+        this.set_thumbnail_size(yomu::library::ThumbnailSize::Small, cx);
+        let t1 = this.cover_gen_cancel.clone().unwrap();
+        assert!(!t1.load(Ordering::Relaxed));
+        this.set_thumbnail_size(yomu::library::ThumbnailSize::Large, cx);
+        t1
+    });
+    assert!(
+        first_token.load(Ordering::Relaxed),
+        "superseding set_thumbnail_size must cancel previous cover generation task"
+    );
+    cx.run_until_parked();
+
+    // 3. Repeated open/close reader cycles across remaining books leave no leaked reader/garbage
+    for cycle in 0..10 {
+        let id = fx.ids[1 + (cycle % 2)].clone();
+        view.update_in(cx, |this, window, cx| {
+            this.open_book(&id, window, cx);
+            assert!(this.reader.is_some());
+            this.close_book(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.reader.is_none());
+            assert!(this.garbage.is_empty());
+        });
+    }
 }

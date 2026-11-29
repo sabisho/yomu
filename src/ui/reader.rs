@@ -107,7 +107,7 @@ impl WheelParams {
 
 pub struct ReaderSyncOutcome {
     pub animating: bool,
-    pub progress_changed: Option<(String, usize)>,
+    pub progress_changed: bool,
 }
 
 /// Scrollbar handle synchronizing GPUI vertical scrollbar dragging with continuous reader scroll offset.
@@ -157,6 +157,23 @@ pub fn page_layer(
         .h(px(display.1))
         .object_fit(ObjectFit::Fill)
         .into_any_element()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContinuousCanvasState {
+    Loading,
+    Empty,
+    Pages,
+}
+
+fn continuous_canvas_state(reader: &Reader) -> ContinuousCanvasState {
+    if reader.pages.is_none() {
+        ContinuousCanvasState::Loading
+    } else if reader.total == 0 {
+        ContinuousCanvasState::Empty
+    } else {
+        ContinuousCanvasState::Pages
+    }
 }
 
 fn reader_loading(colors: UiColors) -> AnyElement {
@@ -627,37 +644,48 @@ pub fn render_reader(
             props.colors,
         ));
     } else if reader.continuous {
-        let width = vp.width * reader.zoom;
-        let left = (vp.width - width) / 2.0 - reader.off.0;
-        let visible_top = reader.off.1;
-        let visible_bottom = visible_top + vp.height;
-        let (first, last) = reader.continuous_visible_range(visible_top, visible_bottom, &vp);
-        let cache = reader.ensure_continuous_cache(&vp);
-        if reader.total > 0 && !cache.tops.is_empty() {
-            for ix in first..=last {
-                let top = cache.tops[ix];
-                let height = cache.heights[ix];
-                let overlap = if reader.webcomics && ix + 1 < reader.total {
-                    1.0
-                } else {
-                    0.0
-                };
-                if let Some(page) = reader.images.get(&ix) {
-                    content.push(page_layer(
-                        &page.image,
-                        left,
-                        top - reader.off.1,
-                        (width, height + overlap),
-                    ));
-                } else if let Some(error) = reader.failed.get(&ix) {
-                    content.push(reader_page_error(
-                        format!("Couldn't decode page {}: {error}", ix + 1),
-                        left,
-                        top - reader.off.1,
-                        width,
-                        height + overlap,
-                        props.colors,
-                    ));
+        match continuous_canvas_state(reader) {
+            ContinuousCanvasState::Loading => {
+                content.push(reader_loading(props.colors));
+            }
+            ContinuousCanvasState::Empty => {
+                content.push(reader_error("No pages found in archive", props.colors));
+            }
+            ContinuousCanvasState::Pages => {
+                let width = vp.width * reader.zoom;
+                let left = (vp.width - width) / 2.0 - reader.off.0;
+                let visible_top = reader.off.1;
+                let visible_bottom = visible_top + vp.height;
+                let (first, last) =
+                    reader.continuous_visible_range(visible_top, visible_bottom, &vp);
+                let cache = reader.ensure_continuous_cache(&vp);
+                if reader.total > 0 && !cache.tops.is_empty() {
+                    for ix in first..=last {
+                        let top = cache.tops[ix];
+                        let height = cache.heights[ix];
+                        let overlap = if reader.webcomics && ix + 1 < reader.total {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        if let Some(page) = reader.images.get(&ix) {
+                            content.push(page_layer(
+                                &page.image,
+                                left,
+                                top - reader.off.1,
+                                (width, height + overlap),
+                            ));
+                        } else if let Some(error) = reader.failed.get(&ix) {
+                            content.push(reader_page_error(
+                                format!("Couldn't decode page {}: {error}", ix + 1),
+                                left,
+                                top - reader.off.1,
+                                width,
+                                height + overlap,
+                                props.colors,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -778,9 +806,8 @@ pub fn render_reader(
         pill(
             div().absolute().bottom_4().left_0().right_0(),
             format!(
-                "{} / {}  ·  {}  ·  {}%  ·  {}",
-                reader.page + 1,
-                reader.total,
+                "{}  ·  {}  ·  {}%  ·  {}",
+                reader.current_page_str(),
                 reader.fit.label(),
                 (reader.zoom * 100.0).round() as i32,
                 if reader.webcomics {
@@ -907,3 +934,55 @@ pub fn render_reader(
 }
 
 pub use super::reader_state::Reader;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use yomu::archive::SourceKind;
+    use yomu::library::{Book, Settings};
+
+    #[test]
+    fn continuous_canvas_state_distinguishes_loading_empty_and_pages() {
+        let book = Book {
+            id: "cont-test".into(),
+            title: "Continuous Test".into(),
+            series: None,
+            path: PathBuf::from("/nonexistent/cont.cbz"),
+            kind: SourceKind::Archive,
+            page_count: 0,
+            current_page: 0,
+            opened: true,
+            added_at: 1,
+            last_read: None,
+            marks: BTreeMap::new(),
+            spread_overrides: BTreeMap::new(),
+            page_dimensions: Default::default(),
+        };
+        let settings = Settings {
+            continuous: true,
+            ..Default::default()
+        };
+        let mut reader = Reader::new(&book, &settings);
+        assert_eq!(
+            continuous_canvas_state(&reader),
+            ContinuousCanvasState::Loading
+        );
+
+        reader.pages = Some(Arc::new(Vec::new()));
+        reader.total = 0;
+        assert_eq!(
+            continuous_canvas_state(&reader),
+            ContinuousCanvasState::Empty
+        );
+
+        reader.pages = Some(Arc::new(vec!["01.png".into()]));
+        reader.total = 1;
+        assert_eq!(
+            continuous_canvas_state(&reader),
+            ContinuousCanvasState::Pages
+        );
+    }
+}

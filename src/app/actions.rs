@@ -3,6 +3,7 @@
 //! Menu, dialog, confirmation, and book action orchestration.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,6 @@ use yomu::library::Book;
 use yomu::menu::{self, BookAction, Entry};
 
 use crate::app::state::Yomu;
-use crate::ui::library_view::directory_groups;
 use crate::ui::overlays::{ConfirmAction, ConfirmDialog, Overlay, PropertiesDialog, SeriesDialog};
 
 impl Yomu {
@@ -27,6 +27,7 @@ impl Yomu {
         id: &str,
         mut menu: PopupMenu,
         yomu: Entity<Self>,
+        cx: &mut Context<Self>,
     ) -> PopupMenu {
         if self.is_quitting {
             return menu;
@@ -36,21 +37,28 @@ impl Yomu {
         {
             self.last_context_menu_book = Some(id.to_string());
         }
-        let selected_ids = self.selected_ids();
-        let (entries, target_ids) =
-            if selected_ids.contains(&id.to_string()) && selected_ids.len() > 1 {
-                (menu::selection_menu(selected_ids.len()), selected_ids)
+        let (entries, target_ids): (Vec<Entry>, Arc<[String]>) =
+            if self.selection.contains(id) && self.selection.len() > 1 {
+                let selected_ids = self.selected_ids();
+                (
+                    menu::selection_menu(selected_ids.len()),
+                    Arc::from(selected_ids),
+                )
             } else {
-                self.selection.clear();
+                if !self.selection.is_empty() {
+                    self.selection.clear();
+                    cx.notify();
+                }
                 let Some(book) = self.library.get(id) else {
                     return menu;
                 };
                 (
                     menu::book_menu(book, book.path.exists()),
-                    vec![id.to_string()],
+                    Arc::from([id.to_string()]),
                 )
             };
 
+        let book_id: Arc<str> = Arc::from(id);
         menu = menu.min_w(px(200.));
         for entry in entries {
             match entry {
@@ -70,8 +78,8 @@ impl Yomu {
                         BookAction::ClearSelection => IconName::X,
                     };
                     let action = item.action;
-                    let book_id = id.to_string();
-                    let target_ids = target_ids.clone();
+                    let book_id = Arc::clone(&book_id);
+                    let target_ids = Arc::clone(&target_ids);
                     let yomu = yomu.clone();
                     menu = menu.item(
                         PopupMenuItem::new(item.label)
@@ -95,16 +103,22 @@ impl Yomu {
         group_name: &str,
         mut menu: PopupMenu,
         yomu: Entity<Self>,
+        cx: &mut Context<Self>,
     ) -> PopupMenu {
         if self.is_quitting {
             return menu;
         }
-        self.selection.clear();
-        let book_ids: Vec<String> = directory_groups(self.library.books())
-            .into_iter()
-            .find(|g| g.key == group_key)
-            .map(|g| g.books.iter().map(|b| b.id.clone()).collect())
-            .unwrap_or_default();
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            cx.notify();
+        }
+        let book_ids: Vec<String> = self
+            .library
+            .books()
+            .iter()
+            .filter(|b| crate::ui::library_view::book_belongs_to_group(b, group_key))
+            .map(|b| b.id.clone())
+            .collect();
 
         let entries = menu::group_menu(group_name, book_ids.len());
         menu = menu.min_w(px(200.));
@@ -399,12 +413,15 @@ impl Yomu {
             }
             _ => {}
         }
-        let Some(book) = self.library.get(id).cloned() else {
-            self.dismiss();
-            cx.notify();
-            return;
+        let confirmation = {
+            let Some(book) = self.library.get(id) else {
+                self.dismiss();
+                cx.notify();
+                return;
+            };
+            menu::confirmation(action, book)
         };
-        if let Some(confirmation) = menu::confirmation(action, &book) {
+        if let Some(confirmation) = confirmation {
             let confirm_dialog = ConfirmDialog {
                 title: confirmation.title.into(),
                 message: confirmation.message.into(),
@@ -493,12 +510,13 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
-        let Some(book) = self.library.get(id).cloned() else {
-            return;
+        let (title, rows): (SharedString, Vec<(String, String)>) = {
+            let Some(book) = self.library.get(id) else {
+                return;
+            };
+            (book.title.clone().into(), menu::properties(book))
         };
         self.dismiss();
-        let title: SharedString = book.title.clone().into();
-        let rows = menu::properties(&book);
         self.overlay = Some(Overlay::Properties(PropertiesDialog {
             title: title.clone(),
             rows: rows.clone(),
@@ -590,13 +608,9 @@ impl Yomu {
                 })
                 .on_cancel(move |_event, window, cx| {
                     yomu_cancel.update(cx, |this, cx| {
-                        let back_to_settings = was_in_settings
-                            && matches!(
-                                action_cancel,
-                                ConfirmAction::ResetSettings
-                                    | ConfirmAction::ClearThumbnailCache
-                                    | ConfirmAction::ClearAllData
-                            );
+                        let back_to_settings =
+                            was_in_settings && action_cancel.returns_to_settings();
+                        this.confirm_return_to_settings = false;
                         this.dismiss();
                         if back_to_settings {
                             this.overlay = Some(Overlay::Settings);
@@ -619,6 +633,7 @@ impl Yomu {
             return;
         }
         let was_in_settings = matches!(self.overlay, Some(Overlay::Settings));
+        self.confirm_return_to_settings = was_in_settings && dialog.action.returns_to_settings();
         self.overlay = Some(Overlay::Confirm(dialog.clone()));
         cx.notify();
         let entity = cx.entity().clone();
@@ -630,6 +645,7 @@ impl Yomu {
             return;
         }
         let was_in_settings = matches!(self.overlay, Some(Overlay::Settings));
+        self.confirm_return_to_settings = was_in_settings && dialog.action.returns_to_settings();
         self.overlay = Some(Overlay::Confirm(dialog.clone()));
         cx.notify();
         let entity = cx.entity().clone();
@@ -646,12 +662,9 @@ impl Yomu {
             return;
         }
         self.overlay_closed_at = Some(Instant::now());
-        let back_to_settings = matches!(
-            dialog.action,
-            ConfirmAction::ResetSettings
-                | ConfirmAction::ClearThumbnailCache
-                | ConfirmAction::ClearAllData
-        ) && window.has_active_dialog(cx);
+        let back_to_settings =
+            self.confirm_return_to_settings && dialog.action.returns_to_settings();
+        self.confirm_return_to_settings = false;
         match dialog.action {
             ConfirmAction::Book(action, id) => self.perform_book_action(action, &id, window, cx),
             ConfirmAction::RemoveBooks(ids) => self.remove_books(&ids, cx),
@@ -675,6 +688,24 @@ impl Yomu {
     /// Removes books from `Library` (and deletes cached covers), purges corresponding
     /// progress records from `ProgressStore`, unselects removed books, and prunes empty groups.
     fn remove_books_domain(&mut self, ids: &[String]) {
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| ids.iter().any(|id| id == &r.book_id))
+        {
+            self.cleanup_current_reader();
+        }
+        if self
+            .selected_book_id
+            .as_ref()
+            .is_some_and(|sel| ids.iter().any(|id| id == sel))
+        {
+            self.selected_book_id = None;
+            if matches!(self.active_view, crate::ui::sidebar::MainView::Details(_)) {
+                self.active_section = crate::ui::sidebar::SidebarSection::AllManga;
+                self.active_view = crate::ui::sidebar::MainView::AllManga;
+            }
+        }
         for id in ids {
             self.library.remove(id, &self.dirs);
             self.progress.remove(id);

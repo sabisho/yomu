@@ -70,6 +70,7 @@ impl Yomu {
         }
         *self.library.settings_mut() = Settings::default();
         let defaults = self.library.settings().clone();
+        self.view_mode_grid = defaults.view_mode_grid;
         let resolved = ui::theme::resolve_theme_name(
             &defaults.color_scheme,
             defaults.theme_mode,
@@ -83,6 +84,12 @@ impl Yomu {
             reader.continuous = defaults.continuous;
             reader.webcomics = defaults.webcomics;
             reader.continuous |= reader.webcomics;
+            reader.page_layout = defaults.page_layout;
+            reader.reading_direction = defaults.reading_direction;
+            reader.first_page_is_cover = defaults.first_page_is_cover;
+            reader.spread_ratio_threshold = defaults.spread_ratio_threshold;
+            reader.rebuild_spread_plan();
+            reader.cancel_transition();
             reader.arrive = Some(Arrive::Start);
         }
         self.save_library(cx);

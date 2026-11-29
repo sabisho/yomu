@@ -28,12 +28,27 @@ impl Yomu {
         self.save_library(cx);
         cx.notify();
 
-        let library = self.library.clone();
+        if let Some(prev) = self.cover_gen_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cover_gen_cancel = Some(Arc::clone(&cancel));
+
+        let jobs: Vec<library::CoverJob> = self
+            .library
+            .books()
+            .iter()
+            .map(|b| library::CoverJob {
+                id: b.id.clone(),
+                path: b.path.clone(),
+                kind: b.kind,
+            })
+            .collect();
         let dirs = (*self.dirs).clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
-                    library.ensure_covers_for_size(&dirs, size);
+                    library::ensure_covers_for_jobs_cancellable(&jobs, &dirs, size, Some(&cancel));
                 })
                 .await;
             let _ = this
@@ -61,8 +76,20 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        if let Some(prev) = self.cover_gen_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
         let size = self.library.settings().thumbnail_size;
-        let library = self.library.clone();
+        let jobs: Vec<library::CoverJob> = self
+            .library
+            .books()
+            .iter()
+            .map(|b| library::CoverJob {
+                id: b.id.clone(),
+                path: b.path.clone(),
+                kind: b.kind,
+            })
+            .collect();
         let dirs = Arc::clone(&self.dirs);
         self.details_cover_checked = None;
         self.invalidate_cover_cache_size();
@@ -76,7 +103,7 @@ impl Yomu {
                 .background_executor()
                 .spawn(async move {
                     let _ = dirs.clear_covers();
-                    library.ensure_covers_for_size(&dirs, size);
+                    library::ensure_covers_for_jobs(&jobs, &dirs, size);
                     dirs.try_cache_size_bytes()
                 })
                 .await;
@@ -119,6 +146,9 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        if let Some(prev) = self.cover_gen_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
         self.cleanup_current_reader();
         self.cover_cache.update(cx, |cache, cx| {
             cache.clear_without_window(cx);
@@ -128,6 +158,31 @@ impl Yomu {
         self.group_scroll.set_offset(Point::default());
         self.library.clear_all_data();
         self.progress.clear();
+        let defaults = self.library.settings().clone();
+        self.view_mode_grid = defaults.view_mode_grid;
+        let resolved = crate::ui::theme::resolve_theme_name(
+            &defaults.color_scheme,
+            defaults.theme_mode,
+            self.system_dark,
+            &self.custom_themes,
+        );
+        self.apply_theme(&resolved, cx);
+        self.search_query.clear();
+        self.search_active = false;
+        if let Some(input) = self.search_input.clone() {
+            let _ = self.window_handle.update(cx, |_, window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            });
+        }
+        self.selected_book_id = None;
+        self.active_section = crate::ui::sidebar::SidebarSection::AllManga;
+        self.active_view = crate::ui::sidebar::MainView::AllManga;
+        self.nav_history = vec![crate::app::state::NavDestination::Section(
+            crate::ui::sidebar::SidebarSection::AllManga,
+        )];
+        self.nav_history_idx = 0;
         self.details_cover_checked = None;
         self.details_cover_available = false;
         self.details_cover_seq += 1;
@@ -179,7 +234,11 @@ impl Yomu {
     }
 
     pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.is_quitting || self.importing || paths.is_empty() {
+        if self.is_quitting || paths.is_empty() {
+            return;
+        }
+        if self.importing {
+            self.show_toast("An import is already in progress", cx);
             return;
         }
         self.importing = true;

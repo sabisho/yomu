@@ -25,6 +25,15 @@ pub enum ConfirmAction {
     ForceQuit,
 }
 
+impl ConfirmAction {
+    pub fn returns_to_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::ResetSettings | Self::ClearThumbnailCache | Self::ClearAllData
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct ConfirmDialog {
     pub title: SharedString,

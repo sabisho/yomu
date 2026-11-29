@@ -243,6 +243,7 @@ impl Yomu {
                         selection_state,
                         Arc::clone(member_ids),
                         colors,
+                        None,
                         &yomu,
                     ));
                 }
@@ -294,8 +295,8 @@ impl Yomu {
                 let yomu = yomu.clone();
                 move |id, menu, _window, cx| {
                     let yomu_menu = yomu.clone();
-                    yomu.update(cx, |this, _cx| {
-                        this.build_book_context_menu(id, menu, yomu_menu)
+                    yomu.update(cx, |this, cx| {
+                        this.build_book_context_menu(id, menu, yomu_menu, cx)
                     })
                 }
             },

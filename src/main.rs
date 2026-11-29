@@ -54,7 +54,7 @@ pub use app::{
 };
 
 use ui::library_view::directory_groups;
-use ui::overlays::{ConfirmAction, Overlay};
+use ui::overlays::Overlay;
 use ui::reader::{Reader, WheelParams, viewport_of};
 
 pub(crate) struct SettingsModal {
@@ -245,19 +245,18 @@ impl Yomu {
 
     /// Escape / click outside. Cancelling the "reset settings?" question goes back to Settings.
     pub(crate) fn close_overlay_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let back_to_settings = matches!(
-            &self.overlay,
-            Some(Overlay::Confirm(dialog))
-                if matches!(
-                    dialog.action,
-                    ConfirmAction::ResetSettings
-                        | ConfirmAction::ClearThumbnailCache
-                        | ConfirmAction::ClearAllData
-                )
-        );
+        if self.is_quitting {
+            return;
+        }
+        let back_to_settings = self.confirm_return_to_settings
+            && matches!(
+                &self.overlay,
+                Some(Overlay::Confirm(dialog)) if dialog.action.returns_to_settings()
+            );
+        self.confirm_return_to_settings = false;
         self.dismiss();
         window.close_dialog(cx);
-        if back_to_settings && window.has_active_dialog(cx) {
+        if back_to_settings {
             self.overlay = Some(Overlay::Settings);
         }
         window.focus(&self.focus_handle, cx);
@@ -267,16 +266,15 @@ impl Yomu {
     /// Escape / click outside (without a Window reference, used by tests).
     #[cfg(test)]
     pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
-        let back_to_settings = matches!(
-            &self.overlay,
-            Some(Overlay::Confirm(dialog))
-                if matches!(
-                    dialog.action,
-                    ConfirmAction::ResetSettings
-                        | ConfirmAction::ClearThumbnailCache
-                        | ConfirmAction::ClearAllData
-                )
-        );
+        if self.is_quitting {
+            return;
+        }
+        let back_to_settings = self.confirm_return_to_settings
+            && matches!(
+                &self.overlay,
+                Some(Overlay::Confirm(dialog)) if dialog.action.returns_to_settings()
+            );
+        self.confirm_return_to_settings = false;
         self.dismiss();
         if back_to_settings {
             self.overlay = Some(Overlay::Settings);
@@ -326,10 +324,16 @@ impl Yomu {
     }
 
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
         if matches!(self.overlay, Some(Overlay::Settings)) {
             window.close_dialog(cx);
             self.dismiss();
             cx.notify();
+            return;
+        }
+        if self.overlay.is_some() {
             return;
         }
         self.overlay = Some(Overlay::Settings);
@@ -341,8 +345,14 @@ impl Yomu {
 
     #[cfg(test)]
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
         if matches!(self.overlay, Some(Overlay::Settings)) {
             self.close_overlay(cx);
+            return;
+        }
+        if self.overlay.is_some() {
             return;
         }
         self.overlay = Some(Overlay::Settings);
@@ -359,6 +369,7 @@ impl Yomu {
     // ------------------------------------------------------------------------------------
 
     /// Book ids in the currently viewed scope (the open group, or the full library, filtered by active search query).
+    #[cfg(test)]
     pub(crate) fn current_view_order(&self) -> Vec<String> {
         self.current_view_order_shared().to_vec()
     }
@@ -397,6 +408,7 @@ impl Yomu {
         let sorted = self.get_sorted_books();
         let mut ids = Vec::with_capacity(sorted.len());
         let mut group_count = sorted.len();
+        let pq = yomu::search::PreparedQuery::new(query);
         if group_series && let Some(open_key) = open_group {
             let group_exists = sorted
                 .iter()
@@ -406,12 +418,7 @@ impl Yomu {
                 for book in sorted {
                     if ui::library_view::book_belongs_to_group(book, open_key) {
                         group_count += 1;
-                        if yomu::search::matches(
-                            &book.title,
-                            &book.path,
-                            book.series.as_deref(),
-                            query,
-                        ) {
+                        if pq.matches(&book.title, &book.path, book.series.as_deref()) {
                             ids.push(book.id.clone());
                         }
                     }
@@ -421,14 +428,7 @@ impl Yomu {
                 ids.extend(
                     sorted
                         .into_iter()
-                        .filter(|book| {
-                            yomu::search::matches(
-                                &book.title,
-                                &book.path,
-                                book.series.as_deref(),
-                                query,
-                            )
-                        })
+                        .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
                         .map(|book| book.id.clone()),
                 );
             }
@@ -436,14 +436,7 @@ impl Yomu {
             ids.extend(
                 sorted
                     .into_iter()
-                    .filter(|book| {
-                        yomu::search::matches(
-                            &book.title,
-                            &book.path,
-                            book.series.as_deref(),
-                            query,
-                        )
-                    })
+                    .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
                     .map(|book| book.id.clone()),
             );
         }
@@ -516,7 +509,8 @@ impl Yomu {
     }
 
     pub(crate) fn selected_ids(&self) -> Vec<String> {
-        self.selection.in_order(&self.current_view_order())
+        let order = self.current_view_order_shared();
+        self.selection.in_order(&order)
     }
 
     pub(crate) fn prune_selection(&mut self) {
@@ -536,7 +530,7 @@ impl Yomu {
         if !ctrl && !shift && self.selection.is_empty() {
             return false;
         }
-        let order = self.current_view_order();
+        let order = self.current_view_order_shared();
         let handled = self.selection.click(&order, id, ctrl, shift);
         if handled {
             cx.notify();
@@ -562,7 +556,7 @@ impl Yomu {
     }
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
-        let order = self.current_view_order();
+        let order = self.current_view_order_shared();
         self.selection.select_all(&order);
         cx.notify();
     }
@@ -914,7 +908,7 @@ impl Render for Yomu {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, _| {
-                if !this.is_quitting {
+                if !this.is_quitting && this.overlay.is_none() {
                     window.toggle_fullscreen();
                 }
             }))

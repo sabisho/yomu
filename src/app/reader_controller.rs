@@ -665,6 +665,7 @@ impl Yomu {
         if commit {
             self.show_hud(message, cx);
         } else {
+            self.hud_seq = self.hud_seq.wrapping_add(1);
             self.hud = Some(message.into());
             cx.notify();
         }
@@ -736,14 +737,12 @@ impl Yomu {
         cx.notify();
     }
 
-    pub(crate) fn set_continuous(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
-        if self.is_quitting {
-            return;
-        }
-        let next = value.unwrap_or(!self.library.settings().continuous);
-        self.library.settings_mut().continuous = next;
+    fn apply_continuous_webcomics_change(&mut self, cx: &mut Context<Self>) {
+        let continuous = self.library.settings().continuous;
+        let webcomics = self.library.settings().webcomics;
         if let Some(reader) = self.reader.as_mut() {
-            reader.continuous = next || reader.webcomics;
+            reader.webcomics = webcomics;
+            reader.continuous = continuous || webcomics;
             reader.zoom = 1.0;
             reader.off = (0.0, 0.0);
             reader.scroll_target = (0.0, 0.0);
@@ -754,11 +753,10 @@ impl Yomu {
             self.library.settings_mut().zoom = 1.0;
         }
         self.save_library(cx);
-        let webcomics = self.library.settings().webcomics;
         self.show_hud(
             if webcomics {
                 "Webcomics Mode"
-            } else if next {
+            } else if continuous {
                 "Continuous Scrolling"
             } else {
                 "Single Page"
@@ -767,35 +765,22 @@ impl Yomu {
         );
     }
 
+    pub(crate) fn set_continuous(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        let next = value.unwrap_or(!self.library.settings().continuous);
+        self.library.settings_mut().continuous = next;
+        self.apply_continuous_webcomics_change(cx);
+    }
+
     pub(crate) fn set_webcomics(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
         if self.is_quitting {
             return;
         }
         let next = value.unwrap_or(!self.library.settings().webcomics);
         self.library.settings_mut().webcomics = next;
-        if let Some(reader) = self.reader.as_mut() {
-            reader.webcomics = next;
-            reader.continuous = next || self.library.settings().continuous;
-            reader.zoom = 1.0;
-            reader.off = (0.0, 0.0);
-            reader.scroll_target = (0.0, 0.0);
-            reader.arrive = Some(Arrive::Start);
-            reader.cancel_transition();
-        }
-        if self.library.settings().remember_zoom {
-            self.library.settings_mut().zoom = 1.0;
-        }
-        self.save_library(cx);
-        self.show_hud(
-            if next {
-                "Webcomics Mode"
-            } else if self.library.settings().continuous {
-                "Continuous Scrolling"
-            } else {
-                "Single Page"
-            },
-            cx,
-        );
+        self.apply_continuous_webcomics_change(cx);
     }
 
     // ------------------------------------------------------------------------------------
@@ -1155,26 +1140,10 @@ impl Yomu {
             if reader.continuous {
                 reader.settle(&vp);
             }
-            let progress_changed = if reader.continuous && reader.page != previous_page {
-                let id = reader.book_id.clone();
-                let page = reader.page;
-                self.library
-                    .update_progress(&id, page, true, Some(now_secs()));
-                self.progress.set(&id, page, true, Some(now_secs()));
-                Some((id, page))
-            } else {
-                None
-            };
+            let progress_changed = reader.continuous && reader.page != previous_page;
 
             // Keep a bounded window of decoded pages around the current one, and stay under the
             // memory budget even with very large pages.
-            reader.entries_scratch.clear();
-            reader
-                .entries_scratch
-                .extend(reader.images.iter().map(|(&index, page)| pagecache::Entry {
-                    index,
-                    bytes: page.bytes,
-                }));
             let keep = if reader.continuous {
                 let low = reader.off.1;
                 let high = low + vp.height;
@@ -1194,127 +1163,155 @@ impl Yomu {
                 reader.page.saturating_sub(pagecache::KEEP_BEHIND)
                     ..=reader.page + pagecache::KEEP_AHEAD
             };
-            for ix in pagecache::plan_eviction_with_keep(
-                &reader.entries_scratch,
-                reader.page,
-                pagecache::system_memory_budget(),
-                &keep,
-            ) {
-                if reader.is_double_page_active() && reader.active_spread().contains(ix) {
-                    continue;
-                }
-                if let Some(page) = reader.images.remove(&ix) {
-                    // A page that is still sliding out is freed when its slide ends instead.
-                    let leaving = reader.outgoing.as_ref().is_some_and(|outgoing| {
-                        Arc::ptr_eq(&outgoing.image, &page.image)
-                            || outgoing
-                                .second
-                                .as_ref()
-                                .is_some_and(|sec| Arc::ptr_eq(&sec.image, &page.image))
-                    });
-                    if !leaving {
-                        let _ = window.drop_image(page.image);
+
+            let sync_key = crate::ui::reader_state::ReaderSyncKey {
+                page: reader.page,
+                keep_start: *keep.start(),
+                keep_end: *keep.end(),
+                vp_width_bits: vp.width.to_bits(),
+                vp_height_bits: vp.height.to_bits(),
+                vp_scale_bits: vp.scale.to_bits(),
+                zoom_bits: reader.zoom.to_bits(),
+                layout_version: reader.layout_version,
+                fit: reader.fit,
+                continuous: reader.continuous,
+                images_len: reader.images.len(),
+                pending_len: reader.pending.len(),
+                failed_len: reader.failed.len(),
+            };
+
+            if reader.last_sync_key != Some(sync_key) {
+                reader.last_sync_key = Some(sync_key);
+                reader.entries_scratch.clear();
+                reader
+                    .entries_scratch
+                    .extend(reader.images.iter().map(|(&index, page)| pagecache::Entry {
+                        index,
+                        bytes: page.bytes,
+                    }));
+                for ix in pagecache::plan_eviction_with_keep(
+                    &reader.entries_scratch,
+                    reader.page,
+                    pagecache::system_memory_budget(),
+                    &keep,
+                ) {
+                    if reader.is_double_page_active() && reader.active_spread().contains(ix) {
+                        continue;
+                    }
+                    if let Some(page) = reader.images.remove(&ix) {
+                        // A page that is still sliding out is freed when its slide ends instead.
+                        let leaving = reader.outgoing.as_ref().is_some_and(|outgoing| {
+                            Arc::ptr_eq(&outgoing.image, &page.image)
+                                || outgoing
+                                    .second
+                                    .as_ref()
+                                    .is_some_and(|sec| Arc::ptr_eq(&sec.image, &page.image))
+                        });
+                        if !leaving {
+                            let _ = window.drop_image(page.image);
+                        }
                     }
                 }
-            }
 
-            // When zoom is retained, neighbours are pre-fetched at the reader's active zoom
-            // so turning the page stays sharp without a secondary re-decode.
-            let long_side = |display: (f32, f32)| display.0.max(display.1) * vp.scale;
-            let (current_tier, neighbour_tier) = match reader.current().map(Reader::orig_of) {
-                Some(orig) => {
-                    let tier = layout::tier_for(long_side(layout::display_size(
-                        reader.fit,
-                        reader.zoom,
-                        orig,
-                        &vp,
-                    )));
-                    (tier, tier)
-                }
-                None => {
-                    let tier = layout::tier_for(vp.width.max(vp.height) * vp.scale * reader.zoom);
-                    (tier, tier)
-                }
-            };
+                // When zoom is retained, neighbours are pre-fetched at the reader's active zoom
+                // so turning the page stays sharp without a secondary re-decode.
+                let long_side = |display: (f32, f32)| display.0.max(display.1) * vp.scale;
+                let (current_tier, neighbour_tier) = match reader.current().map(Reader::orig_of) {
+                    Some(orig) => {
+                        let tier = layout::tier_for(long_side(layout::display_size(
+                            reader.fit,
+                            reader.zoom,
+                            orig,
+                            &vp,
+                        )));
+                        (tier, tier)
+                    }
+                    None => {
+                        let tier =
+                            layout::tier_for(vp.width.max(vp.height) * vp.scale * reader.zoom);
+                        (tier, tier)
+                    }
+                };
 
-            reader.wanted_scratch.clear();
-            let is_double_active = reader.is_double_page_active();
-            let active_spread = if is_double_active {
-                Some(reader.active_spread())
-            } else {
-                None
-            };
-            let to_tier = |ix: usize| -> u32 {
-                if reader.continuous {
-                    let width = vp.width * reader.zoom * vp.scale;
-                    let (w, h) = reader.orig_sizes.get(ix).and_then(|v| *v).unwrap_or((2, 3));
-                    layout::tier_for(width.max(width * h as f32 / w.max(1) as f32))
-                } else if (is_double_active
-                    && active_spread.as_ref().is_some_and(|s| s.contains(ix)))
-                    || (!is_double_active && ix == reader.page)
-                {
-                    current_tier
+                reader.wanted_scratch.clear();
+                let is_double_active = reader.is_double_page_active();
+                let active_spread = if is_double_active {
+                    Some(reader.active_spread())
                 } else {
-                    neighbour_tier
-                }
-            };
+                    None
+                };
+                let to_tier = |ix: usize| -> u32 {
+                    if reader.continuous {
+                        let width = vp.width * reader.zoom * vp.scale;
+                        let (w, h) = reader.orig_sizes.get(ix).and_then(|v| *v).unwrap_or((2, 3));
+                        layout::tier_for(width.max(width * h as f32 / w.max(1) as f32))
+                    } else if (is_double_active
+                        && active_spread.as_ref().is_some_and(|s| s.contains(ix)))
+                        || (!is_double_active && ix == reader.page)
+                    {
+                        current_tier
+                    } else {
+                        neighbour_tier
+                    }
+                };
 
-            if reader.continuous {
-                for ix in keep {
-                    if ix < pages_len {
-                        let tier = to_tier(ix);
-                        reader.wanted_scratch.push((ix, tier));
+                if reader.continuous {
+                    for ix in keep {
+                        if ix < pages_len {
+                            let tier = to_tier(ix);
+                            reader.wanted_scratch.push((ix, tier));
+                        }
                     }
-                }
-            } else if is_double_active {
-                let current_s = reader.current_spread_index();
-                let total_s = reader.total_spreads();
+                } else if is_double_active {
+                    let current_s = reader.current_spread_index();
+                    let total_s = reader.total_spreads();
 
-                // 1. Current spread pages
-                if let Some(pages) = reader.pages_for_spread(current_s) {
-                    reader
-                        .wanted_scratch
-                        .push((pages.primary, to_tier(pages.primary)));
-                    if let Some(sec) = pages.secondary {
-                        reader.wanted_scratch.push((sec, to_tier(sec)));
+                    // 1. Current spread pages
+                    if let Some(pages) = reader.pages_for_spread(current_s) {
+                        reader
+                            .wanted_scratch
+                            .push((pages.primary, to_tier(pages.primary)));
+                        if let Some(sec) = pages.secondary {
+                            reader.wanted_scratch.push((sec, to_tier(sec)));
+                        }
                     }
-                }
-                // 2. Next spread pages (ahead)
-                if current_s + 1 < total_s
-                    && let Some(pages) = reader.pages_for_spread(current_s + 1)
-                {
-                    reader
-                        .wanted_scratch
-                        .push((pages.primary, to_tier(pages.primary)));
-                    if let Some(sec) = pages.secondary {
-                        reader.wanted_scratch.push((sec, to_tier(sec)));
+                    // 2. Next spread pages (ahead)
+                    if current_s + 1 < total_s
+                        && let Some(pages) = reader.pages_for_spread(current_s + 1)
+                    {
+                        reader
+                            .wanted_scratch
+                            .push((pages.primary, to_tier(pages.primary)));
+                        if let Some(sec) = pages.secondary {
+                            reader.wanted_scratch.push((sec, to_tier(sec)));
+                        }
                     }
-                }
-                // 3. Previous spread pages (behind)
-                if current_s > 0
-                    && let Some(pages) = reader.pages_for_spread(current_s - 1)
-                {
-                    reader
-                        .wanted_scratch
-                        .push((pages.primary, to_tier(pages.primary)));
-                    if let Some(sec) = pages.secondary {
-                        reader.wanted_scratch.push((sec, to_tier(sec)));
+                    // 3. Previous spread pages (behind)
+                    if current_s > 0
+                        && let Some(pages) = reader.pages_for_spread(current_s - 1)
+                    {
+                        reader
+                            .wanted_scratch
+                            .push((pages.primary, to_tier(pages.primary)));
+                        if let Some(sec) = pages.secondary {
+                            reader.wanted_scratch.push((sec, to_tier(sec)));
+                        }
                     }
-                }
-                // 4. Spread + 2
-                if current_s + 2 < total_s
-                    && let Some(pages) = reader.pages_for_spread(current_s + 2)
-                {
-                    reader
-                        .wanted_scratch
-                        .push((pages.primary, to_tier(pages.primary)));
-                    if let Some(sec) = pages.secondary {
-                        reader.wanted_scratch.push((sec, to_tier(sec)));
+                    // 4. Spread + 2
+                    if current_s + 2 < total_s
+                        && let Some(pages) = reader.pages_for_spread(current_s + 2)
+                    {
+                        reader
+                            .wanted_scratch
+                            .push((pages.primary, to_tier(pages.primary)));
+                        if let Some(sec) = pages.secondary {
+                            reader.wanted_scratch.push((sec, to_tier(sec)));
+                        }
                     }
-                }
-            } else {
-                for ix in pagecache::prefetch_order(reader.page, pages_len) {
-                    reader.wanted_scratch.push((ix, to_tier(ix)));
+                } else {
+                    for ix in pagecache::prefetch_order(reader.page, pages_len) {
+                        reader.wanted_scratch.push((ix, to_tier(ix)));
+                    }
                 }
             }
 
@@ -1324,7 +1321,14 @@ impl Yomu {
             }
         };
 
-        if progress_changed.is_some() {
+        if progress_changed {
+            if let Some(reader) = self.reader.as_ref() {
+                let id = &reader.book_id;
+                let page = reader.page;
+                let now = now_secs();
+                self.library.update_progress(id, page, true, Some(now));
+                self.progress.set(id, page, true, Some(now));
+            }
             self.save_progress_debounced(cx);
         }
 
@@ -1560,7 +1564,7 @@ impl Yomu {
     }
 
     pub fn set_page_layout(&mut self, layout: PageLayout, cx: &mut Context<Self>) {
-        if self.library.settings().page_layout == layout {
+        if self.is_quitting || self.library.settings().page_layout == layout {
             return;
         }
         self.library.settings_mut().page_layout = layout;
@@ -1576,7 +1580,7 @@ impl Yomu {
     }
 
     pub fn set_reading_direction(&mut self, dir: ReadingDirection, cx: &mut Context<Self>) {
-        if self.library.settings().reading_direction == dir {
+        if self.is_quitting || self.library.settings().reading_direction == dir {
             return;
         }
         self.library.settings_mut().reading_direction = dir;
@@ -1591,7 +1595,7 @@ impl Yomu {
     }
 
     pub fn set_first_page_is_cover(&mut self, first_page_is_cover: bool, cx: &mut Context<Self>) {
-        if self.library.settings().first_page_is_cover == first_page_is_cover {
+        if self.is_quitting || self.library.settings().first_page_is_cover == first_page_is_cover {
             return;
         }
         self.library.settings_mut().first_page_is_cover = first_page_is_cover;
@@ -1614,6 +1618,9 @@ impl Yomu {
     }
 
     pub fn set_spread_ratio_threshold(&mut self, threshold: f32, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
         let threshold = threshold.clamp(1.0, 3.0);
         if (self.library.settings().spread_ratio_threshold - threshold).abs() < 1e-4 {
             return;
@@ -1632,6 +1639,9 @@ impl Yomu {
         override_mode: yomu::library::PageSpreadOverride,
         cx: &mut Context<Self>,
     ) {
+        if self.is_quitting {
+            return;
+        }
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -2145,6 +2155,85 @@ mod tests {
                 assert_eq!(this.reader_header_menu_mask, 0);
             });
             let _ = window;
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_reader_sync_key_invalidates_on_fit_and_continuous_change(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join("yomu-sync-key-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let comic_dir = root.join("comic");
+        let _ = std::fs::create_dir_all(&comic_dir);
+        let dirs = yomu::library::DataDirs::at(root.join("data")).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let mut book = make_book("sk", "Sync Key", comic_dir.clone(), 2, 0);
+                book.opened = true;
+                let mut settings = this.library.settings().clone();
+                settings.fit = FitMode::Page;
+                settings.continuous = false;
+
+                let mut reader = Reader::new(&book, &settings);
+                reader.pages = Some(Arc::new(vec!["0.png".into(), "1.png".into()]));
+                reader.orig_sizes = vec![Some((2400, 3600)), Some((2400, 3600))];
+                let vp = Viewport {
+                    width: 800.0,
+                    height: 600.0,
+                    scale: 1.0,
+                };
+                reader.viewport = vp;
+                this.reader = Some(reader);
+
+                this.sync_reader(window, cx, 0.0);
+                assert!(
+                    !this.reader.as_ref().unwrap().wanted_scratch.is_empty(),
+                    "initial sync should populate wanted_scratch"
+                );
+                assert_eq!(
+                    this.reader.as_ref().unwrap().last_sync_key.unwrap().fit,
+                    FitMode::Page
+                );
+
+                // Changing FitMode while zoom remains 1.0 must invalidate ReaderSyncKey
+                // and recompute wanted_scratch.
+                this.reader.as_mut().unwrap().wanted_scratch.clear();
+                this.set_fit(FitMode::Original, cx);
+                this.sync_reader(window, cx, 0.0);
+                assert_eq!(
+                    this.reader.as_ref().unwrap().last_sync_key.unwrap().fit,
+                    FitMode::Original
+                );
+                assert!(
+                    !this.reader.as_ref().unwrap().wanted_scratch.is_empty(),
+                    "set_fit must invalidate ReaderSyncKey and rebuild wanted_scratch"
+                );
+
+                // Changing continuous mode while zoom remains 1.0 and keep range is 0..=1
+                // must also invalidate ReaderSyncKey.
+                this.reader.as_mut().unwrap().wanted_scratch.clear();
+                this.set_continuous(Some(true), cx);
+                this.sync_reader(window, cx, 0.0);
+                assert!(
+                    this.reader
+                        .as_ref()
+                        .unwrap()
+                        .last_sync_key
+                        .unwrap()
+                        .continuous
+                );
+                assert!(
+                    !this.reader.as_ref().unwrap().wanted_scratch.is_empty(),
+                    "set_continuous must invalidate ReaderSyncKey and rebuild wanted_scratch"
+                );
+            });
         });
 
         let _ = std::fs::remove_dir_all(&root);

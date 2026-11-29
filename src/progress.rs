@@ -6,7 +6,7 @@
 //! from static library collection metadata, eliminating full-library serialization and SSD write
 //! amplification on page turns.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -179,24 +179,27 @@ impl ProgressStore {
         self.entries.retain(|id, _| valid_ids.contains(id.as_str()));
         let pruned = initial_len.saturating_sub(self.entries.len());
 
-        let mut count = 0;
+        let mut upserted = 0;
+        let mut reset = 0;
         for book in library.books() {
             if book.opened || book.current_page > 0 || book.last_read.is_some() {
-                self.entries.insert(
-                    book.id.clone(),
-                    BookProgress {
-                        current_page: book.current_page,
-                        opened: book.opened,
-                        last_read: book.last_read,
-                    },
-                );
-                count += 1;
+                let next = BookProgress {
+                    current_page: book.current_page,
+                    opened: book.opened,
+                    last_read: book.last_read,
+                };
+                if self.entries.get(&book.id) != Some(&next) {
+                    self.entries.insert(book.id.clone(), next);
+                    upserted += 1;
+                }
+            } else if self.entries.remove(&book.id).is_some() {
+                reset += 1;
             }
         }
-        if count > 0 || pruned > 0 {
+        if upserted > 0 || pruned > 0 || reset > 0 {
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
         }
-        count
+        upserted
     }
 
     /// Overlay all tracked progress records onto the books in `library`.
@@ -232,6 +235,8 @@ pub enum ProgressLoadOutcome {
         error: String,
         backup_error: String,
     },
+    /// Progress file uses a newer schema version than this build supports.
+    UnsupportedVersion { found: u32, supported: u32 },
     /// Genuine I/O error reading the progress file (e.g. permission denied).
     IoError(String),
 }
@@ -351,8 +356,23 @@ impl ProgressStore {
             Err(err) => return ProgressLoadOutcome::IoError(err.to_string()),
         };
 
+        if let Some(version) = crate::library::inspect_schema_version(&text)
+            && version > PROGRESS_VERSION
+        {
+            return ProgressLoadOutcome::UnsupportedVersion {
+                found: version,
+                supported: PROGRESS_VERSION,
+            };
+        }
+
         match serde_json::from_str::<ProgressStore>(&text) {
             Ok(store) => {
+                if store.version > PROGRESS_VERSION {
+                    return ProgressLoadOutcome::UnsupportedVersion {
+                        found: store.version,
+                        supported: PROGRESS_VERSION,
+                    };
+                }
                 store.verified_on_disk.0.store(true, Ordering::Release);
                 ProgressLoadOutcome::Loaded(store)
             }
@@ -395,6 +415,11 @@ impl ProgressStore {
                     file_path.display()
                 )
             }
+            ProgressLoadOutcome::UnsupportedVersion { found, supported } => {
+                anyhow::bail!(
+                    "progress file uses newer schema version {found} (supported up to {supported})"
+                )
+            }
             ProgressLoadOutcome::IoError(err) => {
                 anyhow::bail!("reading {}: {err}", dirs.progress_file().display())
             }
@@ -406,18 +431,36 @@ impl ProgressStore {
         let file = dirs.progress_file();
 
         // Safety guard: if destination has not yet been verified clean in this session
-        // (e.g. from a failed backup on load), preserve any corrupt data before overwriting.
-        if !self.verified_on_disk.0.load(Ordering::Acquire)
-            && file.exists()
-            && let Ok(existing) = fs::read_to_string(&file)
-            && serde_json::from_str::<ProgressStore>(&existing).is_err()
-        {
-            backup_corrupt_file(&file).map_err(|backup_err| {
-                anyhow::anyhow!(
-                    "refusing to overwrite corrupt {} before backup succeeds ({backup_err})",
-                    file.display()
-                )
-            })?;
+        // (e.g. failed backup, unsupported version, or transient I/O error on load),
+        // never silently overwrite valid/newer data and always back up corrupt data first.
+        if !self.verified_on_disk.0.load(Ordering::Acquire) && file.exists() {
+            let existing = fs::read_to_string(&file)
+                .with_context(|| format!("refusing to overwrite unverified {}", file.display()))?;
+            if let Some(version) = crate::library::inspect_schema_version(&existing)
+                && version > PROGRESS_VERSION
+            {
+                anyhow::bail!(
+                    "refusing to overwrite newer-schema progress.json (v{version} > v{PROGRESS_VERSION})"
+                );
+            }
+            match serde_json::from_str::<ProgressStore>(&existing) {
+                Ok(existing_store) => {
+                    if !existing_store.entries.is_empty() {
+                        anyhow::bail!(
+                            "refusing to overwrite non-empty progress.json at {} after an unverified load",
+                            file.display()
+                        );
+                    }
+                }
+                Err(_) => {
+                    backup_corrupt_file(&file).map_err(|backup_err| {
+                        anyhow::anyhow!(
+                            "refusing to overwrite corrupt {} before backup succeeds ({backup_err})",
+                            file.display()
+                        )
+                    })?;
+                }
+            }
         }
 
         let json = serde_json::to_vec_pretty(self)?;
@@ -771,6 +814,112 @@ mod tests {
         assert!(err.contains("removing original failed"));
         assert!(!backup.exists(), "duplicate backup must be cleaned up");
         assert_eq!(fs::read(&src).unwrap(), b"corrupt-payload");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_progress_missing_file_returns_missing() {
+        let tmp = std::env::temp_dir().join(format!("yomu-prog-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        assert_eq!(
+            ProgressStore::load_with_outcome(&dirs),
+            ProgressLoadOutcome::Missing
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_progress_unverified_save_refuses_to_overwrite_valid_existing_progress() {
+        let tmp = std::env::temp_dir().join(format!("yomu-prog-unverified-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+
+        let mut on_disk = ProgressStore::new();
+        on_disk.set("book-1", 42, true, Some(1_700_000_000));
+        on_disk.save(&dirs).unwrap();
+        let original = fs::read_to_string(dirs.progress_file()).unwrap();
+
+        // Empty unverified store (e.g. after transient IoError on startup) must not overwrite disk.
+        let unverified_empty = ProgressStore::new();
+        let err = unverified_empty.save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("non-empty progress.json"));
+        assert_eq!(fs::read_to_string(dirs.progress_file()).unwrap(), original);
+
+        // Even a non-empty unverified store must not silently clobber existing progress.
+        let mut unverified_partial = ProgressStore::new();
+        unverified_partial.set("book-2", 1, true, None);
+        let err = unverified_partial.save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("non-empty progress.json"));
+        assert_eq!(fs::read_to_string(dirs.progress_file()).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_progress_future_schema_version_is_unsupported_and_preserved() {
+        let tmp = std::env::temp_dir().join(format!("yomu-prog-future-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let future_json = serde_json::json!({
+            "version": PROGRESS_VERSION + 5,
+            "entries": {
+                "book-1": { "unexpected_shape": [1, 2, 3] }
+            }
+        });
+        let raw = serde_json::to_string_pretty(&future_json).unwrap();
+        fs::write(dirs.progress_file(), &raw).unwrap();
+
+        assert_eq!(
+            ProgressStore::load_with_outcome(&dirs),
+            ProgressLoadOutcome::UnsupportedVersion {
+                found: PROGRESS_VERSION + 5,
+                supported: PROGRESS_VERSION,
+            }
+        );
+        // Must not be renamed to .corrupt or modified
+        assert_eq!(fs::read_to_string(dirs.progress_file()).unwrap(), raw);
+
+        // Unverified save must refuse to overwrite newer schema
+        let unverified = ProgressStore::new();
+        let err = unverified.save(&dirs).unwrap_err();
+        assert!(format!("{err:#}").contains("newer-schema progress.json"));
+        assert_eq!(fs::read_to_string(dirs.progress_file()).unwrap(), raw);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_progress_permission_denied_load_and_save_preserves_original() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("yomu-prog-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+
+        let mut on_disk = ProgressStore::new();
+        on_disk.set("book-1", 15, true, Some(123));
+        on_disk.save(&dirs).unwrap();
+        let original = fs::read_to_string(dirs.progress_file()).unwrap();
+
+        let file = dirs.progress_file();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Only run permission assertions if the OS actually enforces mode 000 (e.g. non-root).
+        if fs::read_to_string(&file).is_err() {
+            assert!(matches!(
+                ProgressStore::load_with_outcome(&dirs),
+                ProgressLoadOutcome::IoError(_)
+            ));
+            let mut unverified = ProgressStore::new();
+            unverified.set("book-2", 3, true, None);
+            let err = unverified.save(&dirs).unwrap_err();
+            assert!(format!("{err:#}").contains("refusing to overwrite unverified"));
+        }
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

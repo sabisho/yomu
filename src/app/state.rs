@@ -156,6 +156,7 @@ pub struct Yomu {
     pub(crate) importing_title: Option<String>,
     pub(crate) imported_count: usize,
     pub(crate) import_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) cover_gen_cancel: Option<Arc<AtomicBool>>,
     pub(crate) system_dark: bool,
     /// When the previous animated frame was drawn; `None` while nothing is animating.
     pub(crate) last_frame: Option<Instant>,
@@ -165,6 +166,7 @@ pub struct Yomu {
     #[cfg(test)]
     pub frame_dt: Option<f32>,
     pub(crate) overlay: Option<Overlay>,
+    pub(crate) confirm_return_to_settings: bool,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) overlay_closed_at: Option<Instant>,
     /// Books picked for bulk actions in the library.
@@ -196,6 +198,7 @@ pub struct Yomu {
     pub(crate) save_pending: bool,
     pub(crate) save_pending_since: Option<Instant>,
     pub(crate) last_saved_library_mutation_seq: Arc<AtomicU64>,
+    pub(crate) library_saved_once: Arc<AtomicBool>,
     pub(crate) progress: yomu::progress::ProgressStore,
     pub(crate) progress_seq: u64,
     pub(crate) last_saved_progress_seq: Arc<AtomicU64>,
@@ -286,6 +289,14 @@ impl Yomu {
                 );
                 (store, Some(msg))
             }
+            yomu::progress::ProgressLoadOutcome::UnsupportedVersion { found, supported } => {
+                library.reset_reading_progress();
+                let store = yomu::progress::ProgressStore::new();
+                let msg = format!(
+                    "Reading progress uses a newer format (v{found} > v{supported}) and cannot be loaded."
+                );
+                (store, Some(msg))
+            }
             yomu::progress::ProgressLoadOutcome::IoError(err) => {
                 library.reset_reading_progress();
                 let store = yomu::progress::ProgressStore::new();
@@ -347,6 +358,7 @@ impl Yomu {
         }
 
         let initial_mutation_seq = library.mutation_seq();
+        let library_saved_once = dirs.library_file().exists();
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search title, path, or series…"));
@@ -389,12 +401,14 @@ impl Yomu {
             importing_title: None,
             imported_count: 0,
             import_cancel: None,
+            cover_gen_cancel: None,
             system_dark,
             last_frame: None,
             dt_smoothed: None,
             #[cfg(test)]
             frame_dt: None,
             overlay: None,
+            confirm_return_to_settings: false,
             settings_tab: SettingsTab::Appearance,
             overlay_closed_at: None,
             selection: Selection::new(),
@@ -422,6 +436,7 @@ impl Yomu {
             save_pending: false,
             save_pending_since: None,
             last_saved_library_mutation_seq: Arc::new(AtomicU64::new(initial_mutation_seq)),
+            library_saved_once: Arc::new(AtomicBool::new(library_saved_once)),
             progress,
             progress_seq: 0,
             last_saved_progress_seq: Arc::new(AtomicU64::new(0)),
@@ -682,6 +697,9 @@ impl Yomu {
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting || self.overlay.is_some() || self.reader.is_some() {
+            return;
+        }
         self.sidebar_collapsed = !self.sidebar_collapsed;
         cx.notify();
     }

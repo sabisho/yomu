@@ -157,33 +157,32 @@ impl DecodeAdmissionController {
     /// 2. Total active bytes + estimated <= prefetch_budget_cap (75% of budget), reserving headroom for visible pages.
     pub fn try_admit_prefetch(self: &Arc<Self>, estimated_bytes: u64) -> Option<DecodeReservation> {
         let prefetch_cap = (self.budget * 3) / 4;
-        let mut current = self.active_bytes.load(Ordering::Acquire);
-        loop {
-            let new_total = current.saturating_add(estimated_bytes);
-            if new_total > prefetch_cap {
-                return None;
-            }
-            match self.active_bytes.compare_exchange_weak(
-                current,
-                new_total,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-
         let mut total_count = self.active_total_count.load(Ordering::Acquire);
         loop {
             if total_count >= self.max_total_concurrency {
-                self.active_bytes
-                    .fetch_sub(estimated_bytes, Ordering::AcqRel);
                 return None;
             }
             match self.active_total_count.compare_exchange_weak(
                 total_count,
                 total_count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => total_count = actual,
+            }
+        }
+
+        let mut current = self.active_bytes.load(Ordering::Acquire);
+        loop {
+            let new_total = current.saturating_add(estimated_bytes);
+            if new_total > prefetch_cap {
+                self.active_total_count.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            match self.active_bytes.compare_exchange_weak(
+                current,
+                new_total,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -194,7 +193,7 @@ impl DecodeAdmissionController {
                         is_active_visible: false,
                     });
                 }
-                Err(actual) => total_count = actual,
+                Err(actual) => current = actual,
             }
         }
     }
@@ -440,16 +439,28 @@ pub struct Entry {
 /// Pages to decode, most urgent first: the current page, then forward (the likeliest next move),
 /// then one page back.
 pub fn prefetch_order(current: usize, total: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
     let mut order = Vec::with_capacity(1 + PREFETCH_AHEAD + PREFETCH_BEHIND);
-    order.push(current);
-    order.extend((1..=PREFETCH_AHEAD).map(|ahead| current + ahead));
-    order.extend((1..=PREFETCH_BEHIND).filter_map(|behind| current.checked_sub(behind)));
-    // Interleave so the first page in each direction comes before the second, and so on.
-    order.sort_by_key(|index| {
-        let distance = index.abs_diff(current);
-        (distance, *index < current)
-    });
-    order.retain(|index| *index < total);
+    if current < total {
+        order.push(current);
+    }
+    let max_distance = PREFETCH_AHEAD.max(PREFETCH_BEHIND);
+    for distance in 1..=max_distance {
+        if distance <= PREFETCH_AHEAD
+            && let Some(idx) = current.checked_add(distance)
+            && idx < total
+        {
+            order.push(idx);
+        }
+        if distance <= PREFETCH_BEHIND
+            && let Some(idx) = current.checked_sub(distance)
+            && idx < total
+        {
+            order.push(idx);
+        }
+    }
     order
 }
 
@@ -482,20 +493,12 @@ pub fn plan_eviction_with_keep(
     if total > budget {
         let mut remaining: Vec<&Entry> = entries
             .iter()
-            .filter(|entry| keep.contains(&entry.index))
+            .filter(|entry| entry.index != current && keep.contains(&entry.index))
             .collect();
-        remaining.sort_by_key(|entry| {
-            (
-                keep.contains(&entry.index),
-                std::cmp::Reverse(entry.index.abs_diff(current)),
-            )
-        });
+        remaining.sort_by_key(|entry| std::cmp::Reverse(entry.index.abs_diff(current)));
         for entry in remaining {
             if total <= budget {
                 break;
-            }
-            if entry.index == current {
-                continue;
             }
             total -= entry.bytes;
             evict.push(entry.index);
@@ -537,6 +540,38 @@ mod tests {
         for current in 0..50 {
             assert!(prefetch_order(current, 50).len() <= 1 + PREFETCH_AHEAD + PREFETCH_BEHIND);
         }
+    }
+
+    #[test]
+    fn prefetch_order_handles_overflow_and_boundaries() {
+        assert_eq!(prefetch_order(0, 0), Vec::<usize>::new());
+        assert_eq!(prefetch_order(usize::MAX, 0), Vec::<usize>::new());
+        assert_eq!(prefetch_order(usize::MAX, 10), Vec::<usize>::new());
+        assert_eq!(
+            prefetch_order(usize::MAX, usize::MAX),
+            vec![usize::MAX - 1, usize::MAX - 2, usize::MAX - 3]
+        );
+        assert_eq!(
+            prefetch_order(usize::MAX - 1, usize::MAX),
+            vec![
+                usize::MAX - 1,
+                usize::MAX - 2,
+                usize::MAX - 3,
+                usize::MAX - 4
+            ]
+        );
+        assert_eq!(
+            prefetch_order(usize::MAX - 2, usize::MAX),
+            vec![
+                usize::MAX - 2,
+                usize::MAX - 1,
+                usize::MAX - 3,
+                usize::MAX - 4,
+                usize::MAX - 5
+            ]
+        );
+        assert_eq!(prefetch_order(10, 10), vec![9, 8, 7]);
+        assert_eq!(prefetch_order(9, 10), vec![9, 8, 7, 6]);
     }
 
     #[test]
