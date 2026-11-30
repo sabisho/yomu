@@ -2,10 +2,16 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::{Icon, Sizable, Size, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Styled, Window, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Styled, Window, div,
+    px,
+};
 
 use super::theme::UiColors;
 use crate::library::ThumbnailSize;
@@ -64,14 +70,6 @@ pub fn button_radius(app_radius: Pixels, control_height: Pixels) -> Pixels {
     px(f32::from(app_radius).clamp(0.0, max_r))
 }
 
-/// Calculates an inner nested corner radius ensuring concentric geometry:
-/// `inner ≈ max(2.0, outer - gap)`
-#[cfg(test)]
-#[inline]
-pub fn inner_radius(outer_radius: Pixels, gap: Pixels) -> Pixels {
-    px((f32::from(outer_radius) - f32::from(gap)).max(2.0))
-}
-
 // ============================================================================
 // 5. Button Builders
 // ============================================================================
@@ -97,27 +95,70 @@ pub fn toolbar_icon_button(
         .on_click(on_click)
 }
 
-/// Creates a compact segmented toggle button (24x24px) for view mode or grouping switches.
-#[cfg(test)]
-pub fn segmented_button(
-    id: impl Into<ElementId>,
+/// Renders a standardized empty state using GPUI Kit `Empty`, optionally including
+/// the primary "Import Files" and "Import Folder" action buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn render_empty_library_state(
     icon: IconName,
-    tooltip: impl Into<SharedString>,
-    selected: bool,
-    inner_radius: Pixels,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Button {
-    use gpui_kit::component::{Selectable, Size};
-    let tooltip: SharedString = tooltip.into();
-    Button::new(id)
-        .ghost()
-        .with_size(Size::Size(px(24.)))
-        .rounded(ButtonRounded::Size(inner_radius))
-        .tooltip(tooltip.clone())
-        .accessibility_label(tooltip)
-        .selected(selected)
-        .icon(icon)
-        .on_click(on_click)
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    show_import_actions: bool,
+    radius: Pixels,
+    colors: UiColors,
+    on_import_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_import_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let btn_r = button_radius(radius, CONTROL_HEIGHT_PRIMARY);
+    Empty::new()
+        .header(
+            EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(Icon::new(icon).size(px(48.)).text_color(colors.muted)),
+                )
+                .title(EmptyTitle::new().child(title.into()))
+                .description(EmptyDescription::new().child(description.into())),
+        )
+        .when(show_import_actions, |this| {
+            this.content(
+                EmptyContent::new().child(
+                    h_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-import-files-btn".into())
+                                .child(
+                                    Button::new("empty-import-files-btn")
+                                        .primary()
+                                        .icon(control_icon(IconName::FilePlus))
+                                        .label("Import Files")
+                                        .accessibility_label("Import manga files")
+                                        .with_size(Size::Size(CONTROL_HEIGHT_PRIMARY))
+                                        .rounded(ButtonRounded::Size(btn_r))
+                                        .on_click(on_import_files),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-import-folder-btn".into())
+                                .child(
+                                    Button::new("empty-import-folder-btn")
+                                        .outline()
+                                        .icon(control_icon(IconName::FolderPlus))
+                                        .label("Import Folder")
+                                        .accessibility_label("Import manga folder")
+                                        .with_size(Size::Size(CONTROL_HEIGHT_PRIMARY))
+                                        .rounded(ButtonRounded::Size(btn_r))
+                                        .on_click(on_import_folder),
+                                ),
+                        ),
+                ),
+            )
+        })
+        .into_any_element()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +338,32 @@ pub fn genre_tag(
 mod tests {
     use super::*;
     use gpui_kit::hsla;
+
+    #[inline]
+    fn inner_radius(outer_radius: Pixels, gap: Pixels) -> Pixels {
+        px((f32::from(outer_radius) - f32::from(gap)).max(2.0))
+    }
+
+    fn segmented_button(
+        id: impl Into<ElementId>,
+        icon: IconName,
+        tooltip: impl Into<SharedString>,
+        selected: bool,
+        inner_radius: Pixels,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Button {
+        use gpui_kit::component::{Selectable, Size};
+        let tooltip: SharedString = tooltip.into();
+        Button::new(id)
+            .ghost()
+            .with_size(Size::Size(px(24.)))
+            .rounded(ButtonRounded::Size(inner_radius))
+            .tooltip(tooltip.clone())
+            .accessibility_label(tooltip)
+            .selected(selected)
+            .icon(icon)
+            .on_click(on_click)
+    }
 
     #[test]
     fn test_sizing_scale_hierarchy() {

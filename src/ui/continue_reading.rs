@@ -4,14 +4,11 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
-use gpui_kit::component::empty::{
-    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
-};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, Sizable, Size, h_flex};
+use gpui_kit::component::{Sizable, Size};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight, InteractiveElement,
@@ -20,7 +17,8 @@ use gpui_kit::{
 use yomu::library::Book;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, with_alpha,
+    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, render_empty_library_state,
+    with_alpha,
 };
 use super::theme::UiColors;
 
@@ -60,58 +58,16 @@ pub fn render_continue_reading_view(
     let inner_radius = (props.radius - px(props.border_px)).max(px(0.));
 
     if props.hero.is_none() && props.recent_cards.is_empty() {
-        return Empty::new()
-            .header(
-                EmptyHeader::new()
-                    .media(
-                        EmptyMedia::new()
-                            .with_variant(EmptyMediaVariant::Icon)
-                            .child(
-                                Icon::new(IconName::BookOpen)
-                                    .size(px(48.))
-                                    .text_color(colors.muted),
-                            ),
-                    )
-                    .title(EmptyTitle::new().child("Your Library is Empty"))
-                    .description(EmptyDescription::new().child(
-                        "Import comic archives (.cbz, .cbr, .zip) or manga folders to start reading.",
-                    )),
-            )
-            .content(
-                EmptyContent::new().child(
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-import-files-btn".into())
-                                .child(
-                                    Button::new("empty-import-files-btn")
-                                        .primary()
-                                        .icon(control_icon(IconName::FilePlus))
-                                        .label("Import Files")
-                                        .accessibility_label("Import manga files")
-                                        .rounded(ButtonRounded::Medium)
-                                        .on_click(on_import_files),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-import-folder-btn".into())
-                                .child(
-                                    Button::new("empty-import-folder-btn")
-                                        .outline()
-                                        .icon(control_icon(IconName::FolderPlus))
-                                        .label("Import Folder")
-                                        .accessibility_label("Import manga folder")
-                                        .rounded(ButtonRounded::Medium)
-                                        .on_click(on_import_folder),
-                                ),
-                        ),
-                ),
-            )
-            .into_any_element();
+        return render_empty_library_state(
+            IconName::BookOpen,
+            "Your Library is Empty",
+            "Import comic archives (.cbz, .cbr, .zip) or manga folders to start reading.",
+            true,
+            props.radius,
+            colors,
+            on_import_files,
+            on_import_folder,
+        );
     }
 
     div()

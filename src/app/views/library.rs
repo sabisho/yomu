@@ -6,14 +6,9 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
-use gpui_kit::component::empty::{
-    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
-};
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::v_virtual_list;
-use gpui_kit::component::{Icon, Sizable, Size, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Pixels, Window, div, px, size};
 
@@ -301,89 +296,31 @@ impl Yomu {
         yomu: &Entity<Self>,
         is_empty_library: bool,
     ) -> AnyElement {
-        let (title, desc) = if is_empty_library {
+        let (icon, title, desc) = if is_empty_library {
             (
+                IconName::BookOpen,
                 "Your Library is Empty",
                 "Import comic archives or manga folders to start reading.",
             )
         } else {
             (
+                IconName::Search,
                 "No matching manga found",
                 "Try adjusting your search query.",
             )
         };
-        Empty::new()
-            .header(
-                EmptyHeader::new()
-                    .media(
-                        EmptyMedia::new()
-                            .with_variant(EmptyMediaVariant::Icon)
-                            .child(
-                                Icon::new(if is_empty_library {
-                                    IconName::BookOpen
-                                } else {
-                                    IconName::Search
-                                })
-                                .size(px(48.))
-                                .text_color(colors.muted),
-                            ),
-                    )
-                    .title(EmptyTitle::new().child(title))
-                    .description(EmptyDescription::new().child(desc)),
-            )
-            .when(is_empty_library, |this| {
-                let yomu1 = yomu.clone();
-                let yomu2 = yomu.clone();
-                let btn_r =
-                    ui::components::button_radius(radius, ui::components::CONTROL_HEIGHT_PRIMARY);
-                this.child(
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-import-files-btn".into())
-                                .child(
-                                    Button::new("empty-import-files-btn")
-                                        .primary()
-                                        .icon(ui::components::control_icon(IconName::FilePlus))
-                                        .label("Import Files")
-                                        .accessibility_label("Import manga files")
-                                        .with_size(Size::Size(
-                                            ui::components::CONTROL_HEIGHT_PRIMARY,
-                                        ))
-                                        .rounded(ButtonRounded::Size(btn_r))
-                                        .on_click(move |_, _, cx| {
-                                            yomu1.update(cx, |this, cx| {
-                                                this.import_dialog(false, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .debug_selector(|| "empty-import-folder-btn".into())
-                                .child(
-                                    Button::new("empty-import-folder-btn")
-                                        .outline()
-                                        .icon(ui::components::control_icon(IconName::FolderPlus))
-                                        .label("Import Folder")
-                                        .accessibility_label("Import manga folder")
-                                        .with_size(Size::Size(
-                                            ui::components::CONTROL_HEIGHT_PRIMARY,
-                                        ))
-                                        .rounded(ButtonRounded::Size(btn_r))
-                                        .on_click(move |_, _, cx| {
-                                            yomu2.update(cx, |this, cx| {
-                                                this.import_dialog(true, cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-            })
-            .into_any_element()
+        let yomu1 = yomu.clone();
+        let yomu2 = yomu.clone();
+        ui::components::render_empty_library_state(
+            icon,
+            title,
+            desc,
+            is_empty_library,
+            radius,
+            colors,
+            move |_, _, cx| yomu1.update(cx, |this, cx| this.import_dialog(false, cx)),
+            move |_, _, cx| yomu2.update(cx, |this, cx| this.import_dialog(true, cx)),
+        )
     }
 
     pub(crate) fn render_all_manga_view(
