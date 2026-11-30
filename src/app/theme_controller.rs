@@ -108,7 +108,7 @@ impl Yomu {
             self.show_toast(format!("Theme “{name}” is unavailable"), cx);
             return;
         };
-        KitTheme::update(cx, |theme| theme.apply_config(&config));
+        KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));
         Self::apply_corner_rounding(self.library.settings().corner_rounding, cx);
         self.library.settings_mut().theme_name = name.to_string();
         if self.custom_themes.contains_key(name) {
@@ -189,7 +189,7 @@ impl Yomu {
         ));
 
         if let Some(config) = self.custom_themes.get(&selected).cloned() {
-            KitTheme::update(cx, |theme| theme.apply_config(&config));
+            KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));
             Self::apply_corner_rounding(self.library.settings().corner_rounding, cx);
             self.colors = UiColors::from_app(cx);
             self.colors.widget_opacity = self.library.settings().opacity;

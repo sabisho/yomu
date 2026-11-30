@@ -3,10 +3,11 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants, Toggle};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{Icon, Side, Sizable, Size};
 use gpui_kit::gpui::Anchor;
 use gpui_kit::prelude::*;
@@ -61,7 +62,7 @@ pub fn render_main_toolbar(
     let colors = props.colors;
     let button_radius = button_radius(props.radius, CONTROL_HEIGHT_TOOLBAR);
 
-    div()
+    Toolbar::new("app-toolbar")
         .h(TOOLBAR_HEIGHT)
         .flex_shrink_0()
         .w_full()
@@ -79,14 +80,14 @@ pub fn render_main_toolbar(
             colors.border.opacity(0.0)
         })
         // The three equal-width regions keep search centered in the main pane.
-        .child(
-            div()
-                .flex()
+        .content(
+            ToolbarGroup::new("toolbar-nav-group")
+                .label("Navigation")
                 .flex_1()
                 .min_w_0()
                 .items_center()
                 .gap(SPACE_SM)
-                .child(toolbar_icon_button(
+                .content(toolbar_icon_button(
                     "toolbar-sidebar-toggle",
                     IconName::PanelLeft,
                     "Toggle sidebar",
@@ -94,7 +95,7 @@ pub fn render_main_toolbar(
                     on_toggle_sidebar,
                 ))
                 .when(props.can_go_back, |this| {
-                    this.child(div().debug_selector(|| "group-back".into()).child(
+                    this.content(div().debug_selector(|| "group-back".into()).child(
                         toolbar_icon_button(
                             "group-back",
                             IconName::ChevronLeft,
@@ -106,7 +107,7 @@ pub fn render_main_toolbar(
                 }),
         )
         // Center: Search input, responsive up to the preferred reading width.
-        .child(
+        .content(
             div()
                 .flex_1()
                 .min_w_0()
@@ -148,9 +149,9 @@ pub fn render_main_toolbar(
                 }),
         )
         // Right: Context-aware actions
-        .child(
-            div()
-                .flex()
+        .content(
+            ToolbarGroup::new("toolbar-actions-group")
+                .label("Actions")
                 .when(props.selection_count == 0, |this| this.flex_1().min_w_0())
                 .when(props.selection_count > 0, |this| this.flex_none())
                 .items_center()
@@ -162,14 +163,14 @@ pub fn render_main_toolbar(
                     let on_remove_selected = props.on_remove_selected.clone();
                     let on_cancel_selection = props.on_cancel_selection.clone();
                     let is_all_selected = props.is_all_selected;
-                    this.child(
+                    this.content(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.foreground)
                             .child(format!("{} selected", props.selection_count)),
                     )
-                    .child(if is_all_selected {
+                    .content(if is_all_selected {
                         div().debug_selector(|| "unselect-all".into()).child(
                             Button::new("unselect-all")
                                 .ghost()
@@ -200,7 +201,7 @@ pub fn render_main_toolbar(
                                 }),
                         )
                     })
-                    .child(
+                    .content(
                         div().debug_selector(|| "select-remove".into()).child(
                             Button::new("select-remove")
                                 .danger()
@@ -217,7 +218,7 @@ pub fn render_main_toolbar(
                                 }),
                         ),
                     )
-                    .child(
+                    .content(
                         div().debug_selector(|| "select-cancel".into()).child(
                             Button::new("select-cancel")
                                 .ghost()
@@ -237,7 +238,7 @@ pub fn render_main_toolbar(
                 })
                 .when(props.selection_count == 0, |this| {
                     this
-                        // 1. Grouping mode toggle, matching the single-button grid/list switch.
+                        // 1. Grouping mode toggle
                         .when(props.show_grouping, |this| {
                             let on_toggle_group_series = on_toggle_group_series.clone();
                             let (icon, tooltip, next_is_group_series) = if props.is_group_series {
@@ -246,18 +247,16 @@ pub fn render_main_toolbar(
                                 (IconName::Folder, "Switch to Groups View", true)
                             };
 
-                            this.child(
+                            this.content(
                                 div()
                                     .debug_selector(|| "grouping-mode-toggle".into())
                                     .child(
-                                        Button::new("grouping-mode-toggle")
-                                            .ghost()
+                                        Toggle::new("grouping-mode-toggle")
+                                            .checked(props.is_group_series)
                                             .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                            .rounded(ButtonRounded::Size(button_radius))
-                                            .icon(control_icon(icon))
                                             .tooltip(tooltip)
-                                            .accessibility_label(tooltip)
-                                            .on_click(move |_, window, cx| {
+                                            .child(control_icon(icon))
+                                            .on_click(move |&_checked, window, cx| {
                                                 on_toggle_group_series(
                                                     next_is_group_series,
                                                     window,
@@ -276,22 +275,20 @@ pub fn render_main_toolbar(
                             };
                             let on_toggle_grid = on_toggle_grid.clone();
 
-                            this.child(
+                            this.content(
                                 div().debug_selector(|| "view-mode-toggle".into()).child(
-                                    Button::new("view-mode-toggle")
-                                        .ghost()
+                                    Toggle::new("view-mode-toggle")
+                                        .checked(props.is_grid_mode)
                                         .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                        .rounded(ButtonRounded::Size(button_radius))
-                                        .icon(control_icon(icon))
                                         .tooltip(tooltip)
-                                        .accessibility_label(tooltip)
-                                        .on_click(move |_, window, cx| {
+                                        .child(control_icon(icon))
+                                        .on_click(move |&_checked, window, cx| {
                                             on_toggle_grid(next_is_grid, window, cx);
                                         }),
                                 ),
                             )
                         })
-                        // 2. Sort Dropdown (neutral appearance when idle)
+                        // 3. Sort Dropdown (neutral appearance when idle)
                         .when(props.show_sort, |this| {
                             let on_change_sort = on_change_sort.clone();
                             let current_by = props.sort_by;
@@ -302,7 +299,7 @@ pub fn render_main_toolbar(
                                 current_dir.label(current_by)
                             )
                             .into();
-                            this.child(
+                            this.content(
                                 div().debug_selector(|| "toolbar-sort".into()).child(
                                     Button::new("toolbar-sort")
                                         .icon(control_icon(IconName::ArrowUpDown))
@@ -362,7 +359,7 @@ pub fn render_main_toolbar(
                         })
                 })
                 .when(props.is_client_decorated, |this| {
-                    this.child(toolbar_icon_button(
+                    this.content(toolbar_icon_button(
                         "toolbar-csd-close",
                         IconName::Close,
                         "Close",

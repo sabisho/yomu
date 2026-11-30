@@ -148,6 +148,13 @@ pub const CUSTOM_THEME_COLOR_KEYS: &[&str] = &[
     "secondary.background",
     "secondary.foreground",
     "secondary.hover.background",
+    "sidebar.accent.background",
+    "sidebar.accent.foreground",
+    "sidebar.background",
+    "sidebar.border",
+    "sidebar.foreground",
+    "sidebar.primary.background",
+    "sidebar.primary.foreground",
     "tab.active.background",
     "tab.active.foreground",
     "tab.background",
@@ -405,6 +412,36 @@ pub fn is_standalone_scheme(color_scheme: &str) -> bool {
     color_scheme != "Catppuccin" && color_scheme != "Gruvbox"
 }
 
+/// Applies a [`ThemeConfig`] to `theme`, normalizing `accent` and `sidebar_accent`
+/// when a custom theme sets `accent.background` to the bright `primary.background`
+/// without providing distinct subtle hover/active surface tokens.
+pub fn apply_theme_config(theme: &mut KitTheme, config: &Rc<ThemeConfig>) {
+    theme.apply_config(config);
+
+    let subtle_surface = if theme.tokens.button_hover != theme.tokens.primary {
+        theme.tokens.button_hover
+    } else {
+        theme.tokens.muted
+    };
+
+    if theme.tokens.accent == theme.tokens.primary {
+        theme.tokens.accent = subtle_surface;
+        theme.accent = *subtle_surface;
+        theme.accent_foreground = *theme.tokens.foreground;
+        theme.tokens.list_hover = subtle_surface.opacity(0.6).into();
+        theme.list_hover = subtle_surface.opacity(0.6);
+    }
+
+    if config.colors.sidebar_accent.is_none() && theme.tokens.sidebar_accent == theme.tokens.primary
+    {
+        theme.tokens.sidebar_accent = subtle_surface;
+        theme.sidebar_accent = *subtle_surface;
+        if config.colors.sidebar_accent_foreground.is_none() {
+            theme.sidebar_accent_foreground = *theme.tokens.foreground;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +658,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_theme_config_normalizes_primary_accent_collision() {
+        let toml = r##"
+            [[themes]]
+            name = "Custom Warm"
+            mode = "dark"
+
+            [themes.colors]
+            background = "#1a120e"
+            foreground = "#f0dfd8"
+            "primary.background" = "#ffc0a2"
+            "primary.foreground" = "#552000"
+            "accent.background" = "#ffc0a2"
+            "accent.foreground" = "#552000"
+            "button.hover.background" = "#3d332e"
+            "muted.background" = "#221a16"
+        "##;
+        let parsed = parse_custom_themes(toml, &HashSet::new()).unwrap();
+        let config = parsed.get("Custom Warm").unwrap();
+
+        let mut theme = KitTheme::default();
+        apply_theme_config(&mut theme, config);
+
+        assert_ne!(
+            theme.tokens.accent, theme.tokens.primary,
+            "accent surface must not equal bright primary color"
+        );
+        assert_ne!(
+            theme.tokens.sidebar_accent, theme.tokens.primary,
+            "sidebar_accent must not fall back to bright primary color"
+        );
+        assert_eq!(theme.tokens.sidebar_accent, theme.tokens.button_hover);
+        assert_eq!(theme.sidebar_accent, *theme.tokens.button_hover);
+        assert_eq!(theme.sidebar_accent_foreground, *theme.tokens.foreground);
     }
 }

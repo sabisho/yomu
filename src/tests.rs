@@ -10212,6 +10212,61 @@ fn test_manga_details_tabs_switch_rendered_content(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn test_manga_details_collapsible_synopsis_toggle_and_state_preservation(cx: &mut TestAppContext) {
+    let fx = fixture("details-synopsis");
+    let (view, cx) = launch(&fx, cx);
+    let id = fx.ids[0].clone();
+
+    // 1. Initial navigation to Details view
+    view.update_in(cx, |this, _, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(id.clone()), cx);
+    });
+    cx.run_until_parked();
+
+    // 2. Initial state: synopsis is collapsed
+    assert!(!view.read_with(cx, |this, _| this.details_synopsis_expanded));
+
+    // 3. Locate toggle button
+    let btn_bounds = cx
+        .debug_bounds("toggle-synopsis-btn")
+        .expect("toggle-synopsis-btn must be present in Details view");
+
+    // 4. Click button -> expands synopsis
+    click(cx, btn_bounds.center(), MouseButton::Left);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |this, _| this.details_synopsis_expanded));
+
+    // 5. Click button again -> collapses synopsis
+    let btn_bounds_expanded = cx
+        .debug_bounds("toggle-synopsis-btn")
+        .expect("toggle-synopsis-btn must remain present when expanded");
+    click(cx, btn_bounds_expanded.center(), MouseButton::Left);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |this, _| this.details_synopsis_expanded));
+
+    // 6. Expand synopsis, switch tabs to Info tab and back to Overview tab
+    view.update_in(cx, |this, _, cx| {
+        this.details_synopsis_expanded = true;
+        this.details_tab_index = 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |this, _| this.details_tab_index), 1);
+    assert!(view.read_with(cx, |this, _| this.details_synopsis_expanded));
+
+    view.update_in(cx, |this, _, cx| {
+        this.details_tab_index = 0;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |this, _| this.details_tab_index), 0);
+    assert!(
+        view.read_with(cx, |this, _| this.details_synopsis_expanded),
+        "synopsis expansion state must be preserved across tab switches"
+    );
+}
+
+#[gpui_kit::test]
 fn test_continue_reading_view_cache_hits_and_invalidates(cx: &mut TestAppContext) {
     let fx = fixture("cr-cache");
     let (view, cx) = launch(&fx, cx);

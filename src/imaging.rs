@@ -146,12 +146,46 @@ fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded>
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         bail!("image is too large ({w}x{h})");
     }
-    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?;
 
-    let image = if scale < 1.0 {
+    let is_luma = decoder.info().is_some_and(|info| info.components == 1);
+    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+    let pixels = if is_luma {
+        let luma_options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+        let mut luma_decoder = JpegDecoder::new_with_options(Cursor::new(bytes), luma_options);
+        luma_decoder
+            .decode()
+            .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?
+    } else {
+        decoder
+            .decode()
+            .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?
+    };
+
+    let image = if is_luma {
+        let (tw, th, luma) = if scale < 1.0 {
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            if (nw, nh) == (w, h) {
+                (w, h, pixels)
+            } else {
+                let src = FirImage::from_vec_u8(w, h, pixels, PixelType::U8)?;
+                let mut dst = FirImage::new(nw, nh, PixelType::U8);
+                let resize_options = ResizeOptions::new()
+                    .resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom));
+                RESIZER
+                    .with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &resize_options))?;
+                (nw, nh, dst.into_vec())
+            }
+        } else {
+            (w, h, pixels)
+        };
+
+        let mut bgra = Vec::with_capacity((tw as usize) * (th as usize) * 4);
+        for &y in &luma {
+            bgra.extend_from_slice(&[y, y, y, 255]);
+        }
+        RgbaImage::from_raw(tw, th, bgra).context("expanded luma buffer has the wrong size")?
+    } else if scale < 1.0 {
         let nw = ((w as f32 * scale).round() as u32).max(1);
         let nh = ((h as f32 * scale).round() as u32).max(1);
         if (nw, nh) == (w, h) {
@@ -183,7 +217,15 @@ fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded>
 /// The returned buffer is already **BGRA**, the channel order gpui expects.
 pub fn decode_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> {
     if bytes.starts_with(&[0xff, 0xd8]) {
-        return decode_jpeg_fit_bgra(bytes, max_w, max_h);
+        match decode_jpeg_fit_bgra(bytes, max_w, max_h) {
+            Ok(decoded) => return Ok(decoded),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("image is too large") || msg.contains("zero dimension image") {
+                    return Err(e);
+                }
+            }
+        }
     }
 
     let img = decode(bytes)?;
@@ -729,5 +771,31 @@ mod tests {
                 "Detected CPU extensions {extensions:?} must be supported on current host"
             );
         });
+    }
+
+    #[test]
+    fn decode_fit_bgra_supports_grayscale_luma_jpeg() {
+        let mut luma_bytes = Vec::new();
+        let raw_luma = vec![128u8; 40 * 30];
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut luma_bytes, 90);
+        encoder
+            .encode(&raw_luma, 40, 30, ExtendedColorType::L8)
+            .unwrap();
+
+        let unscaled = decode_fit_bgra(&luma_bytes, 800, 600).unwrap();
+        assert_eq!(unscaled.orig, (40, 30));
+        assert_eq!(unscaled.image.dimensions(), (40, 30));
+        let px = unscaled.image.get_pixel(0, 0).0;
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert_eq!(px[3], 255);
+
+        let scaled = decode_fit_bgra(&luma_bytes, 20, 20).unwrap();
+        assert_eq!(scaled.orig, (40, 30));
+        assert_eq!(scaled.image.dimensions(), (20, 15));
+        let spx = scaled.image.get_pixel(0, 0).0;
+        assert_eq!(spx[0], spx[1]);
+        assert_eq!(spx[1], spx[2]);
+        assert_eq!(spx[3], 255);
     }
 }

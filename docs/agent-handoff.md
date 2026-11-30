@@ -11,7 +11,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Primary Target:** Linux (Wayland-first by default with optional `x11` Cargo feature; Nix/devenv native packaging).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstraction layers.
 - **UI Architecture:** Modern macOS HIG two-pane design (persistent 240px sidebar, context-aware 52px toolbar, responsive content views, edge-to-edge immersive reader with native `ScrollbarMode::Scrolling` auto-hide scrollbars and boundary scroll bounce).
-- **Test Baseline:** **459 active tests** passing (197 core library unit tests in `src/lib.rs`, 262 binary-target UI/CLI tests in `src/main.rs`, plus 18 opt-in benchmarks/ignored tests; 477 total).
+- **Test Baseline:** **497 active tests** passing (220 core library unit tests in `src/lib.rs`, 277 binary-target UI/CLI tests in `src/main.rs`, plus 18 opt-in benchmarks/ignored tests; 515 total).
 - **Clean Toolchain:** Zero compiler errors, zero warnings under `devenv shell cargo check --all-targets` and `devenv shell cargo clippy --all-targets --all-features -- -D warnings`, fully formatted under `devenv shell cargo fmt --all -- --check`.
 
 ---
@@ -225,6 +225,32 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Keyboard & Accessibility Improvements:** Added keyboard tab navigation (`up`/`k`, `down`/`j`, `1`–`6`) for `Overlay::Settings` in `src/app/keybindings.rs`, made `SettingsTab::from_index` non-test-only (`src/ui/overlays.rs`), and added `.accessibility_label("More options")` to `details-more-menu-btn` (`src/ui/details.rs`) and `hero-more-btn` (`src/ui/continue_reading.rs`).
 - **Linux Runtime & Cross-Platform Audit:** Verified Wayland release startup (`VmRSS = 187,428 kB`, `SIGTERM` exit `143`) and `--features x11` check; completed code-level macOS/Windows `cfg` audit (physical macOS/Windows runtime and interactive Wayland visuals remain **UNVERIFIED**).
 - **Test Baseline:** Added `phase8_settings_keyboard_tab_navigation_and_more_button_accessibility` in `src/tests.rs` (456 active tests passing).
+
+### Phase 6.5: Exhaustive GPUI Kit Native API & Component Compliance Audit (Completed)
+- **Audit Reports & Documentation:** Authored [`PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md`](../PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md), [`docs/audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md`](audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md), and [`docs/gpui-kit-reference.md`](gpui-kit-reference.md).
+- **Exact Toolkit Baseline Verified:** GPUI Kit `0.11.0` (`gpui-kit = "=0.11.0"`, `gpui-component = 0.11.0` at `vendor/gpui-component/`, `gpui-fast = 0.1.19`, `gpui-base = 0.11.0`, `gpui-kit-assets = 0.11.0`).
+- **Comprehensive UI Audit:** Audited 24 distinct UI elements/patterns across 15 presentation and view files. Classified all findings using the strict schema:
+  - **Class A (Replace):** 2 findings (Synopsis disclosure in details -> `Collapsible`; floating toast banner -> `window.push_notification`).
+  - **Class B (Compose):** 7 findings (`Toolbar` & `ToolbarGroup` with roving keyboard navigation; `SidebarHeader` & `SidebarFooter`; segmented `ToggleGroup` for view and grouping modes; `Skeleton` loading placeholders for covers and pages; `Alert` component for reader error states; `DescriptionList` for details metadata).
+  - **Class C (Keep):** 13 findings (Platform kinetic momentum scroll controller; dual-page spread geometry; continuous vertical strip canvas; responsive card grid geometry; modal sequential Vim grammar parser; two-pane desktop shell router; inline `Tag` badges; stateless `macos_dropdown_button`).
+  - **Class D (Investigate):** 2 findings (Full Settings framework `gpui_kit::component::setting::Settings`; `WindowExt::open_alert_dialog` in headless test harness).
+- **Custom Component Registry Reassessment:** Rigorously re-evaluated all 8 registry items in `docs/gpui-kit-reference.md`, confirming why items 1–7 remain justified and detailing upstream capability gaps for future tracking.
+- **Prioritized Roadmap:** Formulated a 3-tier migration roadmap (Phase 7.1 high-value replacements, Phase 7.2 presentation consistency, Phase 7.3+ investigations).
+- **Test Baseline:** 481 active tests passing (220 core library unit tests in `src/lib.rs`, 261 binary-target UI tests in `src/main.rs`, plus 16 benchmarks; 497 total).
+
+### Phase 6.6: GPUI Kit Native Component Migration (Completed)
+- **Implementation Reports & Documentation:** Authored [`PHASE_6_6_IMPLEMENTATION_REPORT.md`](../PHASE_6_6_IMPLEMENTATION_REPORT.md) and [`docs/audits/PHASE_6_6_IMPLEMENTATION_REPORT.md`](audits/PHASE_6_6_IMPLEMENTATION_REPORT.md).
+- **Eight Migrations Implemented:**
+  1. *Collapsible Synopsis Disclosure:* Migrated `src/ui/details.rs` to official `gpui_kit::component::collapsible::Collapsible`.
+  2. *Native Notification API:* Migrated `show_toast` and startup dispatch in `src/main.rs` to typed `Notification::info(msg)` and `window.push_notification`.
+  3. *Toolbar and ToolbarGroup:* Migrated `src/ui/toolbar.rs` to official `Toolbar::new("app-toolbar")` and `ToolbarGroup`, enabling native roving arrow-key focus.
+  4. *Toggle for View / Grouping Modes:* Migrated `src/ui/toolbar.rs` to official `Toggle::new` with native `aria-pressed` states.
+  5. *SidebarHeader & SidebarFooter:* Migrated `src/ui/sidebar.rs` to official `SidebarHeader` and `SidebarFooter` with native collapsible alignment.
+  6. *Skeleton Placeholders:* Migrated `src/ui/details.rs` and `src/ui/library_view.rs` to `Skeleton::new()`, replacing static gray boxes with animated pulsing shimmer placeholders.
+  7. *Alert Components for Reader Errors:* Migrated `src/ui/reader.rs` to official `Alert::error` for canvas and page decode failures with semantic `Role::Alert`.
+  8. *DescriptionList for Details Metadata:* Verified and standardized full native adoption across overview, info, and properties dialog views.
+- **Zero Regressions:** Preserved pure-props architecture, Vim grammar engine, and platform kinetic momentum scroll physics.
+- **Test Baseline:** 497 active tests passing (220 core library unit tests in `src/lib.rs`, 277 binary-target UI tests in `src/main.rs`, plus 18 benchmarks; 515 total).
 
 ## 3. Active Known Limitations & Technical Debt
 

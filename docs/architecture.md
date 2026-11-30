@@ -5,7 +5,7 @@
 Yomu is structured into three clean architectural tiers:
 
 1. **Core Domain Layer (`src/lib.rs` / `yomu` crate):** GUI-independent Rust (`#![forbid(unsafe_code)]`), decoupled from GPUI, windowing, and presentation frameworks. Combines pure algorithms (geometry calculations, cache eviction planning, Vim grammar parsing, search filtering, selection state machines) with filesystem and persistence operations (archive enumeration, SIMD image decoding and scaling, atomic JSON persistence). Fully testable without a window or graphics compositor.
-2. **UI Presentation Layer (`src/ui/`):** Built on GPUI Kit 0.11.0 (`gpui-fast = 0.1.19` runtime via feature `gpui-fast`). Encapsulates views, components, dialogs, theme loading, reader state (`ui::reader_state`), and platform-adaptive momentum scrolling adapters (`ui::scroll`).
+2. **UI Presentation Layer (`src/ui/`):** Built on GPUI Kit 0.11.0 (`gpui-fast = 0.1.19` runtime via feature `gpui-fast`). Governed by [docs/gpui-kit-reference.md](gpui-kit-reference.md). Encapsulates views, components, dialogs, theme loading, reader state (`ui::reader_state`), and platform-adaptive momentum scrolling adapters (`ui::scroll`).
 3. **Application Orchestration (`src/app/` & `src/main.rs`):** Manages the application window lifecycle, top-level state routing, input dispatch, background decode task scheduling, GPU texture garbage collection, and debounced persistence.
 
 ```text
@@ -160,10 +160,10 @@ Corner radii follow user preferences (`CornerRounding::None`, `Small`, `Medium`,
 
 ## Motion & Animation Architecture
 
-Yomu adheres to a restrained, desktop-native motion language built exclusively on official **GPUI Kit 0.9.0** animation APIs. Motion is applied purposefully for spatial continuity and tactile feedback, never as decorative distraction or performance overhead.
+Yomu adheres to a restrained, desktop-native motion language built exclusively on official **GPUI Kit 0.11.0** animation APIs. Motion is applied purposefully for spatial continuity and tactile feedback, never as decorative distraction or performance overhead.
 
 ### 1. Toolkit Animation Mechanisms
-Animation in Yomu leverages the native capabilities provided by the `gpui-kit` / `gpui-base` / `gpui-component` 0.9.0 ecosystem:
+Animation in Yomu leverages the native capabilities provided by the `gpui-kit` / `gpui-base` / `gpui-component` 0.11.0 ecosystem (detailed in [docs/gpui-kit-reference.md](gpui-kit-reference.md)):
 - **`EffectTransition` (`gpui_kit::base::animation::EffectTransition`):** Declarative, composable transition combinator for GPUI elements. Supports `.fade(from, to)`, `.slide_y(from, to)`, `.slide_x(from, to)`, `.width(from, to)`, `.height(from, to)`, and easing curves (`ease_out_cubic`). Applied directly to elements via `.apply(element, element_id)`.
 - **Value Motion & Springs (`gpui_kit::base::motion::*`):** Pure functional interpolation primitives (`transition`, `spring`, `Presence`, `animate_keyframes`) available for scalar property changes.
 - **`with_animation` Execution Loop:** Native GPUI frame hook that automatically bypasses frames and settles instantaneously when `cx.reduce_motion()` is active or duration is zero.

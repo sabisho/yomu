@@ -3,6 +3,7 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -193,21 +194,19 @@ fn reader_loading(colors: UiColors) -> AnyElement {
         .into_any_element()
 }
 
-fn reader_error(message: impl Into<SharedString>, colors: UiColors) -> AnyElement {
+fn reader_error(message: impl Into<SharedString>, _colors: UiColors) -> AnyElement {
     div()
         .size_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
         .p_4()
         .child(
-            Icon::new(IconName::TriangleAlert)
-                .size(px(28.))
-                .text_color(colors.danger),
+            Alert::error("reader-error", message.into())
+                .title("Reader Error")
+                .max_w(px(420.)),
         )
-        .child(Label::new(message).text_sm().text_color(colors.muted))
         .into_any_element()
 }
 
@@ -229,15 +228,13 @@ fn reader_page_error(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2()
         .p_4()
         .bg(colors.surface)
         .child(
-            Icon::new(IconName::TriangleAlert)
-                .size(px(24.))
-                .text_color(colors.danger),
+            Alert::error("reader-page-error", message.into())
+                .title("Page Error")
+                .max_w(px((width - 32.0).max(120.0))),
         )
-        .child(Label::new(message).text_sm().text_color(colors.muted))
         .into_any_element()
 }
 

@@ -340,11 +340,11 @@ impl Yomu {
             .cloned()
             .or_else(|| built_in_theme(selected_theme));
         if let Some(config) = selected_config {
-            KitTheme::update(cx, |theme| theme.apply_config(&config));
+            KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));
         } else if selected_theme != DEFAULT_THEME_NAME
             && let Some(config) = built_in_theme(DEFAULT_THEME_NAME)
         {
-            KitTheme::update(cx, |theme| theme.apply_config(&config));
+            KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));
             theme_status.get_or_insert_with(|| {
                 format!("Theme “{selected_theme}” was unavailable; using {DEFAULT_THEME_NAME}")
             });

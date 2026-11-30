@@ -8,7 +8,7 @@ Read [GEMINI.md](GEMINI.md) for agent discovery context, [docs/architecture.md](
 
 ## 1. Project at a Glance
 
-Yomu is a minimal, keyboard-first, high-performance desktop manga and comic reader built in safe Rust 2024 on **GPUI Kit 0.9.0** (`gpui-fast = 0.1.13` runtime, feature `"gpui-fast"`) under `#![forbid(unsafe_code)]`. It imports CBZ, CBR, ZIP, and RAR archives as well as image directories, decodes and scales pages on background executors, and persists metadata and progress locally.
+Yomu is a minimal, keyboard-first, high-performance desktop manga and comic reader built in safe Rust 2024 on **GPUI Kit 0.11.0** (`gpui-fast = 0.1.19` runtime, feature `"gpui-fast"`) under `#![forbid(unsafe_code)]`. It imports CBZ, CBR, ZIP, and RAR archives as well as image directories, decodes and scales pages on background executors, and persists metadata and progress locally.
 
 - **Primary Target:** Linux (Wayland-native with X11 fallback; Nix/devenv runtime).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstractions.
@@ -57,14 +57,14 @@ All Rust code must adhere to modern, idiomatic Rust 2024 practices.
 This is one of the most critical rules for Yomu.
 
 **Before Implementing or Modifying UI:**
-1. Inspect the installed toolkit versions in `Cargo.lock` (`gpui-kit = 0.9.0`, `gpui-fast = 0.1.13`).
+1. Inspect the installed toolkit versions in `Cargo.lock` (`gpui-kit = 0.11.0`, `gpui-fast = 0.1.19`) and consult the living catalog in [docs/gpui-kit-reference.md](docs/gpui-kit-reference.md).
 2. Search the existing codebase (`src/ui/`, `src/app/views/`) for established component patterns.
-3. Inspect the installed toolkit source when API availability or behavior is uncertain (`cargo check`, local definitions, or `.agents/skills/gpui-kit/`).
+3. Inspect the installed toolkit source when API availability or behavior is uncertain (`cargo check`, local definitions, `vendor/gpui-component/`, or `.agents/skills/gpui-kit/`).
 4. Identify the most appropriate official component or API for the task.
 5. Prefer native components over custom-built equivalents.
 
 **Mandatory Requirements:**
-- Prefer official GPUI Kit components (`Button`, `ButtonGroup`, `Input`, `DropdownMenu`, `Dialog`, `Kbd`, `ScrollableElement`, `Spinner`) over manual `div()` recreation.
+- Prefer official GPUI Kit components (`Button`, `ButtonGroup`, `Input`, `DropdownMenu`, `Dialog`, `Kbd`, `ScrollableElement`, `Spinner`, `GroupBox`, `Switch`, `Table`, `Tag`) over manual `div()` recreation.
 - Use native APIs for buttons, menus, dropdowns, dialogs, navigation, inputs, selectors, lists, loading indicators, and animations.
 - Prefer native toolkit defaults, behavior, state management, and interaction patterns.
 - Never recreate functionality already provided by a suitable native component.
@@ -72,7 +72,7 @@ This is one of the most critical rules for Yomu.
 - Never modify vendored GPUI or GPUI Kit source code in `vendor/`.
 - Never invent APIs or assume features exist in unreleased toolkit versions.
 - Do not introduce custom workarounds simply because a native component looks or behaves slightly differently; accept minor visual differences when adopting official components provided functionality is preserved.
-- **Never build a second UI framework or design system on top of GPUI Kit.**
+- **Never build a second UI framework or design system on top of GPUI Kit.** Any custom UI component must follow the justification protocol and be tracked in the Custom Component Registry in [docs/gpui-kit-reference.md](docs/gpui-kit-reference.md).
 
 ### Rule 4 — Maximum Practical Performance
 Performance is a first-class engineering requirement.

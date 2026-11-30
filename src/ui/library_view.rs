@@ -7,15 +7,17 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::{Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement,
-    ObjectFit, Pixels, SharedString, Styled, Window, div, img, px,
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, InteractiveElement, ObjectFit,
+    Pixels, SharedString, Styled, Window, div, img, px,
 };
 
 use crate::library::{Book, SortBy, SortDirection, ThumbnailSize};
@@ -56,32 +58,16 @@ pub fn book_format_label(book: &Book) -> &'static str {
     }
 }
 
-fn library_grid_card(
-    id: impl Into<ElementId>,
-    card_w: f32,
-    radius: Pixels,
-    border_px: f32,
-    is_selected: bool,
-    background: Hsla,
-    border_color: Hsla,
-) -> gpui_kit::Stateful<Div> {
+/// Borderless poster tile container for grid items (cover frame + metadata below).
+fn library_poster_tile(id: impl Into<ElementId>, card_w: f32) -> gpui_kit::Stateful<Div> {
     div()
         .id(id)
         .w(px(card_w))
         .flex_none()
         .flex()
         .flex_col()
-        .rounded(radius)
-        .bg(background)
-        .border(px(if is_selected {
-            border_px.max(1.5)
-        } else if border_px > 0.0 {
-            border_px
-        } else {
-            0.0
-        }))
-        .border_color(border_color)
-        .overflow_hidden()
+        .gap_2()
+        .cursor_pointer()
 }
 
 /// The selection state of a group or series folder card, derived from its member volumes.
@@ -481,7 +467,7 @@ pub struct BookCardProps<'a> {
     pub meta: Option<&'a CachedBookMeta>,
 }
 
-/// Renders a single book grid card.
+/// Renders a single book grid poster tile.
 pub fn render_book_card(
     props: BookCardProps,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -494,189 +480,154 @@ pub fn render_book_card(
     let border_px = props.border_px;
     let is_selected = props.is_selected;
     let colors = props.colors;
-    let inner_radius = (radius - px(border_px)).max(px(0.));
     let progress = book.progress();
     let total = book.page_count;
     let current = book.display_page_number();
     let format_label = book_format_label(book);
+    let title: SharedString = props
+        .meta
+        .map(|m| m.title.clone())
+        .unwrap_or_else(|| book.title.clone().into());
+    let subtitle: SharedString = props
+        .meta
+        .map(|m| m.grid_subtitle.clone())
+        .unwrap_or_else(|| {
+            if let Some(series) = book.series.as_deref() {
+                format!("{series} · {total} pages").into()
+            } else if book.opened {
+                format!("Page {current} of {total}").into()
+            } else {
+                format!("{total} pages").into()
+            }
+        });
 
-    library_grid_card(
-        (ElementId::from("manga-item"), book.id.as_str()),
-        card_w,
-        radius,
-        border_px,
-        is_selected,
-        if is_selected {
-            with_alpha(colors.accent, 0.12).into()
-        } else {
-            with_alpha(colors.surface, 0.85).into()
-        },
-        if is_selected {
-            colors.accent
-        } else {
-            colors.border
-        },
-    )
-    .cursor_pointer()
-    .hover(|this| {
-        this.border_color(colors.accent)
-            .shadow_md()
-            .bg(colors.surface)
-    })
-    .on_click(on_click)
-    .context_menu(context_menu)
-    .child(
-        div()
-            .id((ElementId::from("manga-cover"), book.id.as_str()))
-            .relative()
-            .w_full()
-            .h(px(cover_h))
-            .rounded_t(inner_radius)
-            .bg(with_alpha(colors.foreground, 0.04))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                img(props.cover_path)
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .rounded_t(inner_radius),
-            )
-            // 1. Format tag overlay (top-left of cover)
-            .child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .left_2()
-                    .px_1p5()
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .bg(with_alpha(colors.background, 0.8))
-                    .border_1()
-                    .border_color(with_alpha(colors.border, 0.6))
-                    .text_color(colors.muted)
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .child(format_label),
-            )
-            // 2. Selection indicator (top-right of cover)
-            .children(is_selected.then(|| {
-                div().absolute().top_2().right_2().child(selection_checkbox(
-                    (ElementId::from("card-check"), book.id.as_str()),
-                    true,
-                    false,
-                ))
-            }))
-            // 3. Selection tint over cover
-            .children(is_selected.then(|| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(with_alpha(colors.accent, 0.15))
-            }))
-            // 4. In-progress bottom accent bar & page indicator pill on cover
-            .children((book.opened && total > 0).then(|| {
-                let page_badge = props
-                    .meta
-                    .and_then(|m| m.page_badge.clone())
-                    .unwrap_or_else(|| format!("{current}/{total}").into());
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div().w_full().flex().justify_end().p_1p5().child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(with_alpha(colors.background, 0.85))
-                                .text_color(colors.foreground)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(page_badge),
-                        ),
-                    )
-            })),
-    )
-    .child(
-        div()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .truncate()
-                    .child(
-                        props
-                            .meta
-                            .map(|m| m.title.clone())
-                            .unwrap_or_else(|| book.title.clone().into()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div().text_xs().text_color(colors.muted).truncate().child(
-                            props
-                                .meta
-                                .map(|m| m.grid_subtitle.clone())
-                                .unwrap_or_else(|| {
-                                    if let Some(series) = book.series.as_deref() {
-                                        format!("{series} · {total} pages").into()
-                                    } else if book.opened {
-                                        format!("Page {current} of {total}").into()
-                                    } else {
-                                        format!("{total} pages").into()
-                                    }
-                                }),
-                        ),
-                    )
-                    .children(book.opened.then(|| {
-                        let pct = props
-                            .meta
-                            .and_then(|m| m.progress_pct.clone())
-                            .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into());
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.accent)
-                            .child(pct)
-                    })),
-            )
-            .children(book.opened.then(|| {
-                div().w_full().pt_1().child(
-                    Progress::new((ElementId::from("card-prog"), book.id.as_str()))
-                        .value(progress * 100.0)
-                        .h(px(3.))
+    library_poster_tile((ElementId::from("manga-item"), book.id.as_str()), card_w)
+        .on_click(on_click)
+        .context_menu(context_menu)
+        .child(
+            div()
+                .id((ElementId::from("manga-cover"), book.id.as_str()))
+                .relative()
+                .w_full()
+                .h(px(cover_h))
+                .rounded(radius)
+                .bg(with_alpha(colors.surface, 0.5))
+                .border(px(if is_selected {
+                    border_px.max(2.0)
+                } else {
+                    border_px.max(1.0)
+                }))
+                .border_color(if is_selected {
+                    colors.accent.into()
+                } else {
+                    with_alpha(colors.border, 0.5)
+                })
+                .hover(|this| this.border_color(colors.accent))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Skeleton::new().absolute().size_full().rounded(radius))
+                .child(
+                    img(props.cover_path)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
                         .rounded(radius),
                 )
-            })),
-    )
-    .into_any_element()
+                // 1. Format tag overlay (top-left of cover)
+                .child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_2()
+                        .child(Tag::secondary().small().child(format_label)),
+                )
+                // 2. Selection indicator (top-right of cover)
+                .children(is_selected.then(|| {
+                    div().absolute().top_2().right_2().child(selection_checkbox(
+                        (ElementId::from("card-check"), book.id.as_str()),
+                        true,
+                        false,
+                    ))
+                }))
+                // 3. Selection tint over cover
+                .children(is_selected.then(|| {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(with_alpha(colors.accent, 0.15))
+                }))
+                // 4. In-progress page indicator pill on cover
+                .children((book.opened && total > 0).then(|| {
+                    let page_badge = props
+                        .meta
+                        .and_then(|m| m.page_badge.clone())
+                        .unwrap_or_else(|| format!("{current}/{total}").into());
+                    div()
+                        .absolute()
+                        .bottom_1p5()
+                        .right_1p5()
+                        .child(Tag::secondary().small().child(page_badge))
+                })),
+        )
+        .child(
+            div()
+                .px_0p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    Label::new(title)
+                        .id((ElementId::from("card-title"), book.id.as_str()))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.foreground)
+                        .truncate(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Label::new(subtitle)
+                                .id((ElementId::from("card-sub"), book.id.as_str()))
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .truncate(),
+                        )
+                        .children(book.opened.then(|| {
+                            let pct = props
+                                .meta
+                                .and_then(|m| m.progress_pct.clone())
+                                .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into());
+                            Label::new(pct)
+                                .id((ElementId::from("card-pct"), book.id.as_str()))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.accent)
+                        })),
+                )
+                .children(book.opened.then(|| {
+                    div().w_full().pt_1().child(
+                        Progress::new((ElementId::from("card-prog"), book.id.as_str()))
+                            .value(progress * 100.0)
+                            .h(px(3.))
+                            .rounded(radius),
+                    )
+                })),
+        )
+        .into_any_element()
 }
 
-/// Renders a single book list row.
+/// Renders a single book list row using native `ListItem` styling and selection states.
 pub fn render_book_list_row(
     book: &Book,
     cover_path: PathBuf,
     thumb_size: ThumbnailSize,
     radius: Pixels,
-    border_px: f32,
+    _border_px: f32,
     is_selected: bool,
     colors: UiColors,
     meta: Option<&CachedBookMeta>,
@@ -691,159 +642,138 @@ pub fn render_book_list_row(
     let display_title: SharedString = meta
         .map(|m| m.title.clone())
         .unwrap_or_else(|| book.title.clone().into());
+    let subtitle: SharedString = meta.map(|m| m.list_subtitle.clone()).unwrap_or_else(|| {
+        if book.opened {
+            format!("Page {current} of {total} · {:.0}%", progress * 100.0).into()
+        } else {
+            format!("{total} pages").into()
+        }
+    });
+    let thumb_radius = px(f32::from(radius).min(4.));
+    let book_id = book.id.clone();
+    let pct_label: Option<SharedString> = book.opened.then(|| {
+        meta.and_then(|m| m.progress_pct.clone())
+            .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into())
+    });
+    let opened = book.opened;
 
     ListItem::new((ElementId::from("manga-item"), book.id.as_str()))
         .h(px(row_height))
         .px_3p5()
         .rounded(radius)
+        .accessibility_label(display_title.clone())
         .selected(is_selected)
-        .bg(if is_selected {
-            with_alpha(colors.accent, 0.12)
-        } else {
-            with_alpha(colors.surface, 0.85)
-        })
-        .border(px(if is_selected {
-            border_px.max(1.5)
-        } else {
-            border_px.max(1.0)
-        }))
-        .border_color(if is_selected {
-            colors.accent
-        } else {
-            colors.border
-        })
         .on_click(on_click)
-        .context_menu(context_menu)
-        .child(
+        .suffix(move |_, _| {
             div()
-                .size_full()
                 .flex()
                 .items_center()
-                .justify_between()
                 .gap_3()
-                .child(
+                .flex_none()
+                .children(opened.then(|| {
+                    let pct = pct_label.clone().unwrap_or_default();
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .min_w_0()
-                        .flex_1()
-                        .children(is_selected.then(|| {
-                            selection_checkbox(
-                                (ElementId::from("row-check"), book.id.as_str()),
-                                true,
-                                false,
-                            )
-                        }))
+                        .gap_2()
                         .child(
-                            div()
-                                .id((ElementId::from("manga-cover"), book.id.as_str()))
-                                .w(px(cover_w))
-                                .h(px(cover_h))
-                                .flex_none()
-                                .rounded(px(f32::from(radius).min(4.)))
-                                .bg(with_alpha(colors.foreground, 0.04))
-                                .overflow_hidden()
-                                .child(
-                                    img(cover_path)
-                                        .size_full()
-                                        .rounded(px(f32::from(radius).min(4.)))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                            Progress::new((ElementId::from("list-prog"), book_id.as_str()))
+                                .value(progress * 100.0)
+                                .w(px(90.)),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.foreground)
-                                        .truncate()
-                                        .child(display_title),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(colors.muted)
-                                        .child(
-                                            Tag::secondary().small().child(book_format_label(book)),
-                                        )
-                                        .children(
-                                            meta.and_then(|m| m.series_tag.clone())
-                                                .or_else(|| {
-                                                    book.series
-                                                        .as_deref()
-                                                        .map(|s| SharedString::from(s.to_string()))
-                                                })
-                                                .map(|s| Tag::secondary().small().child(s)),
-                                        )
-                                        .child(div().truncate().child(
-                                            meta.map(|m| m.list_subtitle.clone()).unwrap_or_else(
-                                                || {
-                                                    if book.opened {
-                                                        format!(
-                                                            "Page {current} of {total} · {:.0}%",
-                                                            progress * 100.0
-                                                        )
-                                                        .into()
-                                                    } else {
-                                                        format!("{total} pages").into()
-                                                    }
-                                                },
-                                            ),
-                                        )),
-                                ),
+                            Label::new(pct)
+                                .id((ElementId::from("list-pct"), book_id.as_str()))
+                                .w(px(34.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted),
+                        )
+                }))
+                .child(if progress >= 1.0 {
+                    Tag::success().small().child("Completed")
+                } else if opened {
+                    Tag::primary().small().child("Reading")
+                } else {
+                    Tag::secondary().small().child("Unread")
+                })
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .min_w_0()
+                .flex_1()
+                .children(is_selected.then(|| {
+                    selection_checkbox(
+                        (ElementId::from("row-check"), book.id.as_str()),
+                        true,
+                        false,
+                    )
+                }))
+                .child(
+                    div()
+                        .id((ElementId::from("manga-cover"), book.id.as_str()))
+                        .w(px(cover_w))
+                        .h(px(cover_h))
+                        .flex_none()
+                        .rounded(thumb_radius)
+                        .overflow_hidden()
+                        .relative()
+                        .child(Skeleton::new().absolute().size_full().rounded(thumb_radius))
+                        .child(
+                            img(cover_path)
+                                .size_full()
+                                .rounded(thumb_radius)
+                                .object_fit(ObjectFit::Contain),
                         ),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_3()
-                        .flex_none()
-                        .children(book.opened.then(|| {
-                            let pct = meta
-                                .and_then(|m| m.progress_pct.clone())
-                                .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into());
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            Label::new(display_title)
+                                .id((ElementId::from("list-title"), book.id.as_str()))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground)
+                                .truncate(),
+                        )
+                        .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    Progress::new((ElementId::from("list-prog"), book.id.as_str()))
-                                        .value(progress * 100.0)
-                                        .w(px(90.)),
+                                .child(Tag::secondary().small().child(book_format_label(book)))
+                                .children(
+                                    meta.and_then(|m| m.series_tag.clone())
+                                        .or_else(|| {
+                                            book.series
+                                                .as_deref()
+                                                .map(|s| SharedString::from(s.to_string()))
+                                        })
+                                        .map(|s| Tag::secondary().small().child(s)),
                                 )
                                 .child(
-                                    div()
-                                        .w(px(34.))
+                                    Label::new(subtitle)
+                                        .id((ElementId::from("list-sub"), book.id.as_str()))
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted)
-                                        .child(pct),
-                                )
-                        }))
-                        .child(if progress >= 1.0 {
-                            Tag::success().small().child("Completed")
-                        } else if book.opened {
-                            Tag::primary().small().child("Reading")
-                        } else {
-                            Tag::secondary().small().child("Unread")
-                        }),
+                                        .truncate(),
+                                ),
+                        ),
                 ),
         )
+        .context_menu(context_menu)
         .into_any_element()
 }
 
-/// Renders a series or directory folder grid card.
+/// Renders a series or directory folder grid poster tile.
 pub fn render_folder_card(
     group_key: &str,
     group_name: &str,
@@ -859,162 +789,137 @@ pub fn render_folder_card(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     context_menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
-    let inner_radius = (radius - px(border_px)).max(px(0.));
     let is_selected = selection_state != GroupSelectionState::Unselected;
+    let display_name: SharedString = meta
+        .map(|m| m.name_shared.clone())
+        .unwrap_or_else(|| group_name.to_string().into());
+    let subtitle: SharedString = meta.map(|m| m.card_subtitle.clone()).unwrap_or_else(|| {
+        format!(
+            "{count} {} · Series",
+            if count == 1 { "volume" } else { "volumes" }
+        )
+        .into()
+    });
 
-    library_grid_card(
-        (ElementId::from("folder"), group_key),
-        card_w,
-        radius,
-        border_px,
-        is_selected,
-        match selection_state {
-            GroupSelectionState::FullySelected => with_alpha(colors.accent, 0.12).into(),
-            GroupSelectionState::PartiallySelected => with_alpha(colors.accent, 0.08).into(),
-            GroupSelectionState::Unselected => with_alpha(colors.surface, 0.85).into(),
-        },
-        if is_selected {
-            colors.accent
-        } else {
-            colors.border
-        },
-    )
-    .cursor_pointer()
-    .hover(|this| {
-        this.border_color(colors.accent)
-            .shadow_md()
-            .bg(colors.surface)
-    })
-    .on_click(on_click)
-    .context_menu(context_menu)
-    // Cover container
-    .child(
-        div()
-            .relative()
-            .w_full()
-            .h(px(cover_h))
-            .rounded_t(inner_radius)
-            .bg(with_alpha(colors.foreground, 0.04))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                img(cover_path)
-                    .size_full()
-                    .rounded_t(inner_radius)
-                    .object_fit(ObjectFit::Cover),
-            )
-            // Selection tint over cover
-            .children(match selection_state {
-                GroupSelectionState::FullySelected => Some(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
+    library_poster_tile((ElementId::from("folder"), group_key), card_w)
+        .on_click(on_click)
+        .context_menu(context_menu)
+        // Cover container
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(cover_h))
+                .rounded(radius)
+                .bg(with_alpha(colors.surface, 0.5))
+                .border(px(if is_selected {
+                    border_px.max(2.0)
+                } else {
+                    border_px.max(1.0)
+                }))
+                .border_color(if is_selected {
+                    colors.accent.into()
+                } else {
+                    with_alpha(colors.border, 0.5)
+                })
+                .hover(|this| this.border_color(colors.accent))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Skeleton::new().absolute().size_full().rounded(radius))
+                .child(
+                    img(cover_path)
                         .size_full()
-                        .bg(with_alpha(colors.accent, 0.15)),
-                ),
-                GroupSelectionState::PartiallySelected => Some(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(with_alpha(colors.accent, 0.08)),
-                ),
-                GroupSelectionState::Unselected => None,
-            })
-            // Top-left folder badge
-            .child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .left_2()
-                    .px_2()
-                    .py(px(1.5))
-                    .rounded(px(4.))
-                    .bg(with_alpha(colors.background, 0.8))
-                    .border_1()
-                    .border_color(with_alpha(colors.border, 0.6))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .size(px(12.))
-                            .text_color(colors.accent),
-                    )
-                    .child(
+                        .rounded(radius)
+                        .object_fit(ObjectFit::Cover),
+                )
+                // Selection tint over cover
+                .children(match selection_state {
+                    GroupSelectionState::FullySelected => Some(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.foreground)
+                            .absolute()
+                            .inset_0()
+                            .bg(with_alpha(colors.accent, 0.15)),
+                    ),
+                    GroupSelectionState::PartiallySelected => Some(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(with_alpha(colors.accent, 0.08)),
+                    ),
+                    GroupSelectionState::Unselected => None,
+                })
+                // Top-left folder tag
+                .child(
+                    div().absolute().top_2().left_2().child(
+                        Tag::secondary()
+                            .small()
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .size(px(11.))
+                                    .text_color(colors.accent),
+                            )
                             .child("SERIES"),
                     ),
-            )
-            // Top-right volume count badge + selection indicator
-            .child(
-                div()
-                    .absolute()
-                    .top_2()
-                    .right_2()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(if let Some(m) = meta {
-                        stat_badge_label(m.count_badge.clone(), false, colors, radius)
-                            .into_any_element()
-                    } else {
-                        stat_badge(count, false, colors, radius).into_any_element()
-                    })
-                    .children(match selection_state {
-                        GroupSelectionState::FullySelected => Some(selection_checkbox(
-                            (ElementId::from("folder-card-check"), group_key),
-                            true,
-                            false,
-                        )),
-                        GroupSelectionState::PartiallySelected => Some(selection_checkbox(
-                            (ElementId::from("folder-card-check"), group_key),
-                            false,
-                            true,
-                        )),
-                        GroupSelectionState::Unselected => None,
-                    }),
-            ),
-    )
-    // Metadata container below cover
-    .child(
-        div()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .truncate()
-                    .child(
-                        meta.map(|m| m.name_shared.clone())
-                            .unwrap_or_else(|| group_name.to_string().into()),
-                    ),
-            )
-            .child(div().text_xs().text_color(colors.muted).truncate().child(
-                meta.map(|m| m.card_subtitle.clone()).unwrap_or_else(|| {
-                    format!(
-                        "{count} {} · Series",
-                        if count == 1 { "volume" } else { "volumes" }
-                    )
-                    .into()
-                }),
-            )),
-    )
-    .into_any_element()
+                )
+                // Top-right volume count badge + selection indicator
+                .child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(if let Some(m) = meta {
+                            stat_badge_label(m.count_badge.clone(), false, colors, radius)
+                                .into_any_element()
+                        } else {
+                            stat_badge(count, false, colors, radius).into_any_element()
+                        })
+                        .children(match selection_state {
+                            GroupSelectionState::FullySelected => Some(selection_checkbox(
+                                (ElementId::from("folder-card-check"), group_key),
+                                true,
+                                false,
+                            )),
+                            GroupSelectionState::PartiallySelected => Some(selection_checkbox(
+                                (ElementId::from("folder-card-check"), group_key),
+                                false,
+                                true,
+                            )),
+                            GroupSelectionState::Unselected => None,
+                        }),
+                ),
+        )
+        // Metadata below cover
+        .child(
+            div()
+                .px_0p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    Label::new(display_name)
+                        .id((ElementId::from("folder-title"), group_key))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.foreground)
+                        .truncate(),
+                )
+                .child(
+                    Label::new(subtitle)
+                        .id((ElementId::from("folder-sub"), group_key))
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .truncate(),
+                ),
+        )
+        .into_any_element()
 }
 
-/// Renders a series or directory folder list row.
+/// Renders a series or directory folder list row using native `ListItem` styling and selection states.
 pub fn render_folder_list_row(
     group_key: &str,
     group_name: &str,
@@ -1022,7 +927,7 @@ pub fn render_folder_list_row(
     cover_path: PathBuf,
     thumb_size: ThumbnailSize,
     radius: Pixels,
-    border_px: f32,
+    _border_px: f32,
     selection_state: GroupSelectionState,
     colors: UiColors,
     meta: Option<&CachedFolderMeta>,
@@ -1031,127 +936,111 @@ pub fn render_folder_list_row(
 ) -> AnyElement {
     let (cover_w, cover_h) = crate::ui::components::list_thumbnail_dimensions(thumb_size);
     let row_height = crate::ui::components::list_row_height(thumb_size);
-    let is_selected = selection_state != GroupSelectionState::Unselected;
+    let thumb_radius = px(f32::from(radius).min(4.));
+    let display_name: SharedString = meta
+        .map(|m| m.name_shared.clone())
+        .unwrap_or_else(|| group_name.to_string().into());
+    let subtitle: SharedString = meta
+        .map(|m| m.list_subtitle.clone())
+        .unwrap_or_else(|| format!("{count} volumes · Series folder").into());
+    let count_badge = meta.map(|m| m.count_badge.clone());
+
     ListItem::new((ElementId::from("folder-item"), group_key))
         .h(px(row_height))
         .px_3p5()
         .rounded(radius)
-        .selected(is_selected)
-        .bg(match selection_state {
-            GroupSelectionState::FullySelected => with_alpha(colors.accent, 0.12),
-            GroupSelectionState::PartiallySelected => with_alpha(colors.accent, 0.08),
-            GroupSelectionState::Unselected => with_alpha(colors.surface, 0.85),
-        })
-        .border(px(if is_selected {
-            border_px.max(1.5)
-        } else {
-            border_px.max(1.0)
-        }))
-        .border_color(if is_selected {
-            colors.accent
-        } else {
-            colors.border
-        })
+        .accessibility_label(display_name.clone())
+        .selected(selection_state == GroupSelectionState::FullySelected)
+        .secondary_selected(selection_state == GroupSelectionState::PartiallySelected)
         .on_click(on_click)
-        .context_menu(context_menu)
-        .child(
+        .suffix(move |_, _| {
             div()
-                .size_full()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_2p5()
+                .flex_none()
+                .child(if let Some(badge) = &count_badge {
+                    stat_badge_label(badge.clone(), false, colors, radius).into_any_element()
+                } else {
+                    stat_badge(count, false, colors, radius).into_any_element()
+                })
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(px(16.))
+                        .text_color(colors.muted),
+                )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
                 .gap_3()
+                .min_w_0()
+                .flex_1()
+                .children(match selection_state {
+                    GroupSelectionState::FullySelected => Some(selection_checkbox(
+                        (ElementId::from("folder-row-check"), group_key),
+                        true,
+                        false,
+                    )),
+                    GroupSelectionState::PartiallySelected => Some(selection_checkbox(
+                        (ElementId::from("folder-row-check"), group_key),
+                        false,
+                        true,
+                    )),
+                    GroupSelectionState::Unselected => None,
+                })
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w_0()
-                        .flex_1()
-                        .children(match selection_state {
-                            GroupSelectionState::FullySelected => Some(selection_checkbox(
-                                (ElementId::from("folder-row-check"), group_key),
-                                true,
-                                false,
-                            )),
-                            GroupSelectionState::PartiallySelected => Some(selection_checkbox(
-                                (ElementId::from("folder-row-check"), group_key),
-                                false,
-                                true,
-                            )),
-                            GroupSelectionState::Unselected => None,
-                        })
+                        .w(px(cover_w))
+                        .h(px(cover_h))
+                        .flex_none()
+                        .rounded(thumb_radius)
+                        .overflow_hidden()
+                        .relative()
+                        .child(Skeleton::new().absolute().size_full().rounded(thumb_radius))
                         .child(
-                            div()
-                                .w(px(cover_w))
-                                .h(px(cover_h))
-                                .flex_none()
-                                .rounded(px(f32::from(radius).min(4.)))
-                                .bg(with_alpha(colors.foreground, 0.04))
-                                .overflow_hidden()
-                                .child(
-                                    img(cover_path)
-                                        .size_full()
-                                        .rounded(px(f32::from(radius).min(4.)))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            Icon::new(IconName::Folder)
-                                                .size(px(14.))
-                                                .text_color(colors.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors.foreground)
-                                                .truncate()
-                                                .child(
-                                                    meta.map(|m| m.name_shared.clone())
-                                                        .unwrap_or_else(|| {
-                                                            group_name.to_string().into()
-                                                        }),
-                                                ),
-                                        ),
-                                )
-                                .child(div().text_xs().text_color(colors.muted).truncate().child(
-                                    meta.map(|m| m.list_subtitle.clone()).unwrap_or_else(|| {
-                                        format!("{count} volumes · Series folder").into()
-                                    }),
-                                )),
+                            img(cover_path)
+                                .size_full()
+                                .rounded(thumb_radius)
+                                .object_fit(ObjectFit::Contain),
                         ),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .flex_none()
-                        .child(if let Some(m) = meta {
-                            stat_badge_label(m.count_badge.clone(), false, colors, radius)
-                                .into_any_element()
-                        } else {
-                            stat_badge(count, false, colors, radius).into_any_element()
-                        })
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
                         .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(16.))
-                                .text_color(colors.muted),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::Folder)
+                                        .size(px(14.))
+                                        .text_color(colors.accent),
+                                )
+                                .child(
+                                    Label::new(display_name)
+                                        .id((ElementId::from("folder-list-title"), group_key))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            Label::new(subtitle)
+                                .id((ElementId::from("folder-list-sub"), group_key))
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .truncate(),
                         ),
                 ),
         )
+        .context_menu(context_menu)
         .into_any_element()
 }

@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::prelude::*;
@@ -128,14 +130,20 @@ pub fn render_manga_details(
                         } else {
                             div()
                                 .size_full()
-                                .bg(with_alpha(colors.foreground, 0.04))
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                                .relative()
+                                .child(Skeleton::new().size_full())
                                 .child(
-                                    Icon::new(IconName::BookOpen)
-                                        .size(px(48.))
-                                        .text_color(colors.muted),
+                                    div()
+                                        .absolute()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::BookOpen)
+                                                .size(px(48.))
+                                                .text_color(colors.muted),
+                                        ),
                                 )
                                 .into_any_element()
                         }),
@@ -181,12 +189,11 @@ pub fn render_manga_details(
                                     ),
                                 )
                                 .child(
-                                    div()
+                                    Collapsible::new()
+                                        .open(props.synopsis_expanded)
                                         .pt_2()
-                                        .flex()
-                                        .flex_col()
-                                        .items_start()
                                         .gap_1()
+                                        .items_start()
                                         .child(
                                             div()
                                                 .text_xs()
@@ -196,15 +203,19 @@ pub fn render_manga_details(
                                                 .child(synopsis),
                                         )
                                         .child(
-                                            Button::new("toggle-synopsis-btn")
-                                                .ghost()
-                                                .small()
-                                                .label(if props.synopsis_expanded {
-                                                    "Read less"
-                                                } else {
-                                                    "Read more"
-                                                })
-                                                .on_click(on_toggle_synopsis),
+                                            div()
+                                                .debug_selector(|| "toggle-synopsis-btn".into())
+                                                .child(
+                                                    Button::new("toggle-synopsis-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .label(if props.synopsis_expanded {
+                                                            "Read less"
+                                                        } else {
+                                                            "Read more"
+                                                        })
+                                                        .on_click(on_toggle_synopsis),
+                                                ),
                                         ),
                                 ),
                         )

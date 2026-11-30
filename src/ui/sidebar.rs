@@ -64,7 +64,7 @@ pub fn render_sidebar(
                 .h(TOOLBAR_HEIGHT)
                 .w_full()
                 .when(cfg!(target_os = "macos"), |s| s.pl(px(80.)))
-                .when(!cfg!(target_os = "macos"), |s| s.px_3())
+                .when(!cfg!(target_os = "macos"), |s| s.px_2())
                 .items_center()
                 .when(!props.collapsed, |this| {
                     this.child(
@@ -231,23 +231,16 @@ pub fn render_sidebar(
                     btn.on_click(move |e, window, cx| on_settings(e, window, cx))
                 });
 
-            div()
+            v_flex()
                 .w_full()
-                .when(props.collapsed, |this| this.px_2())
-                .when(!props.collapsed, |this| this.px_3())
-                .pb_3()
                 .pt_2()
+                .gap(SPACE_SM)
                 .border_t_1()
                 .border_color(colors.border)
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(SPACE_SM)
-                        .when(!props.collapsed, |this| this.items_start())
-                        .when(props.collapsed, |this| this.items_center())
-                        .child(import_btn)
-                        .child(settings_btn),
-                )
+                .when(!props.collapsed, |this| this.items_start())
+                .when(props.collapsed, |this| this.items_center())
+                .child(import_btn)
+                .child(settings_btn)
         })
         .into_any_element()
 }

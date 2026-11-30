@@ -541,8 +541,9 @@ impl Reader {
             }
             let width = (vp.width * self.zoom).max(1.0);
             let page = self.page.min(self.total - 1);
-            let target_ready = self.pages.is_some()
-                && (self.orig_sizes.get(page).is_some() || self.failed.contains_key(&page));
+            let target_ready = (self.pages.is_some() || !self.orig_sizes.is_empty())
+                && (self.orig_sizes.get(page).copied().flatten().is_some()
+                    || self.failed.contains_key(&page));
             if target_ready && let Some(arrive) = self.arrive.take() {
                 let (top, page_h) = {
                     let cache = self.ensure_continuous_cache(vp);

@@ -15,6 +15,7 @@ use std::{
 
 use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, KeyBinding, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Point, ScrollDelta,
@@ -192,7 +193,7 @@ impl Yomu {
         self.toast = Some(msg.clone());
         let _ = self.window_handle.update(cx, |_, window, cx| {
             if let Some(Some(_)) = window.root::<gpui_kit::component::Root>() {
-                window.push_notification(msg, cx);
+                window.push_notification(Notification::info(msg), cx);
             }
         });
         cx.notify();
@@ -823,7 +824,7 @@ impl Render for Yomu {
         if let Some(msg) = self.pending_startup_toast.take()
             && matches!(window.root::<gpui_kit::component::Root>(), Some(Some(_)))
         {
-            window.push_notification(msg, cx);
+            window.push_notification(Notification::info(msg), cx);
         }
         if let Some(target_y) = self.reader_scroll_sync.take()
             && let Some(reader) = self.reader.as_mut()
