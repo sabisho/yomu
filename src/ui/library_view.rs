@@ -502,6 +502,8 @@ pub fn render_book_card(
         });
 
     library_poster_tile((ElementId::from("manga-item"), book.id.as_str()), card_w)
+        .role(gpui_kit::Role::ListItem)
+        .aria_label(title.clone())
         .on_click(on_click)
         .context_menu(context_menu)
         .child(
@@ -802,6 +804,8 @@ pub fn render_folder_card(
     });
 
     library_poster_tile((ElementId::from("folder"), group_key), card_w)
+        .role(gpui_kit::Role::ListItem)
+        .aria_label(display_name.clone())
         .on_click(on_click)
         .context_menu(context_menu)
         // Cover container

@@ -248,10 +248,9 @@ impl Yomu {
                 .flex_shrink_0()
                 .child(
                     StatusBar::new()
-                        .child(
+                        .left(
                             div()
                                 .debug_selector(|| "status-view-title".into())
-                                .w_full()
                                 .min_w_0()
                                 .truncate()
                                 .text_color(colors.foreground)

@@ -83,11 +83,12 @@ pub fn render_main_toolbar(
         .content(
             ToolbarGroup::new("toolbar-nav-group")
                 .label("Navigation")
+                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                 .flex_1()
                 .min_w_0()
                 .items_center()
                 .gap(SPACE_SM)
-                .content(toolbar_icon_button(
+                .child(toolbar_icon_button(
                     "toolbar-sidebar-toggle",
                     IconName::PanelLeft,
                     "Toggle sidebar",
@@ -95,15 +96,16 @@ pub fn render_main_toolbar(
                     on_toggle_sidebar,
                 ))
                 .when(props.can_go_back, |this| {
-                    this.content(div().debug_selector(|| "group-back".into()).child(
+                    this.child(
                         toolbar_icon_button(
                             "group-back",
                             IconName::ChevronLeft,
                             "Back to library",
                             props.radius,
                             on_back,
-                        ),
-                    ))
+                        )
+                        .debug_selector(|| "group-back".into()),
+                    )
                 }),
         )
         // Center: Search input, responsive up to the preferred reading width.
@@ -152,6 +154,7 @@ pub fn render_main_toolbar(
         .content(
             ToolbarGroup::new("toolbar-actions-group")
                 .label("Actions")
+                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                 .when(props.selection_count == 0, |this| this.flex_1().min_w_0())
                 .when(props.selection_count > 0, |this| this.flex_none())
                 .items_center()
@@ -170,70 +173,65 @@ pub fn render_main_toolbar(
                             .text_color(colors.foreground)
                             .child(format!("{} selected", props.selection_count)),
                     )
-                    .content(if is_all_selected {
-                        div().debug_selector(|| "unselect-all".into()).child(
-                            Button::new("unselect-all")
-                                .ghost()
-                                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(button_radius))
-                                .icon(control_icon(IconName::ListX))
-                                .label("Unselect all")
-                                .tooltip("Clear selection")
-                                .on_click(move |e, window, cx| {
-                                    if let Some(f) = on_unselect_all.as_ref() {
-                                        f(e, window, cx);
-                                    }
-                                }),
-                        )
+                    .child(if is_all_selected {
+                        Button::new("unselect-all")
+                            .debug_selector(|| "unselect-all".into())
+                            .ghost()
+                            .rounded(ButtonRounded::Size(button_radius))
+                            .icon(control_icon(IconName::ListX))
+                            .label("Unselect all")
+                            .tooltip("Clear selection")
+                            .on_click(move |e, window, cx| {
+                                if let Some(f) = on_unselect_all.as_ref() {
+                                    f(e, window, cx);
+                                }
+                            })
                     } else {
-                        div().debug_selector(|| "select-all".into()).child(
-                            Button::new("select-all")
-                                .ghost()
-                                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(button_radius))
-                                .icon(control_icon(IconName::ListChecks))
-                                .label("Select all")
-                                .tooltip("Select all in view")
-                                .on_click(move |e, window, cx| {
-                                    if let Some(f) = on_select_all.as_ref() {
-                                        f(e, window, cx);
-                                    }
-                                }),
-                        )
+                        Button::new("select-all")
+                            .debug_selector(|| "select-all".into())
+                            .ghost()
+                            .rounded(ButtonRounded::Size(button_radius))
+                            .icon(control_icon(IconName::ListChecks))
+                            .label("Select all")
+                            .tooltip("Select all in view")
+                            .on_click(move |e, window, cx| {
+                                if let Some(f) = on_select_all.as_ref() {
+                                    f(e, window, cx);
+                                }
+                            })
                     })
+                    // Keep `.danger()` via `.content(...)` so `ToolbarGroup::child`
+                    // (`prepare_for_toolbar`) does not override it to `.ghost()`.
                     .content(
-                        div().debug_selector(|| "select-remove".into()).child(
-                            Button::new("select-remove")
-                                .danger()
-                                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(button_radius))
-                                .icon(control_icon(IconName::Trash))
-                                .label("Remove")
-                                .tooltip("Remove selected books from library")
-                                .accessibility_label("Remove selected books from library")
-                                .on_click(move |e, window, cx| {
-                                    if let Some(f) = on_remove_selected.as_ref() {
-                                        f(e, window, cx);
-                                    }
-                                }),
-                        ),
+                        Button::new("select-remove")
+                            .debug_selector(|| "select-remove".into())
+                            .danger()
+                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                            .rounded(ButtonRounded::Size(button_radius))
+                            .icon(control_icon(IconName::Trash))
+                            .label("Remove")
+                            .tooltip("Remove selected books from library")
+                            .accessibility_label("Remove selected books from library")
+                            .on_click(move |e, window, cx| {
+                                if let Some(f) = on_remove_selected.as_ref() {
+                                    f(e, window, cx);
+                                }
+                            }),
                     )
-                    .content(
-                        div().debug_selector(|| "select-cancel".into()).child(
-                            Button::new("select-cancel")
-                                .ghost()
-                                .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(button_radius))
-                                .icon(control_icon(IconName::X))
-                                .label("Cancel")
-                                .tooltip("Cancel selection (Esc)")
-                                .accessibility_label("Cancel selection (Esc)")
-                                .on_click(move |e, window, cx| {
-                                    if let Some(f) = on_cancel_selection.as_ref() {
-                                        f(e, window, cx);
-                                    }
-                                }),
-                        ),
+                    .child(
+                        Button::new("select-cancel")
+                            .debug_selector(|| "select-cancel".into())
+                            .ghost()
+                            .rounded(ButtonRounded::Size(button_radius))
+                            .icon(control_icon(IconName::X))
+                            .label("Cancel")
+                            .tooltip("Cancel selection (Esc)")
+                            .accessibility_label("Cancel selection (Esc)")
+                            .on_click(move |e, window, cx| {
+                                if let Some(f) = on_cancel_selection.as_ref() {
+                                    f(e, window, cx);
+                                }
+                            }),
                     )
                 })
                 .when(props.selection_count == 0, |this| {
@@ -300,66 +298,65 @@ pub fn render_main_toolbar(
                             )
                             .into();
                             this.content(
-                                div().debug_selector(|| "toolbar-sort".into()).child(
-                                    Button::new("toolbar-sort")
-                                        .icon(control_icon(IconName::ArrowUpDown))
-                                        .ghost()
-                                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                        .rounded(ButtonRounded::Size(button_radius))
-                                        .tooltip(sort_label.clone())
-                                        .accessibility_label(sort_label)
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::TopRight,
-                                            move |mut menu, _, _| {
+                                Button::new("toolbar-sort")
+                                    .debug_selector(|| "toolbar-sort".into())
+                                    .icon(control_icon(IconName::ArrowUpDown))
+                                    .ghost()
+                                    .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                                    .rounded(ButtonRounded::Size(button_radius))
+                                    .tooltip(sort_label.clone())
+                                    .accessibility_label(sort_label)
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |mut menu, _, _| {
+                                            let on_change_sort = on_change_sort.clone();
+                                            menu = menu.check_side(Side::Left).min_w(px(200.));
+                                            for by in SortBy::ALL {
                                                 let on_change_sort = on_change_sort.clone();
-                                                menu = menu.check_side(Side::Left).min_w(px(200.));
-                                                for by in SortBy::ALL {
+                                                let is_active = current_by == by;
+                                                let target_dir = if is_active {
+                                                    current_dir.toggle()
+                                                } else {
+                                                    by.default_direction()
+                                                };
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(by.label())
+                                                        .checked(is_active)
+                                                        .on_click(move |_, window, cx| {
+                                                            on_change_sort(
+                                                                by, target_dir, window, cx,
+                                                            );
+                                                        }),
+                                                );
+                                            }
+                                            if current_by != SortBy::Default {
+                                                menu = menu.item(PopupMenuItem::separator());
+                                                for dir in [
+                                                    SortDirection::Ascending,
+                                                    SortDirection::Descending,
+                                                ] {
                                                     let on_change_sort = on_change_sort.clone();
-                                                    let is_active = current_by == by;
-                                                    let target_dir = if is_active {
-                                                        current_dir.toggle()
-                                                    } else {
-                                                        by.default_direction()
-                                                    };
+                                                    let is_checked = current_dir == dir;
+                                                    let label = dir.label(current_by);
                                                     menu = menu.item(
-                                                        PopupMenuItem::new(by.label())
-                                                            .checked(is_active)
+                                                        PopupMenuItem::new(label)
+                                                            .checked(is_checked)
                                                             .on_click(move |_, window, cx| {
                                                                 on_change_sort(
-                                                                    by, target_dir, window, cx,
+                                                                    current_by, dir, window, cx,
                                                                 );
                                                             }),
                                                     );
                                                 }
-                                                if current_by != SortBy::Default {
-                                                    menu = menu.item(PopupMenuItem::separator());
-                                                    for dir in [
-                                                        SortDirection::Ascending,
-                                                        SortDirection::Descending,
-                                                    ] {
-                                                        let on_change_sort = on_change_sort.clone();
-                                                        let is_checked = current_dir == dir;
-                                                        let label = dir.label(current_by);
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(label)
-                                                                .checked(is_checked)
-                                                                .on_click(move |_, window, cx| {
-                                                                    on_change_sort(
-                                                                        current_by, dir, window, cx,
-                                                                    );
-                                                                }),
-                                                        );
-                                                    }
-                                                }
-                                                menu
-                                            },
-                                        ),
-                                ),
+                                            }
+                                            menu
+                                        },
+                                    ),
                             )
                         })
                 })
                 .when(props.is_client_decorated, |this| {
-                    this.content(toolbar_icon_button(
+                    this.child(toolbar_icon_button(
                         "toolbar-csd-close",
                         IconName::Close,
                         "Close",

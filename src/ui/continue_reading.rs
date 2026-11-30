@@ -331,6 +331,7 @@ pub fn render_continue_reading_view(
                                                 "queue-item",
                                                 yomu::util::fnv1a(item.book.id.as_bytes()),
                                             )))
+                                            .accessibility_label(item.display_title)
                                             .h(px(68.))
                                             .p_2()
                                             .rounded(props.radius)
