@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::v_virtual_list;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Pixels, Window, div, px, size};
@@ -727,7 +727,7 @@ impl Yomu {
                 .enabled(true)
                 .scroll_wheel(false),
             )
-            .child(Scrollbar::vertical(scroll_handle).viewport_from_layout())
+            .vertical_scrollbar(scroll_handle)
             .into_any_element()
     }
 }

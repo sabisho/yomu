@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::sidebar::{SidebarItem, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{Icon, v_virtual_list};
@@ -130,12 +130,7 @@ impl Yomu {
                             )
                             .enabled(true),
                         )
-                        .child(
-                            Scrollbar::vertical(collections_scroll)
-                                .id("sidebar-collections-scrollbar")
-                                .mode(ScrollbarMode::Always)
-                                .viewport_from_layout(),
-                        )
+                        .vertical_scrollbar(collections_scroll)
                         .into_any_element(),
                 )
             }
