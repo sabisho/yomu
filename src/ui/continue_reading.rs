@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
@@ -90,11 +91,10 @@ pub fn render_continue_reading_view(
                     .flex_col()
                     .gap_3()
                     .child(
-                        div()
+                        Label::new("Continue Reading")
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(colors.foreground)
-                            .child("Continue Reading"),
+                            .text_color(colors.foreground),
                     )
                     // Hero card + Up Next Queue
                     .child(
@@ -151,20 +151,18 @@ pub fn render_continue_reading_view(
                                                     .flex_col()
                                                     .gap_1p5()
                                                     .child(
-                                                        div()
+                                                        Label::new(hero.display_title.to_string())
                                                             .text_base()
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(colors.foreground)
-                                                            .truncate()
-                                                            .child(hero.display_title.to_string()),
+                                                            .truncate(),
                                                     )
                                                     .child(
-                                                        div()
+                                                        Label::new(hero.chapter_label)
                                                             .text_xs()
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(colors.muted)
-                                                            .truncate()
-                                                            .child(hero.chapter_label),
+                                                            .truncate(),
                                                     )
                                                     .child(
                                                         div()
@@ -187,14 +185,13 @@ pub fn render_continue_reading_view(
                                                                     ),
                                                             )
                                                             .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(colors.muted)
-                                                                    .child(format!(
-                                                                        "{:.0}%",
-                                                                        hero.progress * 100.0
-                                                                    )),
+                                                                Label::new(format!(
+                                                                    "{:.0}%",
+                                                                    hero.progress * 100.0
+                                                                ))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(colors.muted),
                                                             ),
                                                     )
                                                     .child(
@@ -329,28 +326,31 @@ pub fn render_continue_reading_view(
                                                             .justify_center()
                                                             .gap_0p5()
                                                             .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(colors.foreground)
-                                                                    .truncate()
-                                                                    .child(
-                                                                        item.display_title
-                                                                            .to_string(),
-                                                                    ),
+                                                                Label::new(
+                                                                    item.display_title.to_string(),
+                                                                )
+                                                                .id((
+                                                                    ElementId::from("queue-title"),
+                                                                    item.book.id.as_str(),
+                                                                ))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(colors.foreground)
+                                                                .truncate(),
                                                             )
                                                             .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(colors.muted)
-                                                                    .truncate()
-                                                                    .child(format!(
-                                                                        "{} · {:.0}%",
-                                                                        item.chapter_label,
-                                                                        item.progress * 100.0
-                                                                    )),
+                                                                Label::new(format!(
+                                                                    "{} · {:.0}%",
+                                                                    item.chapter_label,
+                                                                    item.progress * 100.0
+                                                                ))
+                                                                .id((
+                                                                    ElementId::from("queue-sub"),
+                                                                    item.book.id.as_str(),
+                                                                ))
+                                                                .text_xs()
+                                                                .text_color(colors.muted)
+                                                                .truncate(),
                                                             ),
                                                     ),
                                             )
@@ -373,11 +373,10 @@ pub fn render_continue_reading_view(
                         .items_center()
                         .justify_between()
                         .child(
-                            div()
+                            Label::new("Recently Added")
                                 .text_base()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(colors.foreground)
-                                .child("Recently Added"),
+                                .text_color(colors.foreground),
                         )
                         .child(
                             Button::new("recently-added-see-all-btn")

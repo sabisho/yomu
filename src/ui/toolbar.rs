@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants, Toggle};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{Icon, Side, Sizable, Size};
@@ -167,11 +168,10 @@ pub fn render_main_toolbar(
                     let on_cancel_selection = props.on_cancel_selection.clone();
                     let is_all_selected = props.is_all_selected;
                     this.content(
-                        div()
+                        Label::new(format!("{} selected", props.selection_count))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.foreground)
-                            .child(format!("{} selected", props.selection_count)),
+                            .text_color(colors.foreground),
                     )
                     .child(if is_all_selected {
                         Button::new("unselect-all")

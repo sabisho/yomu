@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::description_list::DescriptionList;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -161,25 +162,22 @@ pub fn render_manga_details(
                                 .flex_col()
                                 .gap_2()
                                 .child(
-                                    div()
+                                    Label::new(display_title.to_string())
                                         .text_2xl()
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(colors.foreground)
-                                        .child(display_title.to_string()),
+                                        .text_color(colors.foreground),
                                 )
                                 .children(subtitle.map(|sub| {
-                                    div()
+                                    Label::new(sub.to_string())
                                         .text_sm()
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(colors.muted)
-                                        .child(sub.to_string())
                                 }))
                                 .child(
-                                    div()
+                                    Label::new(metadata_line)
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.muted)
-                                        .child(metadata_line),
+                                        .text_color(colors.muted),
                                 )
                                 .child(
                                     div().flex().flex_wrap().gap_1p5().pt_1().children(
@@ -320,28 +318,25 @@ pub fn render_manga_details(
                                         .items_center()
                                         .justify_between()
                                         .child(
-                                            div()
+                                            Label::new("My Progress")
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors.foreground)
-                                                .child("My Progress"),
+                                                .text_color(colors.foreground),
                                         )
                                         .child(
-                                            div()
+                                            Label::new(format!("{:.0}%", progress_val * 100.0))
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.muted)
-                                                .child(format!("{:.0}%", progress_val * 100.0)),
+                                                .text_color(colors.muted),
                                         ),
                                 )
                                 .child(
                                     Progress::new("details-progress").value(progress_val * 100.0),
                                 )
                                 .child(
-                                    div()
+                                    Label::new(format!("{current_pos} / {}", book.page_count))
                                         .text_xs()
-                                        .text_color(colors.muted)
-                                        .child(format!("{current_pos} / {}", book.page_count)),
+                                        .text_color(colors.muted),
                                 ),
                         )
                         // Right: Pages Read
@@ -351,18 +346,16 @@ pub fn render_manga_details(
                                     .flex()
                                     .flex_col()
                                     .child(
-                                        div()
+                                        Label::new("Pages Read")
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.foreground)
-                                            .child("Pages Read"),
+                                            .text_color(colors.foreground),
                                     )
                                     .child(
-                                        div()
+                                        Label::new(current_pos.to_string())
                                             .text_base()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(colors.foreground)
-                                            .child(current_pos.to_string()),
+                                            .text_color(colors.foreground),
                                     ),
                             ),
                         ),

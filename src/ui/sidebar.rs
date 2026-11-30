@@ -2,6 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
@@ -81,17 +82,15 @@ pub fn render_sidebar(
                                     .flex_col()
                                     .gap(px(1.))
                                     .child(
-                                        div()
+                                        Label::new("YOMU")
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(colors.accent)
-                                            .child("YOMU"),
+                                            .text_color(colors.accent),
                                     )
                                     .child(
-                                        div()
+                                        Label::new("Manga & Comic Reader")
                                             .text_xs()
-                                            .text_color(colors.muted)
-                                            .child("Manga & Comic Reader"),
+                                            .text_color(colors.muted),
                                     ),
                             ),
                     )
@@ -179,7 +178,7 @@ pub fn render_sidebar(
                                 .items_center()
                                 .gap_2()
                                 .child(Icon::new(IconName::Plus).size(px(16.)))
-                                .child(div().text_sm().child("Import")),
+                                .child(Label::new("Import").text_sm()),
                         );
                     }
 
@@ -224,7 +223,7 @@ pub fn render_sidebar(
                                 .items_center()
                                 .gap_2()
                                 .child(Icon::new(IconName::Settings).size(px(16.)))
-                                .child(div().text_sm().child("Settings")),
+                                .child(Label::new("Settings").text_sm()),
                         );
                     }
 
