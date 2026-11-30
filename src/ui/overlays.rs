@@ -2,6 +2,7 @@
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::table::{Table, TableBody, TableCell, TableRow};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -176,16 +177,32 @@ pub fn help_overlay(colors: UiColors, border_px: f32, rounding_xl: f32) -> AnyEl
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.muted),
                 )
-                .children(rows.iter().map(|(keys, what)| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .child(Label::new(*what).text_sm().text_color(colors.foreground))
-                        .child(Tag::secondary().child(*keys))
-                })),
+                .child(
+                    Table::new().child(TableBody::new().children(rows.iter().map(
+                        |(keys, what)| {
+                            TableRow::new()
+                                .child(
+                                    TableCell::new()
+                                        .child(
+                                            Label::new(*what)
+                                                .text_sm()
+                                                .text_color(colors.foreground),
+                                        )
+                                        .py_1(),
+                                )
+                                .child(
+                                    TableCell::new()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .child(Tag::secondary().child(*keys)),
+                                        )
+                                        .py_1(),
+                                )
+                        },
+                    ))),
+                ),
         );
     }
     panel = panel.child(

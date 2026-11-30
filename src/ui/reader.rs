@@ -10,6 +10,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarHandle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{Icon, Side as MenuSide, Sizable, Size as ComponentSize};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -291,217 +292,227 @@ pub fn reader_header(
                 .shadow_lg()
                 .flex()
                 .items_center()
-                .justify_between()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_MD)
-                        .child(
-                            Button::new("reader-back-btn")
-                                .ghost()
-                                .icon(control_icon(IconName::ArrowLeft))
+                    Toolbar::new("reader-toolbar")
+                        .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                        .w_full()
+                        .h_full()
+                        .p_0()
+                        .justify_between()
+                        .content(
+                            ToolbarGroup::new("reader-nav-group")
+                                .label("Navigation")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .label("Library")
-                                .tooltip("Back to library (Esc)")
-                                .accessibility_label("Back to library (Esc)")
-                                .on_click(move |event, window, cx| {
-                                    on_back(event, window, cx);
+                                .items_center()
+                                .gap(SPACE_MD)
+                                .child(
+                                    Button::new("reader-back-btn")
+                                        .ghost()
+                                        .icon(control_icon(IconName::ArrowLeft))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .label("Library")
+                                        .tooltip("Back to library (Esc)")
+                                        .accessibility_label("Back to library (Esc)")
+                                        .on_click(move |event, window, cx| {
+                                            on_back(event, window, cx);
+                                        }),
+                                )
+                                .content(
+                                    Label::new(book_title)
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(colors.foreground)
+                                        .truncate()
+                                        .max_w(px(280.)),
+                                ),
+                        )
+                        .content(
+                            ToolbarGroup::new("reader-page-group")
+                                .label("Page Navigation")
+                                .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                .items_center()
+                                .gap(SPACE_SM)
+                                .child({
+                                    let prev_tooltip = if reading_direction.is_rtl() {
+                                        "Next page (Left or J)"
+                                    } else {
+                                        "Previous page (Left or K)"
+                                    };
+                                    Button::new("reader-header-prev-btn")
+                                        .ghost()
+                                        .icon(control_icon(IconName::ChevronLeft))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .tooltip(prev_tooltip)
+                                        .accessibility_label(prev_tooltip)
+                                        .on_click(move |event, window, cx| {
+                                            on_turn_prev(event, window, cx);
+                                        })
+                                })
+                                .content(
+                                    Tag::secondary().rounded(btn_radius).child(current_page_str),
+                                )
+                                .child({
+                                    let next_tooltip = if reading_direction.is_rtl() {
+                                        "Previous page (Right or K)"
+                                    } else {
+                                        "Next page (Right or J)"
+                                    };
+                                    Button::new("reader-header-next-btn")
+                                        .ghost()
+                                        .icon(control_icon(IconName::ChevronRight))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .tooltip(next_tooltip)
+                                        .accessibility_label(next_tooltip)
+                                        .on_click(move |event, window, cx| {
+                                            on_turn_next(event, window, cx);
+                                        })
                                 }),
                         )
-                        .child(
-                            Label::new(book_title)
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.foreground)
-                                .truncate()
-                                .max_w(px(280.)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_SM)
-                        .child({
-                            let prev_tooltip = if reading_direction.is_rtl() {
-                                "Next page (Left or J)"
-                            } else {
-                                "Previous page (Left or K)"
-                            };
-                            Button::new("reader-header-prev-btn")
-                                .ghost()
-                                .icon(control_icon(IconName::ChevronLeft))
+                        .content(
+                            ToolbarGroup::new("reader-view-group")
+                                .label("View Controls")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .tooltip(prev_tooltip)
-                                .accessibility_label(prev_tooltip)
-                                .on_click(move |event, window, cx| {
-                                    on_turn_prev(event, window, cx);
-                                })
-                        })
-                        .child(Tag::secondary().rounded(btn_radius).child(current_page_str))
-                        .child({
-                            let next_tooltip = if reading_direction.is_rtl() {
-                                "Previous page (Right or K)"
-                            } else {
-                                "Next page (Right or J)"
-                            };
-                            Button::new("reader-header-next-btn")
-                                .ghost()
-                                .icon(control_icon(IconName::ChevronRight))
-                                .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .tooltip(next_tooltip)
-                                .accessibility_label(next_tooltip)
-                                .on_click(move |event, window, cx| {
-                                    on_turn_next(event, window, cx);
-                                })
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_SM)
-                        .child(
-                            Button::new("reader-layout-toggle")
-                                .ghost()
-                                .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .dropdown_caret(true)
-                                .tooltip("Page layout & reading direction")
-                                .accessibility_label(match page_layout {
-                                    PageLayout::Single => "Page layout: Single Page",
-                                    PageLayout::Double => "Page layout: Double Page",
-                                })
-                                .label(page_layout.label())
-                                .dropdown_menu_with_anchor(Anchor::TopRight, {
-                                    let on_set_layout = on_set_layout.clone();
-                                    let on_set_direction = on_set_direction.clone();
-                                    let on_toggle_cover = on_toggle_cover.clone();
-                                    move |mut menu, _, _| {
-                                        menu = menu.check_side(MenuSide::Left).min_w(px(180.));
-                                        for &layout in &PageLayout::ALL {
+                                .items_center()
+                                .gap(SPACE_SM)
+                                .content(
+                                    Button::new("reader-layout-toggle")
+                                        .ghost()
+                                        .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .dropdown_caret(true)
+                                        .tooltip("Page layout & reading direction")
+                                        .accessibility_label(match page_layout {
+                                            PageLayout::Single => "Page layout: Single Page",
+                                            PageLayout::Double => "Page layout: Double Page",
+                                        })
+                                        .label(page_layout.label())
+                                        .dropdown_menu_with_anchor(Anchor::TopRight, {
                                             let on_set_layout = on_set_layout.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(layout.label())
-                                                    .checked(layout == page_layout)
-                                                    .on_click(move |_, window, cx| {
-                                                        on_set_layout(layout, window, cx);
-                                                    }),
-                                            );
-                                        }
-                                        menu = menu.item(PopupMenuItem::separator());
-                                        for &dir in &ReadingDirection::ALL {
                                             let on_set_direction = on_set_direction.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(dir.label())
-                                                    .checked(dir == reading_direction)
-                                                    .on_click(move |_, window, cx| {
-                                                        on_set_direction(dir, window, cx);
-                                                    }),
-                                            );
-                                        }
-                                        menu = menu.item(PopupMenuItem::separator());
-                                        let on_toggle_cover = on_toggle_cover.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new("First Page as Cover")
-                                                .checked(first_page_is_cover)
-                                                .on_click(move |_, window, cx| {
-                                                    on_toggle_cover(
-                                                        !first_page_is_cover,
-                                                        window,
-                                                        cx,
+                                            let on_toggle_cover = on_toggle_cover.clone();
+                                            move |mut menu, _, _| {
+                                                menu =
+                                                    menu.check_side(MenuSide::Left).min_w(px(180.));
+                                                for &layout in &PageLayout::ALL {
+                                                    let on_set_layout = on_set_layout.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(layout.label())
+                                                            .checked(layout == page_layout)
+                                                            .on_click(move |_, window, cx| {
+                                                                on_set_layout(layout, window, cx);
+                                                            }),
                                                     );
-                                                }),
-                                        );
-                                        menu = menu.item(PopupMenuItem::separator());
-                                        for &ov in &PageSpreadOverride::ALL {
-                                            let on_set_spread_override =
-                                                on_set_spread_override.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(match ov {
-                                                    PageSpreadOverride::Auto => {
-                                                        "Page: Auto Detection"
-                                                    }
-                                                    PageSpreadOverride::ForceSingle => {
-                                                        "Page: Force Single"
-                                                    }
-                                                    PageSpreadOverride::ForceSpread => {
-                                                        "Page: Force Spread"
-                                                    }
-                                                })
-                                                .checked(ov == current_spread_override)
-                                                .on_click(move |_, window, cx| {
-                                                    on_set_spread_override(ov, window, cx);
-                                                }),
-                                            );
-                                        }
-                                        menu
-                                    }
-                                })
-                                .on_open_change({
-                                    let on_menu_open_change = on_menu_open_change.clone();
-                                    move |open, window, cx| {
-                                        on_menu_open_change(0, *open, window, cx)
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("reader-fit-toggle")
-                                .ghost()
-                                .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .dropdown_caret(true)
-                                .tooltip("Fit mode (Tab)")
-                                .accessibility_label(match fit_mode {
-                                    FitMode::Page => "Fit mode: Fit Page",
-                                    FitMode::Width => "Fit mode: Fit Width",
-                                    FitMode::Height => "Fit mode: Fit Height",
-                                    FitMode::Original => "Fit mode: Original",
-                                })
-                                .label(fit_mode.label())
-                                .dropdown_menu_with_anchor(Anchor::TopRight, {
-                                    let on_set_fit = on_set_fit.clone();
-                                    move |mut menu, _, _| {
-                                        menu = menu.check_side(MenuSide::Left).min_w(px(140.));
-                                        let options = [
-                                            FitMode::Page,
-                                            FitMode::Width,
-                                            FitMode::Height,
-                                            FitMode::Original,
-                                        ];
-                                        for &mode in &options {
+                                                }
+                                                menu = menu.item(PopupMenuItem::separator());
+                                                for &dir in &ReadingDirection::ALL {
+                                                    let on_set_direction = on_set_direction.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(dir.label())
+                                                            .checked(dir == reading_direction)
+                                                            .on_click(move |_, window, cx| {
+                                                                on_set_direction(dir, window, cx);
+                                                            }),
+                                                    );
+                                                }
+                                                menu = menu.item(PopupMenuItem::separator());
+                                                let on_toggle_cover = on_toggle_cover.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new("First Page as Cover")
+                                                        .checked(first_page_is_cover)
+                                                        .on_click(move |_, window, cx| {
+                                                            on_toggle_cover(
+                                                                !first_page_is_cover,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                );
+                                                menu = menu.item(PopupMenuItem::separator());
+                                                for &ov in &PageSpreadOverride::ALL {
+                                                    let on_set_spread_override =
+                                                        on_set_spread_override.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(match ov {
+                                                            PageSpreadOverride::Auto => {
+                                                                "Page: Auto Detection"
+                                                            }
+                                                            PageSpreadOverride::ForceSingle => {
+                                                                "Page: Force Single"
+                                                            }
+                                                            PageSpreadOverride::ForceSpread => {
+                                                                "Page: Force Spread"
+                                                            }
+                                                        })
+                                                        .checked(ov == current_spread_override)
+                                                        .on_click(move |_, window, cx| {
+                                                            on_set_spread_override(ov, window, cx);
+                                                        }),
+                                                    );
+                                                }
+                                                menu
+                                            }
+                                        })
+                                        .on_open_change({
+                                            let on_menu_open_change = on_menu_open_change.clone();
+                                            move |open, window, cx| {
+                                                on_menu_open_change(0, *open, window, cx)
+                                            }
+                                        }),
+                                )
+                                .content(
+                                    Button::new("reader-fit-toggle")
+                                        .ghost()
+                                        .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .dropdown_caret(true)
+                                        .tooltip("Fit mode (Tab)")
+                                        .accessibility_label(match fit_mode {
+                                            FitMode::Page => "Fit mode: Fit Page",
+                                            FitMode::Width => "Fit mode: Fit Width",
+                                            FitMode::Height => "Fit mode: Fit Height",
+                                            FitMode::Original => "Fit mode: Original",
+                                        })
+                                        .label(fit_mode.label())
+                                        .dropdown_menu_with_anchor(Anchor::TopRight, {
                                             let on_set_fit = on_set_fit.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(mode.label())
-                                                    .checked(mode == fit_mode)
-                                                    .on_click(move |_, window, cx| {
-                                                        on_set_fit(mode, window, cx);
-                                                    }),
-                                            );
-                                        }
-                                        menu
-                                    }
-                                })
-                                .on_open_change({
-                                    let on_menu_open_change = on_menu_open_change.clone();
-                                    move |open, window, cx| {
-                                        on_menu_open_change(1, *open, window, cx)
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("reader-fullscreen-toggle")
-                                .ghost()
-                                .icon(control_icon(IconName::Maximize))
-                                .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                .rounded(ButtonRounded::Size(btn_radius))
-                                .tooltip("Toggle fullscreen (F11)")
-                                .accessibility_label("Toggle fullscreen (F11)")
-                                .on_click(move |_, window, _| window.toggle_fullscreen()),
+                                            move |mut menu, _, _| {
+                                                menu =
+                                                    menu.check_side(MenuSide::Left).min_w(px(140.));
+                                                let options = [
+                                                    FitMode::Page,
+                                                    FitMode::Width,
+                                                    FitMode::Height,
+                                                    FitMode::Original,
+                                                ];
+                                                for &mode in &options {
+                                                    let on_set_fit = on_set_fit.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(mode.label())
+                                                            .checked(mode == fit_mode)
+                                                            .on_click(move |_, window, cx| {
+                                                                on_set_fit(mode, window, cx);
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            }
+                                        })
+                                        .on_open_change({
+                                            let on_menu_open_change = on_menu_open_change.clone();
+                                            move |open, window, cx| {
+                                                on_menu_open_change(1, *open, window, cx)
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("reader-fullscreen-toggle")
+                                        .ghost()
+                                        .icon(control_icon(IconName::Maximize))
+                                        .rounded(ButtonRounded::Size(btn_radius))
+                                        .tooltip("Toggle fullscreen (F11)")
+                                        .accessibility_label("Toggle fullscreen (F11)")
+                                        .on_click(move |_, window, _| window.toggle_fullscreen()),
+                                ),
                         ),
                 ),
         )

@@ -881,4 +881,84 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[gpui_kit::test]
+    fn test_reader_header_toolbar_and_help_overlay_roundtrip(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (root, dirs) = test_dirs("reader-header-help-roundtrip");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                let book = Book {
+                    id: "rh1".into(),
+                    title: "Header & Help".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 0,
+                    opened: true,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                };
+                let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
+                reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
+                reader.orig_sizes = vec![Some((800, 1200)); 5];
+                this.reader = Some(reader);
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        for id in [
+            "reader-back-btn",
+            "reader-header-prev-btn",
+            "reader-header-next-btn",
+            "reader-layout-toggle",
+            "reader-fit-toggle",
+            "reader-fullscreen-toggle",
+        ] {
+            assert!(
+                cx.update(|window, _| window.try_find(id).is_some()),
+                "reader header element `{id}` must be rendered"
+            );
+        }
+
+        // Press '?' to open help overlay, then Escape to close it without closing the reader.
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let ev = gpui_kit::KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke::parse("?").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                this.on_key(&ev, window, cx);
+                assert!(this.reader.as_ref().unwrap().show_help);
+            });
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                let ev = gpui_kit::KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                this.on_key(&ev, window, cx);
+                assert!(this.reader.is_some());
+                assert!(!this.reader.as_ref().unwrap().show_help);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
