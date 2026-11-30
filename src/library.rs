@@ -210,10 +210,6 @@ impl DataDirs {
     pub fn try_cache_size_bytes(&self) -> Result<u64> {
         try_dir_size_recursive(&self.covers_dir)
     }
-
-    pub fn cache_size_bytes(&self) -> u64 {
-        self.try_cache_size_bytes().unwrap_or(0)
-    }
 }
 
 fn is_safe_book_id(id: &str) -> bool {
@@ -1548,11 +1544,6 @@ impl Library {
         }
     }
 
-    /// Clear all cached covers for all sizes.
-    pub fn clear_cover_cache(&self, dirs: &DataDirs) -> Result<()> {
-        dirs.clear_covers()
-    }
-
     /// Clear all in-memory library data: books, reading history, marks, favorites,
     /// and reset settings to default.
     pub fn clear_all_data(&mut self) {
@@ -1561,20 +1552,6 @@ impl Library {
         self.index_by_id.clear();
         self.favorites.clear();
         self.settings = Settings::default();
-    }
-
-    /// Rebuild/ensure cover thumbnails exist for the requested size. Returns count of newly generated covers.
-    pub fn ensure_covers_for_size(&self, dirs: &DataDirs, size: ThumbnailSize) -> usize {
-        let jobs: Vec<CoverJob> = self
-            .books
-            .iter()
-            .map(|b| CoverJob {
-                id: b.id.clone(),
-                path: b.path.clone(),
-                kind: b.kind,
-            })
-            .collect();
-        ensure_covers_for_jobs(&jobs, dirs, size)
     }
 }
 
@@ -1714,21 +1691,6 @@ pub fn import_paths(
     existing: &HashSet<String>,
 ) -> ImportReport {
     import_paths_with_progress_cancellable(paths, dirs, existing, None, |_| {})
-}
-
-/// Import volumes in scan order and report each completed book immediately. The callback runs
-/// on the caller's thread, so UI callers should send the book to their UI task rather than
-/// touching UI state directly.
-pub fn import_paths_with_progress<F>(
-    paths: &[PathBuf],
-    dirs: &DataDirs,
-    existing: &HashSet<String>,
-    on_book: F,
-) -> ImportReport
-where
-    F: FnMut(&Book),
-{
-    import_paths_with_progress_cancellable(paths, dirs, existing, None, on_book)
 }
 
 /// Import volumes in scan order with cooperative cancellation support. Reports each completed

@@ -8549,7 +8549,7 @@ fn test_decode_admission_retains_reservation_until_synchronous_decode_finishes_e
 
     let handle = std::thread::spawn(move || {
         let res = admission_worker
-            .try_admit(30 * 1024 * 1024)
+            .try_admit_prefetch(30 * 1024 * 1024)
             .expect("must admit 30 MiB");
         started_tx.send(()).unwrap();
 

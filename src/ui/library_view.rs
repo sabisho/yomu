@@ -276,7 +276,6 @@ impl LibraryRowCache {
 /// A grouped set of books sharing a parent directory or an explicit series name.
 pub struct LibraryGroup<'a> {
     pub key: String,
-    #[allow(dead_code)]
     pub name: String,
     pub first_seen: usize,
     pub books: Vec<&'a Book>,

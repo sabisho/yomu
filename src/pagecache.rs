@@ -281,11 +281,6 @@ impl DecodeAdmissionController {
         }
     }
 
-    /// Attempt to acquire a reservation for opportunistic prefetching (compatibility alias).
-    pub fn try_admit(self: &Arc<Self>, estimated_bytes: u64) -> Option<DecodeReservation> {
-        self.try_admit_prefetch(estimated_bytes)
-    }
-
     /// Total reservation budget in bytes.
     pub fn budget(&self) -> u64 {
         self.budget
