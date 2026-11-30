@@ -227,7 +227,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Test Baseline:** Added `phase8_settings_keyboard_tab_navigation_and_more_button_accessibility` in `src/tests.rs` (456 active tests passing).
 
 ### Phase 6.5: Exhaustive GPUI Kit Native API & Component Compliance Audit (Completed)
-- **Audit Reports & Documentation:** Authored [`PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md`](../PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md), [`docs/audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md`](audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md), and [`docs/gpui-kit-reference.md`](gpui-kit-reference.md).
+- **Audit Reports & Documentation:** Authored [`docs/audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md`](audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md) and [`docs/gpui-kit-reference.md`](gpui-kit-reference.md).
 - **Exact Toolkit Baseline Verified:** GPUI Kit `0.11.0` (`gpui-kit = "=0.11.0"`, `gpui-component = 0.11.0` at `vendor/gpui-component/`, `gpui-fast = 0.1.19`, `gpui-base = 0.11.0`, `gpui-kit-assets = 0.11.0`).
 - **Comprehensive UI Audit:** Audited 24 distinct UI elements/patterns across 15 presentation and view files. Classified all findings using the strict schema:
   - **Class A (Replace):** 2 findings (Synopsis disclosure in details -> `Collapsible`; floating toast banner -> `window.push_notification`).
@@ -239,7 +239,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Test Baseline:** 481 active tests passing (220 core library unit tests in `src/lib.rs`, 261 binary-target UI tests in `src/main.rs`, plus 16 benchmarks; 497 total).
 
 ### Phase 6.6: GPUI Kit Native Component Migration (Completed)
-- **Implementation Reports & Documentation:** Authored [`PHASE_6_6_IMPLEMENTATION_REPORT.md`](../PHASE_6_6_IMPLEMENTATION_REPORT.md) and [`docs/audits/PHASE_6_6_IMPLEMENTATION_REPORT.md`](audits/PHASE_6_6_IMPLEMENTATION_REPORT.md).
+- **Implementation Reports & Documentation:** Authored [`docs/audits/PHASE_6_6_IMPLEMENTATION_REPORT.md`](audits/PHASE_6_6_IMPLEMENTATION_REPORT.md).
 - **Eight Migrations Implemented:**
   1. *Collapsible Synopsis Disclosure:* Migrated `src/ui/details.rs` to official `gpui_kit::component::collapsible::Collapsible`.
   2. *Native Notification API:* Migrated `show_toast` and startup dispatch in `src/main.rs` to typed `Notification::info(msg)` and `window.push_notification`.

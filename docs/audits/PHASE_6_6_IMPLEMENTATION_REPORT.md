@@ -1,11 +1,10 @@
 # Yomu — Phase 6.6: GPUI Kit Native Component Migration Implementation Report
 
 **Date:** 2026-11-29  
-**Authoritative Migration Plan:** [PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md](file:///home/sabisho/Projects/yomu/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md)  
+**Authoritative Migration Plan:** [docs/audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md](file:///home/sabisho/Projects/yomu/docs/audits/PHASE_6_5_GPUI_NATIVE_COMPLIANCE_AUDIT.md)
 **Target Toolkit Baseline:** GPUI Kit `0.11.0` (`gpui-kit = "=0.11.0"`, `gpui-component = 0.11.0` vendored at `vendor/gpui-component/`, `gpui-fast = 0.1.19`, `gpui-base = 0.11.0`, `gpui-kit-assets = 0.11.0`)  
 **Safety & Architecture Enforcement:** Safe Rust 2024 edition strictly under `#![forbid(unsafe_code)]`; Rule 3 native component enforcement; Three-tier architecture.  
 **Deliverables Created:**
-- [PHASE_6_6_IMPLEMENTATION_REPORT.md](file:///home/sabisho/Projects/yomu/PHASE_6_6_IMPLEMENTATION_REPORT.md)
 - [docs/audits/PHASE_6_6_IMPLEMENTATION_REPORT.md](file:///home/sabisho/Projects/yomu/docs/audits/PHASE_6_6_IMPLEMENTATION_REPORT.md)
 - Updated code:
   - [src/ui/details.rs](file:///home/sabisho/Projects/yomu/src/ui/details.rs)
