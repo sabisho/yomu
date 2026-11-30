@@ -128,7 +128,10 @@ impl SidebarItem for AppSidebarGroup {
     ) -> impl IntoElement {
         match self {
             Self::Menu(group) => group.render(id, window, cx).into_any_element(),
-            Self::Collections(group) => group.render(id, window, cx).into_any_element(),
+            Self::Collections(group) => div()
+                .pt_3()
+                .child(group.render(id, window, cx))
+                .into_any_element(),
         }
     }
 }

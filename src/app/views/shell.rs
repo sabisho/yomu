@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::sidebar::{SidebarItem, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{Icon, v_virtual_list};
@@ -35,7 +35,7 @@ impl Yomu {
         let all_manga_count = self.library.books().len();
         let collection_sort = self.library.settings().collection_sort;
         let vp_h = f32::from(window.viewport_size().height);
-        let collections_max_h = (vp_h - 340.0).max(96.0);
+        let collections_max_h = (vp_h - 321.0).max(96.0);
 
         let collections_list = if !is_collapsed {
             let cached = self.ensure_sidebar_collections_cache();
@@ -105,6 +105,7 @@ impl Yomu {
                                     .w_full()
                                     .h(px(32.))
                                     .pb_1()
+                                    .pr_2p5()
                                     .debug_selector(move || format!("sidebar-collection-{ix}"))
                                     .child(item)
                                     .into_any_element(),
@@ -129,7 +130,12 @@ impl Yomu {
                             )
                             .enabled(true),
                         )
-                        .child(Scrollbar::vertical(collections_scroll).viewport_from_layout())
+                        .child(
+                            Scrollbar::vertical(collections_scroll)
+                                .id("sidebar-collections-scrollbar")
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        )
                         .into_any_element(),
                 )
             }
