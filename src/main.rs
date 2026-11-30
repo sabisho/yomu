@@ -420,7 +420,7 @@ impl Yomu {
         let mut ids = Vec::with_capacity(sorted.len());
         let mut group_count = sorted.len();
         let pq = yomu::search::PreparedQuery::new(query);
-        if group_series && let Some(open_key) = open_group {
+        if let Some(open_key) = open_group {
             let group_exists = sorted
                 .iter()
                 .any(|book| ui::library_view::book_belongs_to_group(book, open_key));
@@ -506,13 +506,12 @@ impl Yomu {
 
     pub(crate) fn prune_open_group(&mut self) {
         if self.open_group.is_some() {
-            let still_exists = self.library.settings().group_series
-                && self.open_group.as_deref().is_some_and(|open_key| {
-                    self.library
-                        .books()
-                        .iter()
-                        .any(|b| ui::library_view::book_belongs_to_group(b, open_key))
-                });
+            let still_exists = self.open_group.as_deref().is_some_and(|open_key| {
+                self.library
+                    .books()
+                    .iter()
+                    .any(|b| ui::library_view::book_belongs_to_group(b, open_key))
+            });
             if !still_exists {
                 self.open_group = None;
                 self.group_scroll.set_offset(Point::default());
@@ -583,7 +582,7 @@ impl Yomu {
         self.enter_group_named(key, name, cx);
     }
 
-    fn enter_group_named(&mut self, key: String, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn enter_group_named(&mut self, key: String, name: String, cx: &mut Context<Self>) {
         self.group_scroll.set_offset(Point::default());
         self.navigate_to_dest(NavDestination::Group { key, name }, cx);
     }

@@ -20,7 +20,7 @@ use gpui_kit::{
     Pixels, SharedString, Styled, Window, div, img, px,
 };
 
-use crate::library::{Book, SortBy, SortDirection, ThumbnailSize};
+use crate::library::{Book, CollectionSort, SortBy, SortDirection, ThumbnailSize};
 use crate::ui::components::{stat_badge, stat_badge_label, with_alpha};
 use crate::ui::theme::UiColors;
 use yomu::selection::Selection;
@@ -351,6 +351,63 @@ pub fn directory_groups<'a>(books: impl IntoIterator<Item = &'a Book>) -> Vec<Li
         .collect();
     groups.sort_by_key(|group| group.first_seen);
     groups
+}
+
+/// Precomputed metadata for a single entry in the sidebar Collections list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarCollectionEntry {
+    pub key: String,
+    pub name: String,
+    pub name_shared: SharedString,
+    pub count: usize,
+    pub count_badge: SharedString,
+    pub latest_added: u64,
+    pub latest_read: Option<u64>,
+}
+
+/// Builds and deterministically sorts sidebar collection entries from the current library books.
+pub fn build_sidebar_collections(
+    books: &[Book],
+    sort: CollectionSort,
+) -> Vec<SidebarCollectionEntry> {
+    let groups = directory_groups(books.iter());
+    let mut entries: Vec<SidebarCollectionEntry> = groups
+        .into_iter()
+        .map(|g| {
+            let count = g.books.len();
+            let latest_added = g.books.iter().map(|b| b.added_at).max().unwrap_or(0);
+            let latest_read = g.books.iter().filter_map(|b| b.last_read).max();
+            SidebarCollectionEntry {
+                key: g.key,
+                name_shared: g.name.clone().into(),
+                name: g.name,
+                count,
+                count_badge: count.to_string().into(),
+                latest_added,
+                latest_read,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let primary = match sort {
+            CollectionSort::NameAsc => natural_cmp(&a.name, &b.name),
+            CollectionSort::NameDesc => natural_cmp(&b.name, &a.name),
+            CollectionSort::RecentlyAdded => b.latest_added.cmp(&a.latest_added),
+            CollectionSort::RecentlyRead => match (b.latest_read, a.latest_read) {
+                (Some(tb), Some(ta)) => tb.cmp(&ta),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+            CollectionSort::BookCount => b.count.cmp(&a.count),
+        };
+        primary
+            .then_with(|| natural_cmp(&a.name, &b.name))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    entries
 }
 
 /// Checks group membership without constructing the full set of groups.
@@ -1047,4 +1104,86 @@ pub fn render_folder_list_row(
         )
         .context_menu(context_menu)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use yomu::archive::SourceKind;
+
+    fn make_book(
+        id: &str,
+        title: &str,
+        series: Option<&str>,
+        added_at: u64,
+        last_read: Option<u64>,
+    ) -> Book {
+        Book {
+            id: id.to_string(),
+            title: title.to_string(),
+            series: series.map(str::to_string),
+            path: PathBuf::from(format!("/manga/{id}.cbz")),
+            kind: SourceKind::Archive,
+            page_count: 10,
+            current_page: 0,
+            opened: last_read.is_some(),
+            added_at,
+            last_read,
+            marks: BTreeMap::new(),
+            spread_overrides: BTreeMap::new(),
+            page_dimensions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_build_sidebar_collections_sorting_and_tie_breaking() {
+        assert!(build_sidebar_collections(&[], CollectionSort::NameAsc).is_empty());
+
+        let books = vec![
+            make_book("a1", "Alpha 1", Some("Alpha"), 10, Some(100)),
+            make_book("a2", "Alpha 2", Some("Alpha"), 15, None),
+            make_book("b1", "Beta 1", Some("Beta"), 50, Some(50)),
+            make_book("z1", "Zeta 1", Some("Zeta"), 20, None),
+            make_book("z2", "Zeta 2", Some("Zeta"), 25, Some(200)),
+            make_book("z3", "Zeta 3", Some("Zeta"), 30, None),
+        ];
+
+        let asc: Vec<_> = build_sidebar_collections(&books, CollectionSort::NameAsc)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(asc, vec!["Alpha", "Beta", "Zeta"]);
+
+        let desc: Vec<_> = build_sidebar_collections(&books, CollectionSort::NameDesc)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(desc, vec!["Zeta", "Beta", "Alpha"]);
+
+        let added: Vec<_> = build_sidebar_collections(&books, CollectionSort::RecentlyAdded)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(added, vec!["Beta", "Zeta", "Alpha"]);
+
+        let read: Vec<_> = build_sidebar_collections(&books, CollectionSort::RecentlyRead)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(read, vec!["Zeta", "Alpha", "Beta"]);
+
+        let count: Vec<_> = build_sidebar_collections(&books, CollectionSort::BookCount)
+            .into_iter()
+            .map(|c| (c.name, c.count))
+            .collect();
+        assert_eq!(
+            count,
+            vec![
+                ("Zeta".to_string(), 3),
+                ("Alpha".to_string(), 2),
+                ("Beta".to_string(), 1),
+            ]
+        );
+    }
 }

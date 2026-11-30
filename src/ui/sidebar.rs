@@ -5,16 +5,19 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarItem, SidebarMenu, SidebarMenuItem,
 };
-use gpui_kit::component::{Collapsible, Icon, Side, h_flex, v_flex};
+use gpui_kit::component::{Collapsible, Icon, Side, Sizable, Size, h_flex, v_flex};
 use gpui_kit::gpui::Anchor;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, Pixels, Styled, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, ElementId, FontWeight, Pixels, Styled, Window, div, px,
+};
+use yomu::library::CollectionSort;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, SPACE_SM, TOOLBAR_HEIGHT, button_radius, open_shortcut_str,
-    settings_shortcut_str, stat_badge,
+    CONTROL_HEIGHT_ACTION, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
+    open_shortcut_str, settings_shortcut_str, stat_badge,
 };
 use super::theme::UiColors;
 
@@ -38,22 +41,117 @@ pub struct SidebarProps {
     pub current_section: SidebarSection,
     pub continue_reading_count: usize,
     pub all_manga_count: usize,
+    pub collection_sort: CollectionSort,
+    pub collections_list: Option<AnyElement>,
+    pub collections_max_h: f32,
     pub colors: UiColors,
     pub radius: Pixels,
 }
 
+#[derive(Clone)]
+struct CollectionsBody {
+    content: Option<std::rc::Rc<std::cell::RefCell<Option<AnyElement>>>>,
+    max_h: f32,
+    collapsed: bool,
+    colors: UiColors,
+}
+
+impl Collapsible for CollectionsBody {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+}
+
+impl SidebarItem for CollectionsBody {
+    fn render(
+        self,
+        _id: impl Into<ElementId>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> impl IntoElement {
+        if let Some(cell) = self.content
+            && let Some(list) = cell.borrow_mut().take()
+        {
+            return div()
+                .debug_selector(|| "sidebar-collections-scroll".into())
+                .w_full()
+                .h(px(self.max_h))
+                .overflow_hidden()
+                .child(list)
+                .into_any_element();
+        }
+        div()
+            .px_2()
+            .py_1()
+            .child(
+                Label::new("No collections yet")
+                    .text_xs()
+                    .text_color(self.colors.muted),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+enum AppSidebarGroup {
+    Menu(SidebarGroup<SidebarMenu>),
+    Collections(SidebarGroup<CollectionsBody>),
+}
+
+impl Collapsible for AppSidebarGroup {
+    fn is_collapsed(&self) -> bool {
+        match self {
+            Self::Menu(group) => group.is_collapsed(),
+            Self::Collections(group) => group.is_collapsed(),
+        }
+    }
+
+    fn collapsed(self, collapsed: bool) -> Self {
+        match self {
+            Self::Menu(group) => Self::Menu(group.collapsed(collapsed)),
+            Self::Collections(group) => Self::Collections(group.collapsed(collapsed)),
+        }
+    }
+}
+
+impl SidebarItem for AppSidebarGroup {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        match self {
+            Self::Menu(group) => group.render(id, window, cx).into_any_element(),
+            Self::Collections(group) => group.render(id, window, cx).into_any_element(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     props: SidebarProps,
     on_select: impl Fn(SidebarSection, &mut Window, &mut App) + 'static,
+    on_change_collection_sort: impl Fn(CollectionSort, &mut Window, &mut App) + 'static,
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_import_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_import_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_select = std::rc::Rc::new(on_select);
+    let on_change_collection_sort = std::rc::Rc::new(on_change_collection_sort);
     let on_settings = std::rc::Rc::new(on_settings);
     let on_import_files = std::rc::Rc::new(on_import_files);
     let on_import_folder = std::rc::Rc::new(on_import_folder);
     let colors = props.colors;
+    let current_sort = props.collection_sort;
+    let collections_cell = props
+        .collections_list
+        .map(|el| std::rc::Rc::new(std::cell::RefCell::new(Some(el))));
 
     Sidebar::new("app-sidebar")
         .side(Side::Left)
@@ -103,7 +201,7 @@ pub fn render_sidebar(
                     )
                 }),
         )
-        .child(
+        .child(AppSidebarGroup::Menu(
             SidebarGroup::new("LIBRARY")
                 .collapsed(props.collapsed)
                 .child(
@@ -149,7 +247,53 @@ pub fn render_sidebar(
                                 }),
                         ),
                 ),
-        )
+        ))
+        .when(!props.collapsed, |sidebar| {
+            let sort_cb = on_change_collection_sort.clone();
+            let sort_tooltip: gpui_kit::SharedString =
+                format!("Sort collections: {}", current_sort.label()).into();
+            sidebar.child(AppSidebarGroup::Collections(
+                SidebarGroup::new("COLLECTIONS")
+                    .collapsed(props.collapsed)
+                    .suffix(move |_, _| {
+                        let sort_cb = sort_cb.clone();
+                        div()
+                            .debug_selector(|| "collections-sort-btn".into())
+                            .child(
+                                Button::new("collections-sort-btn")
+                                    .ghost()
+                                    .with_size(Size::Size(px(22.)))
+                                    .rounded(ButtonRounded::Size(px(4.)))
+                                    .icon(Icon::new(IconName::ArrowUpDown).size(ICON_SIZE_COMPACT))
+                                    .tooltip(sort_tooltip.clone())
+                                    .accessibility_label(sort_tooltip.clone())
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomLeft,
+                                        move |mut menu, _, _| {
+                                            menu = menu.check_side(Side::Left).min_w(px(170.));
+                                            for sort_opt in CollectionSort::ALL {
+                                                let sort_cb = sort_cb.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(sort_opt.label())
+                                                        .checked(sort_opt == current_sort)
+                                                        .on_click(move |_, window, cx| {
+                                                            sort_cb(sort_opt, window, cx);
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
+                    })
+                    .child(CollectionsBody {
+                        content: collections_cell,
+                        max_h: props.collections_max_h,
+                        collapsed: props.collapsed,
+                        colors,
+                    }),
+            ))
+        })
         .footer({
             let on_settings = on_settings.clone();
             let on_import_files = on_import_files.clone();

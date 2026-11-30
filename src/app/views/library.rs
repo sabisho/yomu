@@ -403,7 +403,7 @@ impl Yomu {
 
             let sorted_books = self.get_sorted_books();
 
-            let books: Vec<&Book> = if group_series && let Some(open_key) = open_group_str {
+            let books: Vec<&Book> = if let Some(open_key) = open_group_str {
                 let mut group_books = Vec::new();
                 let mut group_exists = false;
                 for &book in &sorted_books {

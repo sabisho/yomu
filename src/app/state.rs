@@ -94,6 +94,16 @@ pub(crate) struct ContinueReadingViewCache {
     pub(crate) recent: Vec<CachedContinueRecent>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SidebarCollectionsCache {
+    pub(crate) mutation_seq: u64,
+    pub(crate) progress_seq: u64,
+    pub(crate) books_len: usize,
+    pub(crate) sort: yomu::library::CollectionSort,
+    pub(crate) entries: std::rc::Rc<Vec<ui::library_view::SidebarCollectionEntry>>,
+    pub(crate) item_sizes: std::rc::Rc<Vec<gpui_kit::Size<gpui_kit::Pixels>>>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ContinueReadingCountCache {
     pub(crate) mutation_seq: u64,
@@ -181,6 +191,7 @@ pub struct Yomu {
     pub(crate) applied_opaque: Option<bool>,
     pub(crate) library_scroll: VirtualListScrollHandle,
     pub(crate) group_scroll: VirtualListScrollHandle,
+    pub(crate) collections_scroll: VirtualListScrollHandle,
     pub(crate) continue_reading_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
     pub(crate) settings_scroll: ScrollHandle,
@@ -230,6 +241,7 @@ pub struct Yomu {
     pub(crate) continue_reading_count_cache: RefCell<Option<ContinueReadingCountCache>>,
     pub(crate) continue_reading_view_cache: RefCell<Option<ContinueReadingViewCache>>,
     pub(crate) library_row_cache: RefCell<ui::library_view::LibraryRowCache>,
+    pub(crate) sidebar_collections_cache: RefCell<Option<SidebarCollectionsCache>>,
     #[cfg(test)]
     pub(crate) last_context_menu_book: Option<String>,
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
@@ -422,6 +434,7 @@ impl Yomu {
             applied_opaque: None,
             library_scroll: VirtualListScrollHandle::new(),
             group_scroll: VirtualListScrollHandle::new(),
+            collections_scroll: VirtualListScrollHandle::new(),
             continue_reading_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -472,6 +485,7 @@ impl Yomu {
             continue_reading_count_cache: RefCell::new(None),
             continue_reading_view_cache: RefCell::new(None),
             library_row_cache: RefCell::new(ui::library_view::LibraryRowCache::default()),
+            sidebar_collections_cache: RefCell::new(None),
             #[cfg(test)]
             last_context_menu_book: None,
             window_handle: window.window_handle(),
@@ -683,6 +697,53 @@ impl Yomu {
 
     pub fn is_sidebar_collapsed(&self, window: &Window) -> bool {
         self.sidebar_collapsed || window.viewport_size().width < px(720.)
+    }
+
+    pub fn set_collection_sort(
+        &mut self,
+        sort: yomu::library::CollectionSort,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_quitting {
+            return;
+        }
+        if self.library.settings().collection_sort == sort {
+            return;
+        }
+        self.library.settings_mut().collection_sort = sort;
+        self.sidebar_collections_cache.borrow_mut().take();
+        self.save_library(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_sidebar_collections_cache(&self) -> SidebarCollectionsCache {
+        let mutation_seq = self.library.mutation_seq();
+        let progress_seq = self.progress_seq;
+        let books = self.library.books();
+        let books_len = books.len();
+        let sort = self.library.settings().collection_sort;
+
+        if let Some(cached) = self.sidebar_collections_cache.borrow().as_ref()
+            && cached.mutation_seq == mutation_seq
+            && cached.progress_seq == progress_seq
+            && cached.books_len == books_len
+            && cached.sort == sort
+        {
+            return cached.clone();
+        }
+
+        let entries = ui::library_view::build_sidebar_collections(books, sort);
+        let item_sizes = std::rc::Rc::new(vec![gpui_kit::size(px(216.), px(32.)); entries.len()]);
+        let cached = SidebarCollectionsCache {
+            mutation_seq,
+            progress_seq,
+            books_len,
+            sort,
+            entries: std::rc::Rc::new(entries),
+            item_sizes,
+        };
+        *self.sidebar_collections_cache.borrow_mut() = Some(cached.clone());
+        cached
     }
 
     pub fn current_scroll_handle(&self) -> ScrollHandle {

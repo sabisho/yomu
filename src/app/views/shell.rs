@@ -2,10 +2,16 @@
 
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::base::ScrollBounce;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::sidebar::{SidebarItem, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::{Icon, v_virtual_list};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Decorations, MouseButton, ScrollEvent, SharedString, Window, div, px,
+    AnyElement, Context, Decorations, ElementId, MouseButton, ScrollEvent, SharedString, Window,
+    div, px,
 };
 
 use crate::app::state::Yomu;
@@ -24,15 +30,121 @@ impl Yomu {
         let auto_collapse = window.viewport_size().width < px(720.);
         let is_collapsed = self.sidebar_collapsed || auto_collapse;
 
-        // 1. Sidebar Props
+        // 1. Sidebar Props & Virtualized Collections List
         let continue_reading_count = self.continue_reading_count();
         let all_manga_count = self.library.books().len();
+        let collection_sort = self.library.settings().collection_sort;
+        let vp_h = f32::from(window.viewport_size().height);
+        let collections_max_h = (vp_h - 340.0).max(96.0);
+
+        let collections_list = if !is_collapsed {
+            let cached = self.ensure_sidebar_collections_cache();
+            if cached.entries.is_empty() {
+                None
+            } else {
+                let collections_scroll = &self.collections_scroll;
+                let item_sizes = cached.item_sizes.clone();
+                let list_view = v_virtual_list(
+                    yomu.clone(),
+                    "sidebar-collections-list",
+                    item_sizes,
+                    move |this, visible_range, window, cx| {
+                        let cached = this.ensure_sidebar_collections_cache();
+                        let yomu = cx.entity();
+                        let colors = this.colors;
+                        let radius = px(this.radius_px());
+                        let open_group = this.open_group.as_deref();
+                        let mut rows = Vec::with_capacity(visible_range.len());
+
+                        for ix in visible_range {
+                            let Some(entry) = cached.entries.get(ix) else {
+                                continue;
+                            };
+                            let is_active = open_group == Some(entry.key.as_str());
+                            let key = entry.key.clone();
+                            let name = entry.name.clone();
+                            let yomu_click = yomu.clone();
+                            let yomu_menu = yomu.clone();
+                            let key_menu = entry.key.clone();
+                            let name_menu = entry.name.clone();
+                            let count_badge = entry.count_badge.clone();
+                            let row_id = ElementId::from((
+                                "sidebar-collection",
+                                yomu::util::fnv1a(entry.key.as_bytes()),
+                            ));
+
+                            let item = SidebarMenuItem::new(entry.name_shared.clone())
+                                .icon(Icon::new(IconName::Folder).size(px(16.)))
+                                .active(is_active)
+                                .suffix(move |_, _| {
+                                    ui::components::stat_badge_label(
+                                        count_badge.clone(),
+                                        is_active,
+                                        colors,
+                                        radius,
+                                    )
+                                })
+                                .on_click(move |_, _, cx| {
+                                    yomu_click.update(cx, |this, cx| {
+                                        this.enter_group_named(key.clone(), name.clone(), cx);
+                                    });
+                                })
+                                .context_menu(move |menu, _window, cx| {
+                                    let yomu_inner = yomu_menu.clone();
+                                    yomu_menu.update(cx, |this, cx| {
+                                        this.build_group_context_menu(
+                                            &key_menu, &name_menu, menu, yomu_inner, cx,
+                                        )
+                                    })
+                                })
+                                .render(row_id, window, cx)
+                                .into_any_element();
+
+                            rows.push(
+                                div()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .pb_1()
+                                    .debug_selector(move || format!("sidebar-collection-{ix}"))
+                                    .child(item)
+                                    .into_any_element(),
+                            );
+                        }
+
+                        rows
+                    },
+                )
+                .track_scroll(collections_scroll);
+
+                Some(
+                    div()
+                        .size_full()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            ScrollBounce::new(
+                                "sidebar-collections-bounce",
+                                collections_scroll,
+                                list_view,
+                            )
+                            .enabled(true),
+                        )
+                        .child(Scrollbar::vertical(collections_scroll).viewport_from_layout())
+                        .into_any_element(),
+                )
+            }
+        } else {
+            None
+        };
 
         let sidebar_props = ui::sidebar::SidebarProps {
             collapsed: is_collapsed,
             current_section: self.active_section,
             continue_reading_count,
             all_manga_count,
+            collection_sort,
+            collections_list,
+            collections_max_h,
             colors,
             radius,
         };
@@ -52,6 +164,14 @@ impl Yomu {
                             }
                         };
                         this.navigate_to(view, cx);
+                    });
+                }
+            },
+            {
+                let yomu = yomu.clone();
+                move |sort, _, cx| {
+                    yomu.update(cx, |this, cx| {
+                        this.set_collection_sort(sort, cx);
                     });
                 }
             },

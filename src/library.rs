@@ -620,6 +620,37 @@ impl SortDirection {
     }
 }
 
+/// Sort order for the sidebar Collections list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CollectionSort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    RecentlyAdded,
+    RecentlyRead,
+    BookCount,
+}
+
+impl CollectionSort {
+    pub const ALL: [CollectionSort; 5] = [
+        CollectionSort::NameAsc,
+        CollectionSort::NameDesc,
+        CollectionSort::RecentlyAdded,
+        CollectionSort::RecentlyRead,
+        CollectionSort::BookCount,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "Name (A–Z)",
+            Self::NameDesc => "Name (Z–A)",
+            Self::RecentlyAdded => "Recently Added",
+            Self::RecentlyRead => "Recently Read",
+            Self::BookCount => "Book Count",
+        }
+    }
+}
+
 /// Compares two books according to the specified sort criteria and direction.
 pub fn compare_books(a: &Book, b: &Book, by: SortBy, dir: SortDirection) -> std::cmp::Ordering {
     use std::cmp::Ordering;
@@ -742,6 +773,9 @@ pub struct Settings {
     /// Whether Vim keyboard navigation is enabled. Disabled by default.
     #[serde(default)]
     pub vim_mode: bool,
+    /// Sort order for the sidebar Collections list.
+    #[serde(default)]
+    pub collection_sort: CollectionSort,
     /// Show contextual view and selection information in the main pane status bar.
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
@@ -790,6 +824,7 @@ impl Default for Settings {
             corner_rounding: CornerRounding::Standard,
             view_mode_grid: true,
             vim_mode: false,
+            collection_sort: CollectionSort::default(),
             show_status_bar: true,
             sort_by: SortBy::Default,
             sort_direction: SortDirection::Ascending,
@@ -875,6 +910,12 @@ impl Settings {
         }
         if let Some(vim_mode) = object.get("vim_mode").and_then(|v| v.as_bool()) {
             settings.vim_mode = vim_mode;
+        }
+        if let Some(collection_sort) = object
+            .get("collection_sort")
+            .and_then(|v| CollectionSort::deserialize(v).ok())
+        {
+            settings.collection_sort = collection_sort;
         }
         if let Some(show_status_bar) = object.get("show_status_bar").and_then(|v| v.as_bool()) {
             settings.show_status_bar = show_status_bar;

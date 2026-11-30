@@ -11248,3 +11248,152 @@ fn phase2_settings_ctrl_comma_no_double_toggle_and_bulk_mark_unread_confirms(
         assert_eq!(this.library.get(&fx.ids[0]).unwrap().current_page, 0);
     });
 }
+
+#[gpui_kit::test]
+fn test_sidebar_collections_navigation_sorting_and_persistence(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    cx.update(gpui_kit::init);
+    let fx = fixture("sidebar-collections-nav");
+    let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(fx.dirs.clone(), window, cx));
+
+    view.update(cx, |this, cx| {
+        this.library.settings_mut().group_series = false;
+        this.library.set_series(
+            &[fx.ids[0].clone(), fx.ids[1].clone()],
+            Some("Alpha".into()),
+        );
+        this.library
+            .set_series(&[fx.ids[2].clone()], Some("Zeta".into()));
+        this.navigate_to(ui::sidebar::MainView::AllManga, cx);
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    assert!(cx.debug_bounds("collections-sort-btn").is_some());
+    assert!(cx.debug_bounds("sidebar-collections-scroll").is_some());
+    let first_col = cx
+        .debug_bounds("sidebar-collection-0")
+        .expect("first collection item should render");
+    assert!(cx.debug_bounds("sidebar-collection-1").is_some());
+
+    // Clicking first collection (Alpha under NameAsc) opens its group even with group_series = false.
+    cx.simulate_click(first_col.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.open_group.as_deref(), Some("series:alpha"));
+        assert_eq!(this.current_view_order().len(), 2);
+    });
+
+    // Returning to full Library clears open_group.
+    view.update(cx, |this, cx| {
+        this.navigate_to(ui::sidebar::MainView::AllManga, cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(this.open_group.is_none());
+    });
+
+    // Switching sort to BookCount puts Alpha (2) before Zeta (1); NameDesc puts Zeta before Alpha.
+    view.update(cx, |this, cx| {
+        this.set_collection_sort(yomu::library::CollectionSort::NameDesc, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        let cached = this.ensure_sidebar_collections_cache();
+        assert_eq!(cached.entries[0].name, "Zeta");
+        assert_eq!(cached.entries[1].name, "Alpha");
+    });
+
+    // Verify sort preference persists across reload.
+    let reloaded = library::Library::load(&fx.dirs).unwrap();
+    assert_eq!(
+        reloaded.settings().collection_sort,
+        yomu::library::CollectionSort::NameDesc
+    );
+
+    // Removing the only book in Zeta updates collections and prunes open_group if open.
+    view.update(cx, |this, cx| {
+        this.enter_group_named("series:zeta".into(), "Zeta".into(), cx);
+        this.remove_book(&fx.ids[2], cx);
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    view.read_with(cx, |this, _| {
+        assert!(this.open_group.is_none());
+        let cached = this.ensure_sidebar_collections_cache();
+        assert_eq!(cached.entries.len(), 1);
+        assert_eq!(cached.entries[0].name, "Alpha");
+    });
+
+    // Collapsing sidebar hides collections list while keeping Settings button accessible.
+    view.update(cx, |this, cx| this.toggle_sidebar(cx));
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.debug_bounds("collections-sort-btn").is_none());
+    assert!(cx.debug_bounds("sidebar-collections-scroll").is_none());
+    assert!(cx.debug_bounds("sidebar-settings-btn").is_some());
+
+    // Expanding restores collections.
+    view.update(cx, |this, cx| this.toggle_sidebar(cx));
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.debug_bounds("collections-sort-btn").is_some());
+    assert!(cx.debug_bounds("sidebar-collections-scroll").is_some());
+}
+
+#[gpui_kit::test]
+fn test_sidebar_collections_large_list_and_independent_scroll(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    cx.update(gpui_kit::init);
+    let fx = fixture("sidebar-collections-large");
+    let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(fx.dirs.clone(), window, cx));
+
+    view.update(cx, |this, cx| {
+        for i in 0..80 {
+            let id = format!("col-book-{i}");
+            this.library.add(Book {
+                id: id.clone(),
+                title: format!("Vol {i}"),
+                series: Some(format!("Series {i:03}")),
+                path: fx.dirs.root().join(format!("{id}.cbz")),
+                kind: yomu::archive::SourceKind::Archive,
+                page_count: 10,
+                current_page: 0,
+                opened: false,
+                added_at: i as u64,
+                last_read: None,
+                marks: Default::default(),
+                spread_overrides: Default::default(),
+                page_dimensions: Default::default(),
+            });
+        }
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let settings_before = cx
+        .debug_bounds("sidebar-settings-btn")
+        .expect("settings button should render");
+    let scroll_bounds = cx
+        .debug_bounds("sidebar-collections-scroll")
+        .expect("collections scroll area should render");
+    assert!(
+        scroll_bounds.size.height > px(50.) && scroll_bounds.size.height < settings_before.origin.y,
+        "collections scroll area must have bounded height below viewport/footer, got {:?} (settings y={:?})",
+        scroll_bounds.size.height,
+        settings_before.origin.y
+    );
+
+    // Scroll inside the collections area and verify Settings footer stays anchored.
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: scroll_bounds.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-240.))),
+        modifiers: gpui_kit::Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: Default::default(),
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+
+    let settings_after = cx
+        .debug_bounds("sidebar-settings-btn")
+        .expect("settings button should remain rendered after scrolling collections");
+    assert_eq!(
+        settings_before.origin.y, settings_after.origin.y,
+        "scrolling collections must not move the anchored Settings footer"
+    );
+}
