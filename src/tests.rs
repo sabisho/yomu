@@ -2,6 +2,7 @@
 //! presses go through hit-testing and key dispatch exactly as they do in the running app.
 
 use super::*;
+use crate::app::reader_state::Page;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
 use image::Frame;
 use std::{
@@ -12,7 +13,6 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 use ui::overlays::{ConfirmAction, ConfirmDialog};
-use ui::reader::Page;
 use yomu::archive::SourceKind;
 use yomu::imaging;
 use yomu::layout::Viewport;
@@ -4777,7 +4777,7 @@ fn test_grouped_series_sorting(cx: &mut TestAppContext) {
     view.read_with(cx, |this, _| {
         let sorted = this.get_sorted_books();
         let mut groups = directory_groups(sorted.iter().copied());
-        crate::ui::library_view::sort_groups(
+        yomu::library::sort_groups(
             &mut groups,
             yomu::library::SortBy::Title,
             yomu::library::SortDirection::Ascending,
@@ -7856,7 +7856,7 @@ fn test_direct_book_switch_cleans_up_reader_and_cancels_tasks(cx: &mut TestAppCo
             reader.cancellations.insert(0, token_clone);
             reader.images.insert(
                 0,
-                ui::reader::Page {
+                crate::app::reader_state::Page {
                     image: dummy_img,
                     orig: (10, 10),
                     tier: 1024,
@@ -7962,7 +7962,7 @@ fn test_reader_close_and_clear_all_data_cleans_up_resources(cx: &mut TestAppCont
             reader.cancellations.insert(0, token_clone);
             reader.images.insert(
                 0,
-                ui::reader::Page {
+                crate::app::reader_state::Page {
                     image: dummy_img,
                     orig: (10, 10),
                     tier: 1024,
@@ -10545,7 +10545,7 @@ fn phase1_reader_probe_token_and_failed_open_book_and_outgoing_texture_safety(
     view.update_in(cx, |this, window, cx| {
         let r = this.reader.as_mut().unwrap();
         let existing = r.images.get(&0).expect("page 0 should be decoded");
-        r.outgoing = Some(crate::ui::reader::Outgoing {
+        r.outgoing = Some(crate::app::reader_state::Outgoing {
             image: existing.image.clone(),
             origin: (0.0, 0.0),
             display: (100.0, 100.0),
@@ -10863,7 +10863,7 @@ fn test_phase2_continuous_loading_empty_and_non_vim_space_and_reset_settings(
         this.library.settings_mut().continuous = true;
         this.library.settings_mut().fit = FitMode::Width;
         let book = this.library.books()[0].clone();
-        let mut r = ui::reader_state::Reader::new(&book, this.library.settings());
+        let mut r = crate::app::reader_state::Reader::new(&book, this.library.settings());
         r.pages = None;
         r.total = 0;
         this.reader = Some(r);
@@ -12477,4 +12477,81 @@ fn test_stage2_removal_relocates_or_clears_focus_and_prunes_nav_history(cx: &mut
         );
         assert!(this.nav_history_idx < this.nav_history.len());
     });
+}
+
+#[gpui_kit::test]
+fn test_retained_reader_chrome_lifecycle_and_freshness(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+
+    let fx = fixture("retained-chrome");
+    let (view, cx) = launch(&fx, cx);
+    assert!(fx.ids.len() >= 2);
+
+    // 1. Opening book 0 populates retained chrome immediately on first render frame.
+    view.update_in(cx, |this, window, cx| {
+        this.library.settings_mut().continuous = false;
+        this.open_book(&fx.ids[0], window, cx);
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(
+        cx.update(|window, _| window.try_find("reader-back-btn").is_some()),
+        "reader header must render on the first frame after open_book"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find("reader-prev-chevron").is_some()),
+        "lateral turners must render in paged mode"
+    );
+    cx.run_until_parked();
+
+    let (title0, total0) = cx.update(|_, cx| {
+        let this = view.read(cx);
+        let total0 = this.reader.as_ref().unwrap().total;
+        let h = this.reader_header_view.read(cx).state().unwrap();
+        assert_eq!(h.current_page_str.as_ref(), format!("1 / {total0}"));
+        (h.book_title.clone(), total0)
+    });
+
+    // 2. Navigation, fit, continuous toggle, and theme changes update retained chrome immediately.
+    view.update_in(cx, |this, _, cx| {
+        this.turn_by(true, 1, Arrive::Start, cx);
+        this.set_fit(FitMode::Width, cx);
+        this.apply_theme("Gruvbox Light", cx);
+        let h = this.reader_header_view.read(cx).state().unwrap();
+        assert_eq!(h.current_page_str.as_ref(), format!("2 / {total0}"));
+        assert_eq!(h.fit_mode, FitMode::Width);
+        assert!(h.colors == this.colors);
+    });
+    view.update_in(cx, |this, _, cx| {
+        this.set_continuous(Some(true), cx);
+        assert!(
+            this.reader_turners_view.read(cx).state().is_none(),
+            "turners state must clear in continuous mode"
+        );
+    });
+
+    // 3. Direct book switch replaces title and page count without stale book 0 state.
+    view.update_in(cx, |this, window, cx| {
+        this.open_book(&fx.ids[1], window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let this = view.read(cx);
+        let total1 = this.reader.as_ref().unwrap().total;
+        let h = this.reader_header_view.read(cx).state().unwrap();
+        assert_ne!(h.book_title, title0);
+        assert_eq!(h.current_page_str.as_ref(), format!("1 / {total1}"));
+    });
+
+    // 4. Closing the reader clears retained chrome state; reopening repopulates it cleanly.
+    view.update_in(cx, |this, window, cx| {
+        this.close_book(window, cx);
+        assert!(this.reader_header_view.read(cx).state().is_none());
+        assert!(this.reader_turners_view.read(cx).state().is_none());
+        this.open_book(&fx.ids[0], window, cx);
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(
+        cx.update(|window, _| window.try_find("reader-back-btn").is_some()),
+        "reopening a book must repopulate retained reader header"
+    );
 }

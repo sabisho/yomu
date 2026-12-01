@@ -40,6 +40,14 @@ impl Drop for Handle {
     }
 }
 
+struct CallbackGuard(*mut native::Handle);
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        unsafe { native::RARSetCallback(self.0, None, 0) };
+    }
+}
+
 /// An open RAR archive that can be read or processed.
 ///
 /// See the [OpenArchive chapter](index.html#openarchive) for more information.
@@ -231,7 +239,13 @@ impl<Mode: OpenMode> OpenArchive<Mode, CursorBeforeHeader> {
         password: Option<&[u8]>,
         recover: Option<&mut Option<Self>>,
     ) -> UnrarResult<Self> {
-        let filename = pathed::construct(filename);
+        let filename = pathed::construct(filename)?;
+        let cpw = password
+            .map(|pw| {
+                std::ffi::CString::new(pw)
+                    .map_err(|_| UnrarError::from(Code::BadData, When::Open))
+            })
+            .transpose()?;
 
         let mut data =
             native::OpenArchiveDataEx::new(filename.as_ptr() as *const _, Mode::VALUE as u32);
@@ -239,8 +253,7 @@ impl<Mode: OpenMode> OpenArchive<Mode, CursorBeforeHeader> {
             NonNull::new(unsafe { native::RAROpenArchiveEx(&mut data as *mut _) } as *mut _);
 
         let arc = handle.and_then(|handle| {
-            if let Some(pw) = password {
-                let cpw = std::ffi::CString::new(pw).unwrap();
+            if let Some(cpw) = cpw.as_ref() {
                 unsafe { native::RARSetPassword(handle.as_ptr(), cpw.as_ptr() as *const _) }
             }
             Some(OpenArchive {
@@ -427,6 +440,7 @@ impl OpenArchive<Process, CursorBeforeFile> {
                 &mut user_data as *mut _ as native::LPARAM,
             );
         }
+        let _callback_guard = CallbackGuard(self.handle.0.as_ptr());
         let process_result = Code::from(pathed::process_file(
             self.handle.0.as_ptr(),
             native::RAR_TEST as i32,
@@ -484,7 +498,7 @@ impl OpenArchive<Process, CursorBeforeFile> {
         self,
         file: P,
     ) -> UnrarResult<OpenArchive<Process, CursorBeforeHeader>> {
-        let dest = pathed::construct(file.as_ref());
+        let dest = pathed::construct(file.as_ref())?;
         self.process_file::<Extract>(None, Some(&dest))
     }
 
@@ -494,7 +508,7 @@ impl OpenArchive<Process, CursorBeforeFile> {
         self,
         base: Option<&Path>,
     ) -> UnrarResult<OpenArchive<Process, CursorBeforeHeader>> {
-        let (path, file) = pathed::preprocess_extract(base, &self.entry().filename);
+        let (path, file) = pathed::preprocess_extract(base, &self.entry().filename)?;
         self.process_file::<Extract>(path.as_deref(), file.as_deref())
     }
 }
@@ -508,6 +522,7 @@ fn read_header(handle: &Handle) -> UnrarResult<Option<FileHeader>> {
             &mut userdata as *mut _ as native::LPARAM,
         );
     }
+    let _callback_guard = CallbackGuard(handle.0.as_ptr());
     let mut header = native::HeaderDataEx::default();
     let read_result =
         Code::from(unsafe { native::RARReadHeaderEx(handle.0.as_ptr(), &mut header as *mut _) })
@@ -702,11 +717,13 @@ impl<M: ProcessMode> Internal<M> {
         let user_data = unsafe { &mut *(user_data as *mut Userdata<M::Output>) };
         match msg {
             native::UCM_CHANGEVOLUMEW => {
-                // 2048 seems to be the buffer size in unrar,
-                // also it's the maximum path length since 5.00.
-                let next =
-                    unsafe { widestring::WideCString::from_ptr_truncate(p1 as *const _, 2048) };
-                user_data.1 = Some(next);
+                if p1 != 0 {
+                    // 2048 seems to be the buffer size in unrar,
+                    // also it's the maximum path length since 5.00.
+                    let next =
+                        unsafe { widestring::WideCString::from_ptr_truncate(p1 as *const _, 2048) };
+                    user_data.1 = Some(next);
+                }
                 match p2 {
                     // Next volume not found. -1 means stop
                     native::RAR_VOL_ASK => -1,
@@ -718,8 +735,15 @@ impl<M: ProcessMode> Internal<M> {
                 let Ok(len) = usize::try_from(p2) else {
                     return -1;
                 };
-                let raw_slice = std::ptr::slice_from_raw_parts(p1 as *const u8, len);
-                if M::process_data(&mut user_data.0, unsafe { &*raw_slice as &_ }) {
+                let slice = if len == 0 {
+                    &[]
+                } else if p1 == 0 {
+                    return -1;
+                } else {
+                    let raw_slice = std::ptr::slice_from_raw_parts(p1 as *const u8, len);
+                    unsafe { &*raw_slice }
+                };
+                if M::process_data(&mut user_data.0, slice) {
                     0
                 } else {
                     -1
@@ -743,6 +767,7 @@ impl<M: ProcessMode> Internal<M> {
                 &mut user_data as *mut _ as native::LPARAM,
             );
         }
+        let _callback_guard = CallbackGuard(handle.0.as_ptr());
         let process_result = Code::from(pathed::process_file(
             handle.0.as_ptr(),
             M::OPERATION as i32,
@@ -874,5 +899,34 @@ mod tests {
         use super::unpack_unp_size;
         let (high, low) = (1u32, 1464303715u32);
         assert_eq!(unpack_unp_size(low, high), 5759271011);
+    }
+
+    #[test]
+    fn callback_processdata_null_pointer_guarded() {
+        use super::{BoundedBuffer, Internal, ReadBoundedToVec, Userdata, native};
+        let mut user_data: Userdata<BoundedBuffer> = (BoundedBuffer::default(), None);
+        let ud_ptr = &mut user_data as *mut _ as native::LPARAM;
+
+        let empty_res = Internal::<ReadBoundedToVec>::callback(
+            native::UCM_PROCESSDATA,
+            ud_ptr,
+            0,
+            0,
+        );
+        assert_eq!(empty_res, 0);
+
+        let nonempty_res = Internal::<ReadBoundedToVec>::callback(
+            native::UCM_PROCESSDATA,
+            ud_ptr,
+            0,
+            16,
+        );
+        assert_eq!(nonempty_res, -1);
+    }
+
+    #[test]
+    fn open_path_with_nul_returns_err() {
+        let res = crate::Archive::new("/tmp/evil\0path.cbr").open_for_listing();
+        assert!(res.is_err());
     }
 }

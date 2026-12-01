@@ -9,7 +9,6 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, IconName, Sizable, Size};
 use gpui_kit::prelude::*;
@@ -126,7 +125,7 @@ pub fn render_manga_details(
                             div()
                                 .size_full()
                                 .relative()
-                                .child(Skeleton::new().size_full())
+                                .child(div().size_full().bg(with_alpha(colors.surface, 0.5)))
                                 .child(
                                     div()
                                         .absolute()
@@ -411,4 +410,53 @@ pub fn render_manga_details(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[gpui_kit::test]
+    fn test_details_view_fallback_constructs_without_skeleton(cx: &mut gpui_kit::TestAppContext) {
+        let book = Book {
+            id: "details-no-cover".into(),
+            title: "No Cover Book".into(),
+            series: None,
+            path: PathBuf::from("/tmp/no_cover.cbz"),
+            kind: SourceKind::Archive,
+            page_count: 0,
+            current_page: 0,
+            opened: false,
+            added_at: 0,
+            last_read: None,
+            marks: BTreeMap::new(),
+            spread_overrides: BTreeMap::new(),
+            page_dimensions: Default::default(),
+            metadata: None,
+        };
+        let scroll = ScrollHandle::new();
+        let colors = cx.update(|cx| {
+            gpui_kit::init(cx);
+            UiColors::from_app(cx)
+        });
+        let props = MangaDetailsProps {
+            scroll_handle: &scroll,
+            book: &book,
+            cover_path: PathBuf::from("/tmp/missing_cover.jpg"),
+            cover_available: false,
+            selected_tab: 0,
+            synopsis_expanded: false,
+            colors,
+            radius: px(8.),
+            border_px: 1.0,
+        };
+        let _elem = render_manga_details(
+            props,
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, _, _| {},
+            |_, m, _, _| m,
+        );
+    }
 }

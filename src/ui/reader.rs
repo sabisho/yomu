@@ -1,4 +1,4 @@
-//! Reader state, visual presentation, continuous vertical layout, page transitions, and inertial scroll management.
+//! Reader visual presentation, continuous vertical layout, page transitions, and inertial scroll management.
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -30,8 +30,6 @@ use super::components::{
 };
 use super::theme::UiColors;
 
-type ReaderClickCallback = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
 pub fn viewport_of(window: &Window) -> Viewport {
     let size = window.viewport_size();
     Viewport {
@@ -39,42 +37,6 @@ pub fn viewport_of(window: &Window) -> Viewport {
         height: f32::from(size.height),
         scale: window.scale_factor(),
     }
-}
-
-/// A decoded page, drawn at a size we compute ourselves (see `layout`).
-pub struct Page {
-    pub image: Arc<RenderImage>,
-    /// Dimensions of the original image, which is what fit modes are computed from.
-    pub orig: (u32, u32),
-    /// Decode tier (longest side in pixels) this image was made at.
-    pub tier: u32,
-    /// Memory the decoded pixels take (BGRA), for the cache budget.
-    pub bytes: u64,
-}
-
-/// Secondary page for dual-page spreads that is sliding out during a page turn.
-#[derive(Clone)]
-pub struct OutgoingSecond {
-    pub image: Arc<RenderImage>,
-    pub display: (f32, f32),
-    pub origin: (f32, f32),
-}
-
-/// The page (or spread) that is sliding out during a page turn, frozen as it was when the turn began.
-#[derive(Clone)]
-pub struct Outgoing {
-    pub image: Arc<RenderImage>,
-    pub display: (f32, f32),
-    pub origin: (f32, f32),
-    pub second: Option<OutgoingSecond>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Drag {
-    pub start: (f32, f32),
-    pub off0: (f32, f32),
-    pub moved: bool,
-    pub last_at: (f32, f32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -598,27 +560,17 @@ pub struct ReaderProps<'a> {
     pub reader: &'a Reader,
     pub colors: UiColors,
     pub radius: Pixels,
-    pub book_title: SharedString,
     pub hud: Option<SharedString>,
     pub scroll_handle: Option<&'a ReaderScrollHandle>,
-    pub header_menu_open: bool,
-    pub vim_mode: bool,
 }
 
 /// Renders the complete reader view: pages canvas, progress indicator, HUD pills,
-/// lateral turn chevrons, autohiding header, shortcuts help overlay, and continuous scrollbar.
+/// retained header, lateral turn chevrons, and continuous scrollbar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reader(
     props: ReaderProps<'_>,
-    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_set_fit: impl Fn(FitMode, &mut Window, &mut App) + 'static,
-    on_set_layout: impl Fn(PageLayout, &mut Window, &mut App) + 'static,
-    on_set_direction: impl Fn(ReadingDirection, &mut Window, &mut App) + 'static,
-    on_toggle_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_set_spread_override: impl Fn(PageSpreadOverride, &mut Window, &mut App) + 'static,
-    on_turn_prev: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_turn_next: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_menu_open_change: impl Fn(u8, bool, &mut Window, &mut App) + 'static,
+    top_bar: AnyElement,
+    turners: Option<AnyElement>,
     on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_mouse_move: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     on_mouse_up: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
@@ -953,58 +905,6 @@ pub fn render_reader(
         pill(base, text, props.colors, props.radius).into_any_element()
     });
 
-    let is_rtl = reader.reading_direction.is_rtl();
-    let on_turn_prev: ReaderClickCallback = Rc::new(on_turn_prev);
-    let on_turn_next: ReaderClickCallback = Rc::new(on_turn_next);
-    let (left_cb, right_cb) = if is_rtl {
-        (on_turn_next.clone(), on_turn_prev.clone())
-    } else {
-        (on_turn_prev.clone(), on_turn_next.clone())
-    };
-
-    let current_page_str = reader.current_page_str();
-    let top_bar = reader_header(
-        props.book_title,
-        current_page_str,
-        reader.fit,
-        reader.page_layout,
-        reader.reading_direction,
-        reader.first_page_is_cover,
-        reader.current_spread_override(),
-        props.header_menu_open,
-        props.vim_mode,
-        props.colors,
-        props.radius,
-        on_back,
-        on_set_fit,
-        on_set_layout,
-        on_set_direction,
-        on_toggle_cover,
-        on_set_spread_override,
-        {
-            let l = left_cb.clone();
-            move |e, w, cx| l(e, w, cx)
-        },
-        {
-            let r = right_cb.clone();
-            move |e, w, cx| r(e, w, cx)
-        },
-        on_menu_open_change,
-    );
-
-    let (left_chevron, right_chevron) = {
-        let l = left_cb.clone();
-        let r = right_cb.clone();
-        lateral_turners(
-            props.colors,
-            props.radius,
-            is_rtl,
-            props.vim_mode,
-            move |e, w, cx| l(e, w, cx),
-            move |e, w, cx| r(e, w, cx),
-        )
-    };
-
     div()
         .size_full()
         .relative()
@@ -1030,16 +930,14 @@ pub fn render_reader(
         .children(hud)
         .children(vim_status)
         .child(top_bar)
-        .when(!reader.continuous, |this| {
-            this.child(left_chevron).child(right_chevron)
-        })
+        .children(turners)
         .when_some(props.scroll_handle, |this, handle| {
             this.vertical_scrollbar(handle)
         })
         .into_any_element()
 }
 
-pub use super::reader_state::Reader;
+pub use crate::app::reader_state::Reader;
 
 #[cfg(test)]
 mod tests {

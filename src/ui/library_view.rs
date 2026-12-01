@@ -2,7 +2,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -11,7 +11,6 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
@@ -20,7 +19,9 @@ use gpui_kit::{
     Pixels, SharedString, Styled, Window, div, img, px,
 };
 
-use crate::library::{Book, CollectionSort, ReadStatus, SortBy, SortDirection, ThumbnailSize};
+use crate::library::{
+    Book, CollectionSort, ReadStatus, SortBy, SortDirection, ThumbnailSize, directory_groups,
+};
 use crate::ui::components::{stat_badge, stat_badge_label, with_alpha};
 use crate::ui::theme::UiColors;
 use yomu::selection::Selection;
@@ -326,85 +327,6 @@ impl LibraryRowCache {
     }
 }
 
-/// A grouped set of books sharing a parent directory or an explicit series name.
-pub struct LibraryGroup<'a> {
-    pub key: String,
-    pub name: String,
-    pub first_seen: usize,
-    pub books: Vec<&'a Book>,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum GroupKey<'a> {
-    Series(std::borrow::Cow<'a, str>),
-    Directory(&'a Path),
-}
-
-/// Partitions a slice of books into series or directory-based folders.
-pub fn directory_groups<'a>(books: impl IntoIterator<Item = &'a Book>) -> Vec<LibraryGroup<'a>> {
-    let mut buckets: std::collections::BTreeMap<
-        GroupKey<'a>,
-        (String, String, usize, Vec<&'a Book>),
-    > = std::collections::BTreeMap::new();
-    for (index, book) in books.into_iter().enumerate() {
-        let manual_series = book
-            .series
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-
-        let group_key = if let Some(series) = manual_series {
-            if series.chars().any(char::is_uppercase) {
-                GroupKey::Series(std::borrow::Cow::Owned(series.to_lowercase()))
-            } else {
-                GroupKey::Series(std::borrow::Cow::Borrowed(series))
-            }
-        } else {
-            let parent = book.path.parent().unwrap_or_else(|| Path::new("."));
-            GroupKey::Directory(parent)
-        };
-
-        if let Some((_, _, _, members)) = buckets.get_mut(&group_key) {
-            members.push(book);
-        } else {
-            let (key_str, name) = match &group_key {
-                GroupKey::Series(series) => (
-                    format!("series:{series}"),
-                    manual_series
-                        .map(str::to_string)
-                        .unwrap_or_else(|| series.clone().into_owned()),
-                ),
-                GroupKey::Directory(parent) => {
-                    let key = format!("directory:{}", parent.display());
-                    let name = parent
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| parent.display().to_string());
-                    (key, name)
-                }
-            };
-            buckets.insert(group_key, (key_str, name, index, vec![book]));
-        }
-    }
-
-    let mut groups: Vec<_> = buckets
-        .into_values()
-        .filter_map(|(key, name, first_seen, members)| {
-            if members.len() < 2 && !key.starts_with("series:") {
-                return None;
-            }
-            Some(LibraryGroup {
-                key,
-                name,
-                first_seen,
-                books: members,
-            })
-        })
-        .collect();
-    groups.sort_by_key(|group| group.first_seen);
-    groups
-}
-
 /// Precomputed metadata for a single entry in the sidebar Collections list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarCollectionEntry {
@@ -460,107 +382,6 @@ pub fn build_sidebar_collections(
     });
 
     entries
-}
-
-/// Checks group membership without constructing the full set of groups.
-pub fn book_belongs_to_group(book: &Book, key: &str) -> bool {
-    let manual_series = book
-        .series
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-
-    if let Some(series) = manual_series {
-        let Some(group_series) = key.strip_prefix("series:") else {
-            return false;
-        };
-        if series.chars().any(char::is_uppercase) {
-            series.to_lowercase() == group_series
-        } else {
-            series == group_series
-        }
-    } else {
-        let parent = book.path.parent().unwrap_or_else(|| Path::new("."));
-        key.strip_prefix("directory:")
-            .is_some_and(|group_path| parent == Path::new(group_path))
-    }
-}
-
-/// Sorts library folder groups according to the selected mode and direction.
-pub fn sort_groups<'a>(groups: &mut [LibraryGroup<'a>], by: SortBy, dir: SortDirection) {
-    match by {
-        SortBy::Default => {
-            groups.sort_by_key(|group| group.first_seen);
-            if dir == SortDirection::Descending {
-                groups.reverse();
-            }
-        }
-        SortBy::Title => {
-            groups.sort_by(|a, b| {
-                let ord = natural_cmp(&a.name, &b.name);
-                if dir == SortDirection::Descending {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-                .then_with(|| a.first_seen.cmp(&b.first_seen))
-            });
-        }
-        SortBy::DateAdded => {
-            groups.sort_by(|a, b| {
-                let max_a = a.books.iter().map(|bk| bk.added_at).max().unwrap_or(0);
-                let max_b = b.books.iter().map(|bk| bk.added_at).max().unwrap_or(0);
-                let ord = if dir == SortDirection::Descending {
-                    max_b.cmp(&max_a)
-                } else {
-                    max_a.cmp(&max_b)
-                };
-                ord.then_with(|| natural_cmp(&a.name, &b.name))
-                    .then_with(|| a.first_seen.cmp(&b.first_seen))
-            });
-        }
-        SortBy::LastRead => {
-            groups.sort_by(|a, b| {
-                let max_a = a.books.iter().filter_map(|bk| bk.last_read).max();
-                let max_b = b.books.iter().filter_map(|bk| bk.last_read).max();
-                let ord = match (max_a, max_b) {
-                    (Some(ta), Some(tb)) => {
-                        if dir == SortDirection::Descending {
-                            tb.cmp(&ta)
-                        } else {
-                            ta.cmp(&tb)
-                        }
-                    }
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                };
-                ord.then_with(|| natural_cmp(&a.name, &b.name))
-                    .then_with(|| a.first_seen.cmp(&b.first_seen))
-            });
-        }
-        SortBy::Progress => {
-            groups.sort_by(|a, b| {
-                let pa = if a.books.is_empty() {
-                    0.0
-                } else {
-                    a.books.iter().map(|bk| bk.progress()).sum::<f32>() / a.books.len() as f32
-                };
-                let pb = if b.books.is_empty() {
-                    0.0
-                } else {
-                    b.books.iter().map(|bk| bk.progress()).sum::<f32>() / b.books.len() as f32
-                };
-                let ord = if dir == SortDirection::Descending {
-                    pb.total_cmp(&pa)
-                } else {
-                    pa.total_cmp(&pb)
-                };
-                ord.then_with(|| natural_cmp(&a.name, &b.name))
-                    .then_with(|| a.first_seen.cmp(&b.first_seen))
-            });
-        }
-    }
 }
 
 /// Properties needed to render an individual book grid card.
@@ -632,7 +453,13 @@ pub fn render_book_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Skeleton::new().absolute().size_full().rounded(radius))
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .rounded(radius)
+                        .bg(with_alpha(colors.surface, 0.5)),
+                )
                 .child(
                     img(props.cover_path)
                         .size_full()
@@ -826,7 +653,13 @@ pub fn render_book_list_row(
                         .rounded(thumb_radius)
                         .overflow_hidden()
                         .relative()
-                        .child(Skeleton::new().absolute().size_full().rounded(thumb_radius))
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded(thumb_radius)
+                                .bg(with_alpha(colors.surface, 0.5)),
+                        )
                         .child(
                             img(cover_path)
                                 .size_full()
@@ -933,7 +766,13 @@ pub fn render_folder_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Skeleton::new().absolute().size_full().rounded(radius))
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .rounded(radius)
+                        .bg(with_alpha(colors.surface, 0.5)),
+                )
                 .child(
                     img(cover_path)
                         .size_full()
@@ -1109,7 +948,13 @@ pub fn render_folder_list_row(
                         .rounded(thumb_radius)
                         .overflow_hidden()
                         .relative()
-                        .child(Skeleton::new().absolute().size_full().rounded(thumb_radius))
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded(thumb_radius)
+                                .bg(with_alpha(colors.surface, 0.5)),
+                        )
                         .child(
                             img(cover_path)
                                 .size_full()
@@ -1235,6 +1080,77 @@ mod tests {
                 ("Alpha".to_string(), 2),
                 ("Beta".to_string(), 1),
             ]
+        );
+    }
+
+    #[test]
+    fn test_book_and_folder_cards_and_rows_construct_without_skeleton() {
+        let book = make_book("b1", "Test Manga", Some("Test Series"), 100, Some(200));
+        let colors = UiColors::from_tokens(gpui_kit::component::ColorTokens::dark());
+        let cover = PathBuf::from("/tmp/cover.png");
+
+        let _card = render_book_card(
+            BookCardProps {
+                book: &book,
+                cover_path: cover.clone(),
+                card_w: 180.0,
+                cover_h: 260.0,
+                radius: px(8.0),
+                border_px: 1.0,
+                is_selected: false,
+                is_focused: false,
+                colors,
+                meta: None,
+            },
+            |_, _, _| {},
+            |menu, _, _| menu,
+        );
+
+        let _row = render_book_list_row(
+            &book,
+            cover.clone(),
+            ThumbnailSize::Medium,
+            px(8.0),
+            1.0,
+            false,
+            false,
+            colors,
+            None,
+            |_, _, _| {},
+            |menu, _, _| menu,
+        );
+
+        let _folder_card = render_folder_card(
+            "series:test",
+            "Test Series",
+            3,
+            cover.clone(),
+            180.0,
+            260.0,
+            px(8.0),
+            1.0,
+            GroupSelectionState::Unselected,
+            false,
+            colors,
+            None,
+            |_, _, _| {},
+            |menu, _, _| menu,
+        );
+
+        let _folder_row = render_folder_list_row(
+            "series:test",
+            "Test Series",
+            3,
+            cover,
+            ThumbnailSize::Medium,
+            px(8.0),
+            1.0,
+            GroupSelectionState::Unselected,
+            false,
+            colors,
+            None,
+            |_, _, _| {},
+            |menu, _, _| menu,
         );
     }
 }

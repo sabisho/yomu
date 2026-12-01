@@ -6,5 +6,6 @@
 pub mod continue_reading;
 pub mod details;
 pub mod library;
+pub mod reader;
 pub mod settings;
 pub mod shell;

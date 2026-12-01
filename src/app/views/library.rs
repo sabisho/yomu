@@ -15,12 +15,11 @@ use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Pixels, Window, div
 use crate::app::state::Yomu;
 use crate::ui;
 use crate::ui::library_view::{
-    BookCardProps, CachedBookMeta, CachedFolderMeta, LibraryItem, directory_groups,
-    render_book_card, render_book_list_row, render_folder_card, render_folder_list_row,
-    sort_groups,
+    BookCardProps, CachedBookMeta, CachedFolderMeta, LibraryItem, render_book_card,
+    render_book_list_row, render_folder_card, render_folder_list_row,
 };
 use crate::ui::theme::UiColors;
-use yomu::library::Book;
+use yomu::library::{Book, directory_groups, sort_groups};
 
 #[allow(clippy::type_complexity)]
 fn book_item_callbacks(

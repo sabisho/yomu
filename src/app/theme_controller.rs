@@ -34,6 +34,7 @@ impl Yomu {
         }
         self.library.settings_mut().border_size = size;
         self.save_library(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -44,6 +45,7 @@ impl Yomu {
         self.library.settings_mut().corner_rounding = rounding;
         Self::apply_corner_rounding(rounding, cx);
         self.save_library(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
     pub(crate) fn request_reset_settings(&mut self, cx: &mut Context<Self>) {
@@ -88,6 +90,7 @@ impl Yomu {
             reader.arrive = Some(Arrive::Start);
         }
         self.save_library(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -121,6 +124,7 @@ impl Yomu {
         self.colors = UiColors::from_app(cx);
         self.colors.widget_opacity = self.library.settings().opacity;
         self.save_library(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -159,7 +163,6 @@ impl Yomu {
         self.apply_theme(&resolved, cx);
     }
 
-    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_quitting {
             return false;
@@ -224,5 +227,167 @@ impl Yomu {
         window.defer(cx, move |window, _| {
             window.set_background_appearance(WindowBackgroundAppearance::Opaque)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use gpui_kit::TestAppContext;
+    use yomu::library::DataDirs;
+
+    use super::*;
+
+    fn unique_test_root(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "yomu-theme-controller-{label}-{}-{id}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn custom_theme_toml(name: &str, background: &str, foreground: &str) -> String {
+        format!(
+            r##"
+[[themes]]
+name = "{name}"
+mode = "dark"
+
+[themes.colors]
+background = "{background}"
+foreground = "{foreground}"
+"##
+        )
+    }
+
+    #[gpui_kit::test]
+    fn reload_custom_themes_loads_and_updates_active_theme_colors(cx: &mut TestAppContext) {
+        let root = unique_test_root("reload-update");
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let colors_initial = cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                let path = this.custom_theme_path.clone();
+                std::fs::write(
+                    &path,
+                    custom_theme_toml("Custom Test", "#112233", "#ddeeff"),
+                )
+                .unwrap();
+
+                assert!(this.reload_custom_themes(cx));
+                assert!(this.custom_themes.contains_key("Custom Test"));
+
+                this.apply_theme("Custom Test", cx);
+                assert_eq!(this.library.settings().theme_name, "Custom Test");
+                this.colors
+            })
+        });
+
+        let colors_updated = cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                std::fs::write(
+                    &this.custom_theme_path,
+                    custom_theme_toml("Custom Test", "#332211", "#ffeedd"),
+                )
+                .unwrap();
+
+                assert!(this.reload_custom_themes(cx));
+                assert_eq!(this.library.settings().theme_name, "Custom Test");
+                this.colors
+            })
+        });
+
+        assert_ne!(colors_updated.background, colors_initial.background);
+        assert_ne!(colors_updated.foreground, colors_initial.foreground);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn reload_custom_themes_preserves_colors_on_malformed_toml(cx: &mut TestAppContext) {
+        let root = unique_test_root("reload-malformed");
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                std::fs::write(
+                    &this.custom_theme_path,
+                    custom_theme_toml("Custom Test", "#112233", "#ddeeff"),
+                )
+                .unwrap();
+                assert!(this.reload_custom_themes(cx));
+                this.apply_theme("Custom Test", cx);
+
+                let before_bg = this.colors.background;
+                let before_fg = this.colors.foreground;
+
+                std::fs::write(&this.custom_theme_path, "[[themes\nbroken = [").unwrap();
+                assert!(!this.reload_custom_themes(cx));
+                assert_eq!(this.colors.background, before_bg);
+                assert_eq!(this.colors.foreground, before_fg);
+                assert_eq!(this.library.settings().theme_name, "Custom Test");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn reload_custom_themes_falls_back_to_builtin_when_active_removed(cx: &mut TestAppContext) {
+        let root = unique_test_root("reload-fallback");
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                std::fs::write(
+                    &this.custom_theme_path,
+                    custom_theme_toml("Custom Test", "#112233", "#ddeeff"),
+                )
+                .unwrap();
+                assert!(this.reload_custom_themes(cx));
+                this.apply_theme("Custom Test", cx);
+                assert_eq!(this.library.settings().theme_name, "Custom Test");
+                let custom_bg = this.colors.background;
+
+                std::fs::write(
+                    &this.custom_theme_path,
+                    custom_theme_toml("Other Theme", "#223344", "#ccddee"),
+                )
+                .unwrap();
+                assert!(this.reload_custom_themes(cx));
+
+                let expected_fallback = ui::theme::resolve_theme_name(
+                    &this.library.settings().color_scheme,
+                    this.library.settings().theme_mode,
+                    this.system_dark,
+                    &this.custom_themes,
+                );
+                assert!(BUILT_IN_THEMES.contains_key(expected_fallback.as_str()));
+                assert_eq!(this.library.settings().theme_name, expected_fallback);
+                assert_ne!(this.colors.background, custom_bg);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

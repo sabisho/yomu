@@ -13,8 +13,8 @@ use gpui_kit::component::{Icon, Side, Sizable, Size};
 use gpui_kit::gpui::Anchor;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement, Keystroke, Pixels, Styled,
-    Window, div, px,
+    AnyElement, App, ClickEvent, Entity, FontWeight, InteractiveElement, Keystroke, MouseButton,
+    Pixels, Styled, Window, div, px,
 };
 
 use super::components::{
@@ -124,6 +124,7 @@ pub fn render_main_toolbar(
                     if let Some(input) = props.search_input {
                         this.child(
                             div()
+                                .debug_selector(|| "main-search-input-box".into())
                                 .w_full()
                                 .max_w(px(400.))
                                 .min_w_0()
@@ -131,6 +132,7 @@ pub fn render_main_toolbar(
                                 .border_1()
                                 .border_color(colors.border)
                                 .bg(with_alpha(colors.surface, 0.6))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Input::new(input)
                                         .id("main-search-input")

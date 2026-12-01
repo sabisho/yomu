@@ -17,7 +17,7 @@ use yomu::library::{DataDirs, ThemeModePreference};
 
 pub const DEFAULT_THEME_NAME: &str = "Catppuccin Mocha";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct UiColors {
     pub background: gpui_kit::Hsla,
     pub surface: gpui_kit::Hsla,
@@ -337,7 +337,6 @@ pub fn built_in_theme_names(_cx: &App) -> HashSet<String> {
     BUILT_IN_THEMES.keys().cloned().collect()
 }
 
-#[cfg_attr(test, allow(dead_code))]
 pub fn load_custom_themes(path: &Path, cx: &App) -> Result<HashMap<String, Rc<ThemeConfig>>> {
     let contents =
         fs::read_to_string(path).map_err(|error| anyhow!("reading {}: {error}", path.display()))?;

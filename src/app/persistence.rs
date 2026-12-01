@@ -34,10 +34,12 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
-        let prev_prog_seq = self.progress.mutation_seq();
-        self.progress.harvest_from_library(&self.library);
-        if self.progress.mutation_seq() != prev_prog_seq {
-            self.save_progress(cx);
+        if !self.library_load_failed {
+            let prev_prog_seq = self.progress.mutation_seq();
+            self.progress.harvest_from_library(&self.library);
+            if self.progress.mutation_seq() != prev_prog_seq {
+                self.save_progress(cx);
+            }
         }
 
         self.save_seq += 1;
@@ -61,7 +63,9 @@ impl Yomu {
     /// Synchronously write `library.json` and `progress.json` to disk (for tests).
     #[cfg(test)]
     pub(crate) fn save_library_sync(&mut self) {
-        self.progress.harvest_from_library(&self.library);
+        if !self.library_load_failed {
+            self.progress.harvest_from_library(&self.library);
+        }
         self.save_progress_sync();
 
         self.save_seq += 1;
@@ -222,10 +226,12 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
-        let prev_prog_seq = self.progress.mutation_seq();
-        self.progress.harvest_from_library(&self.library);
-        if self.progress.mutation_seq() != prev_prog_seq {
-            self.save_progress_debounced(cx);
+        if !self.library_load_failed {
+            let prev_prog_seq = self.progress.mutation_seq();
+            self.progress.harvest_from_library(&self.library);
+            if self.progress.mutation_seq() != prev_prog_seq {
+                self.save_progress_debounced(cx);
+            }
         }
 
         let Some(scheduled_seq) = Self::advance_debounce(
@@ -1464,5 +1470,158 @@ mod tests {
 
         let loaded = Library::load(&dirs).unwrap();
         assert!((loaded.settings().zoom - 1.75).abs() < f32::EPSILON);
+    }
+
+    #[gpui_kit::test]
+    fn test_unsupported_library_version_preserves_progress_on_save(cx: &mut TestAppContext) {
+        let (_tmp, dirs) = test_dirs("unsupported-lib-preserves-progress");
+        std::fs::create_dir_all(dirs.root()).unwrap();
+        std::fs::write(dirs.library_file(), r#"{"version": 9999, "books": []}"#).unwrap();
+
+        let mut store = yomu::progress::ProgressStore::new();
+        store.set("b1", 12, true, Some(1000));
+        store.set("b2", 45, true, Some(2000));
+        store.save(&dirs).unwrap();
+
+        let (view, cx) = launch_test(dirs.clone(), cx);
+        view.update(cx, |this, cx| {
+            assert!(
+                this.library_load_failed,
+                "library_load_failed must be true on UnsupportedVersion"
+            );
+            assert_eq!(this.progress.len(), 2);
+            this.save_library(cx);
+        });
+
+        cx.run_until_parked();
+
+        let persisted = yomu::progress::ProgressStore::load(&dirs).unwrap();
+        assert_eq!(persisted.len(), 2);
+        let p1 = persisted.get("b1").expect("b1 progress must be preserved");
+        assert_eq!(p1.current_page, 12);
+        assert!(p1.opened);
+        assert_eq!(p1.last_read, Some(1000));
+        let p2 = persisted.get("b2").expect("b2 progress must be preserved");
+        assert_eq!(p2.current_page, 45);
+        assert!(p2.opened);
+        assert_eq!(p2.last_read, Some(2000));
+    }
+
+    #[gpui_kit::test]
+    fn test_corrupted_library_preserves_progress_on_save(cx: &mut TestAppContext) {
+        let (_tmp, dirs) = test_dirs("corrupted-lib-preserves-progress");
+        std::fs::create_dir_all(dirs.root()).unwrap();
+        std::fs::write(dirs.library_file(), "{not valid json").unwrap();
+
+        let mut store = yomu::progress::ProgressStore::new();
+        store.set("b1", 7, true, Some(500));
+        store.save(&dirs).unwrap();
+
+        let (view, cx) = launch_test(dirs.clone(), cx);
+        view.update(cx, |this, cx| {
+            assert!(
+                this.library_load_failed,
+                "library_load_failed must be true on corrupted library.json"
+            );
+            assert_eq!(this.progress.len(), 1);
+            this.save_library(cx);
+        });
+
+        cx.run_until_parked();
+
+        let persisted = yomu::progress::ProgressStore::load(&dirs).unwrap();
+        assert_eq!(persisted.len(), 1);
+        let p1 = persisted.get("b1").expect("b1 progress must be preserved");
+        assert_eq!(p1.current_page, 7);
+        assert!(p1.opened);
+        assert_eq!(p1.last_read, Some(500));
+    }
+
+    #[gpui_kit::test]
+    fn test_healthy_library_still_harvests_and_prunes_progress(cx: &mut TestAppContext) {
+        let (_tmp, dirs) = test_dirs("healthy-lib-harvests-progress");
+        let (view, cx) = launch_test(dirs.clone(), cx);
+
+        view.update(cx, |this, cx| {
+            assert!(!this.library_load_failed);
+            this.progress.set("orphan", 9, true, Some(100));
+            this.library.add(Book {
+                id: "b1".into(),
+                title: "Book 1".into(),
+                series: None,
+                path: std::path::PathBuf::from("/tmp/b1.cbz"),
+                kind: SourceKind::Archive,
+                page_count: 20,
+                current_page: 3,
+                opened: true,
+                added_at: 0,
+                last_read: Some(200),
+                marks: std::collections::BTreeMap::new(),
+                spread_overrides: std::collections::BTreeMap::new(),
+                page_dimensions: Default::default(),
+                metadata: None,
+            });
+            this.save_library(cx);
+        });
+
+        cx.run_until_parked();
+
+        let persisted = yomu::progress::ProgressStore::load(&dirs).unwrap();
+        assert!(
+            persisted.get("orphan").is_none(),
+            "orphan progress must be pruned when library_load_failed is false"
+        );
+        let p1 = persisted.get("b1").expect("b1 progress must be harvested");
+        assert_eq!(p1.current_page, 3);
+        assert!(p1.opened);
+        assert_eq!(p1.last_read, Some(200));
+    }
+
+    #[gpui_kit::test]
+    fn test_clear_all_data_resets_library_load_failed_and_restores_harvesting(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, dirs) = test_dirs("clear-all-resets-load-failed");
+        std::fs::write(dirs.library_file(), "{not-valid-json").unwrap();
+        let mut initial_prog = yomu::progress::ProgressStore::default();
+        initial_prog.set("old-book", 4, true, Some(100));
+        initial_prog.save(&dirs).unwrap();
+
+        let (view, cx) = launch_test(dirs.clone(), cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.library_load_failed);
+        });
+
+        view.update(cx, |this, cx| {
+            this.clear_all_data(cx);
+            assert!(!this.library_load_failed);
+            this.library.add(Book {
+                id: "new-book".into(),
+                title: "New Book".into(),
+                series: None,
+                path: std::path::PathBuf::from("/tmp/new.cbz"),
+                kind: SourceKind::Archive,
+                page_count: 10,
+                current_page: 2,
+                opened: true,
+                added_at: 1,
+                last_read: Some(300),
+                marks: std::collections::BTreeMap::new(),
+                spread_overrides: std::collections::BTreeMap::new(),
+                page_dimensions: Default::default(),
+                metadata: None,
+            });
+            this.save_library(cx);
+        });
+
+        cx.run_until_parked();
+
+        let persisted = yomu::progress::ProgressStore::load(&dirs).unwrap();
+        assert!(persisted.get("old-book").is_none());
+        let p = persisted
+            .get("new-book")
+            .expect("new-book progress must be harvested after clear_all_data");
+        assert_eq!(p.current_page, 2);
+        assert!(p.opened);
     }
 }

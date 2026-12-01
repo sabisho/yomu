@@ -100,7 +100,7 @@ impl Yomu {
             .library
             .books()
             .iter()
-            .filter(|b| crate::ui::library_view::book_belongs_to_group(b, group_key))
+            .filter(|b| yomu::library::book_belongs_to_group(b, group_key))
             .map(|b| b.id.clone())
             .collect();
         if !self.selection.is_empty() && !book_ids.iter().any(|id| self.selection.contains(id)) {
@@ -134,6 +134,7 @@ impl Yomu {
                         BookAction::MarkRead => IconName::CircleCheck,
                         BookAction::MarkUnread => IconName::CircleX,
                         BookAction::RevealFile => IconName::FolderOpen,
+                        BookAction::Details => IconName::BookOpen,
                         BookAction::Properties => IconName::Info,
                         BookAction::SetSeries => IconName::Library,
                         BookAction::Remove | BookAction::RemoveSelected => IconName::Trash,
@@ -231,6 +232,7 @@ impl Yomu {
                 input_clone.read(cx).focus_handle(cx).focus(window, cx);
             }
             let yomu_close = yomu.clone();
+            let yomu_cancel = yomu.clone();
             let yomu_save = yomu.clone();
             dialog
                 .title(title)
@@ -266,19 +268,29 @@ impl Yomu {
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(Button::new("series-cancel").label("Cancel").on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                            },
-                        ))
-                        .child(Button::new("series-save").primary().label("Save").on_click(
-                            move |_, window, cx| {
-                                yomu_save.update(cx, |this, cx| {
-                                    this.save_series_dialog(cx);
-                                });
-                                window.close_dialog(cx);
-                            },
-                        )),
+                        .child(
+                            Button::new("series-cancel")
+                                .debug_selector(|| "series-cancel".into())
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    yomu_cancel.update(cx, |this, cx| {
+                                        this.close_overlay_window(window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("series-save")
+                                .debug_selector(|| "series-save".into())
+                                .primary()
+                                .label("Save")
+                                .on_click(move |_, window, cx| {
+                                    yomu_save.update(cx, |this, cx| {
+                                        this.save_series_dialog(cx);
+                                        window.close_dialog(cx);
+                                        window.focus(&this.focus_handle, cx);
+                                    });
+                                }),
+                        ),
                 )
         });
     }
@@ -327,6 +339,13 @@ impl Yomu {
                     self.dismiss();
                     return;
                 }
+            }
+            BookAction::Details => {
+                if !id.starts_with("group:") && self.library.get(id).is_some() {
+                    self.navigate_to(crate::ui::sidebar::MainView::Details(id.to_string()), cx);
+                    self.dismiss();
+                }
+                return;
             }
             BookAction::SetSeries => {
                 let ids = if !target_ids.is_empty() {
@@ -497,6 +516,9 @@ impl Yomu {
                     .detach();
                 }
             }
+            BookAction::Details => {
+                self.navigate_to(crate::ui::sidebar::MainView::Details(id.to_string()), cx);
+            }
             BookAction::Properties => {
                 self.open_properties_dialog(id, window, cx);
             }
@@ -529,13 +551,15 @@ impl Yomu {
 
         let yomu = cx.entity().clone();
         let content_rows = rows.clone();
+        let modal_focus = cx.focus_handle();
         let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
-                let focus = yomu.read(cx).focus_handle.clone();
-                window.focus(&focus, cx);
+                window.focus(&modal_focus, cx);
             }
             let yomu_close = yomu.clone();
+            let yomu_cancel = yomu.clone();
+            let yomu_key = yomu.clone();
             dialog
                 .title(title.clone())
                 .close_button(true)
@@ -551,24 +575,41 @@ impl Yomu {
                     });
                 })
                 .child(
-                    DescriptionList::new()
-                        .columns(1)
-                        .bordered(false)
-                        .label_width(px(100.))
-                        .children(
-                            content_rows
-                                .iter()
-                                .cloned()
-                                .map(|(label, value)| DescriptionItem::new(label).value(value)),
+                    gpui_kit::div()
+                        .id("properties-modal-body")
+                        .track_focus(&modal_focus)
+                        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                            if let Some(token) = Self::key_token_from_event(event)
+                                && !matches!(token.as_str(), "tab" | "S-tab" | "C-q")
+                            {
+                                cx.stop_propagation();
+                                yomu_key.update(cx, |this, cx| {
+                                    this.on_overlay_key(&token, window, cx);
+                                });
+                            }
+                        })
+                        .child(
+                            DescriptionList::new()
+                                .columns(1)
+                                .bordered(false)
+                                .label_width(px(100.))
+                                .children(content_rows.iter().cloned().map(|(label, value)| {
+                                    DescriptionItem::new(label).value(value)
+                                })),
                         ),
                 )
-                .footer(h_flex().justify_end().child(
-                    Button::new("properties-close").label("Close").on_click(
-                        move |_, window, cx| {
-                            window.close_dialog(cx);
-                        },
+                .footer(
+                    h_flex().justify_end().child(
+                        Button::new("properties-close")
+                            .debug_selector(|| "properties-close".into())
+                            .label("Close")
+                            .on_click(move |_, window, cx| {
+                                yomu_cancel.update(cx, |this, cx| {
+                                    this.close_overlay_window(window, cx);
+                                });
+                            }),
                     ),
-                ))
+                )
         });
     }
 
@@ -589,13 +630,15 @@ impl Yomu {
         let yomu = cx.entity().clone();
         let colors = self.colors;
         let vim_mode = self.is_vim_enabled();
+        let modal_focus = cx.focus_handle();
         let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
-                let focus = yomu.read(cx).focus_handle.clone();
-                window.focus(&focus, cx);
+                window.focus(&modal_focus, cx);
             }
             let yomu_close = yomu.clone();
+            let yomu_cancel = yomu.clone();
+            let yomu_key = yomu.clone();
             dialog
                 .title("Reader Shortcuts")
                 .close_button(true)
@@ -611,13 +654,31 @@ impl Yomu {
                         }
                     });
                 })
-                .child(crate::ui::overlays::help_dialog_content(colors, vim_mode))
+                .child(
+                    gpui_kit::div()
+                        .id("help-modal-body")
+                        .track_focus(&modal_focus)
+                        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                            if let Some(token) = Self::key_token_from_event(event)
+                                && !matches!(token.as_str(), "tab" | "S-tab" | "C-q")
+                            {
+                                cx.stop_propagation();
+                                yomu_key.update(cx, |this, cx| {
+                                    this.on_overlay_key(&token, window, cx);
+                                });
+                            }
+                        })
+                        .child(crate::ui::overlays::help_dialog_content(colors, vim_mode)),
+                )
                 .footer(
                     h_flex().justify_end().child(
                         Button::new("help-close")
+                            .debug_selector(|| "help-close".into())
                             .label("Close")
                             .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
+                                yomu_cancel.update(cx, |this, cx| {
+                                    this.close_overlay_window(window, cx);
+                                });
                             }),
                     ),
                 )
@@ -752,9 +813,11 @@ impl Yomu {
 
     /// Core domain cleanup when removing books from the library.
     ///
-    /// Removes books from `Library` (and deletes cached covers), purges corresponding
-    /// progress records from `ProgressStore`, unselects removed books, prunes empty groups,
-    /// relocates/clears stale library focus, and prunes invalid navigation history entries.
+    /// Removes books from `Library` (in-memory), purges corresponding progress records
+    /// from `ProgressStore`, unselects removed books, prunes empty groups, relocates/clears
+    /// stale library focus, and prunes invalid navigation history entries. Callers that
+    /// have a `Context<Self>` should also schedule `remove_covers_background` to unlink
+    /// cached cover files off the UI thread.
     fn remove_books_domain(&mut self, ids: &[String]) {
         let old_focus_pos = self.focused_library_item.as_ref().and_then(|cur| {
             let (_, items) = self.library_nav_items();
@@ -774,24 +837,56 @@ impl Yomu {
             .is_some_and(|sel| ids.iter().any(|id| id == sel))
         {
             self.selected_book_id = None;
-            if matches!(self.active_view, crate::ui::sidebar::MainView::Details(_)) {
-                self.active_section = crate::ui::sidebar::SidebarSection::AllManga;
-                self.active_view = crate::ui::sidebar::MainView::AllManga;
-            }
+        }
+        if matches!(
+            &self.active_view,
+            crate::ui::sidebar::MainView::Details(detail_id)
+                if ids.iter().any(|id| id == detail_id)
+        ) {
+            self.active_section = crate::ui::sidebar::SidebarSection::AllManga;
+            self.active_view = crate::ui::sidebar::MainView::AllManga;
         }
         for id in ids {
             if let Some(book) = self.library.get(id) {
                 yomu::archive::evict_archive_pool(&book.path);
             }
-            self.library.remove(id, &self.dirs);
-            self.progress.remove(id);
             self.selection.remove(id);
             self.missing_book_ids.remove(id);
         }
+        self.library.remove_batch(ids);
+        self.progress.remove_batch(ids.iter().map(String::as_str));
         self.prune_selection();
         self.prune_open_group();
         self.reconcile_focus_after_removal(old_focus_pos);
         self.prune_nav_history();
+        self.invalidate_cover_cache_size();
+    }
+
+    pub(crate) fn remove_covers_with_coordinator(
+        dirs: &yomu::library::DataDirs,
+        ids: &[String],
+        delete_seq: u64,
+        coordinator: &yomu::library::CoverCoordinator,
+    ) {
+        for id in ids {
+            coordinator.run_book_op(id, delete_seq, || {
+                dirs.remove_book_covers(id);
+            });
+        }
+    }
+
+    fn remove_covers_background(&self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let delete_seq = self.cover_coordinator.next_seq();
+        let dirs = self.dirs.clone();
+        let coordinator = std::sync::Arc::clone(&self.cover_coordinator);
+        cx.background_executor()
+            .spawn(async move {
+                Self::remove_covers_with_coordinator(&dirs, &ids, delete_seq, &coordinator);
+            })
+            .detach();
     }
 
     fn reconcile_focus_after_removal(&mut self, old_focus_pos: Option<usize>) {
@@ -820,7 +915,7 @@ impl Yomu {
                     .library
                     .books()
                     .iter()
-                    .any(|b| crate::ui::library_view::book_belongs_to_group(b, key)),
+                    .any(|b| yomu::library::book_belongs_to_group(b, key)),
             };
             if !valid {
                 continue;
@@ -849,7 +944,9 @@ impl Yomu {
         let Some(title) = self.library.get(id).map(|b| b.title.clone()) else {
             return;
         };
-        self.remove_books_domain(&[id.to_string()]);
+        let id_owned = id.to_string();
+        self.remove_books_domain(std::slice::from_ref(&id_owned));
+        self.remove_covers_background(vec![id_owned], cx);
         self.save_progress(cx);
         self.save_library(cx);
         self.show_toast(format!("Removed “{title}” from the library"), cx);
@@ -959,6 +1056,7 @@ impl Yomu {
         }
         self.dismiss();
         self.remove_books_domain(ids);
+        self.remove_covers_background(ids.to_vec(), cx);
         self.save_progress(cx);
         self.save_library(cx);
         let message = if ids.len() == 1 {
@@ -972,5 +1070,666 @@ impl Yomu {
     pub(crate) fn remove_selected(&mut self, cx: &mut Context<Self>) {
         let ids = self.selected_ids();
         self.remove_books(&ids, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::test_dirs;
+    use gpui_kit::component::Root;
+    use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use yomu::archive::SourceKind;
+
+    fn assert_dialog_footer_close(
+        label: &str,
+        button_id: &'static str,
+        cx: &mut TestAppContext,
+        open_dialog: impl FnOnce(&mut Yomu, &mut Window, &mut Context<Yomu>),
+    ) {
+        let (root, dirs) = test_dirs(label);
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-,",
+                crate::OpenSettings,
+                None,
+            )]);
+        });
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.library.add(Book {
+                    id: "b1".into(),
+                    title: "Test Book".into(),
+                    series: None,
+                    path: comic_dir.clone(),
+                    kind: SourceKind::Folder,
+                    page_count: 5,
+                    current_page: 0,
+                    opened: false,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                    metadata: None,
+                });
+                open_dialog(this, window, cx);
+                assert!(
+                    this.overlay.is_some(),
+                    "overlay must be Some after opening dialog"
+                );
+            });
+        });
+
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let bounds = cx
+            .debug_bounds(button_id)
+            .unwrap_or_else(|| panic!("expected footer button `{button_id}` to be painted"));
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, _cx| {
+                assert!(
+                    this.overlay.is_none(),
+                    "clicking `{button_id}` must clear Yomu.overlay"
+                );
+                assert!(
+                    this.focus_handle.is_focused(window),
+                    "clicking `{button_id}` must restore focus to Yomu.focus_handle"
+                );
+            });
+        });
+
+        cx.simulate_keystrokes("ctrl-,");
+        cx.update(|_window, cx| {
+            view.update(cx, |this, _cx| {
+                assert!(
+                    matches!(this.overlay, Some(Overlay::Settings)),
+                    "subsequent keyboard modal shortcut must work after `{button_id}`"
+                );
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|_window, cx| {
+            view.update(cx, |this, _cx| {
+                assert!(this.overlay.is_none());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_series_cancel_button_clears_overlay_and_restores_focus(cx: &mut TestAppContext) {
+        assert_dialog_footer_close("series-cancel", "series-cancel", cx, |this, window, cx| {
+            this.open_series_dialog(vec!["b1".into()], window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_series_save_button_clears_overlay_and_restores_focus(cx: &mut TestAppContext) {
+        assert_dialog_footer_close("series-save", "series-save", cx, |this, window, cx| {
+            this.open_series_dialog(vec!["b1".into()], window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_properties_close_button_clears_overlay_and_restores_focus(cx: &mut TestAppContext) {
+        assert_dialog_footer_close(
+            "properties-close",
+            "properties-close",
+            cx,
+            |this, window, cx| {
+                this.open_properties_dialog("b1", window, cx);
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn test_help_close_button_clears_overlay_and_restores_focus(cx: &mut TestAppContext) {
+        assert_dialog_footer_close("help-close", "help-close", cx, |this, window, cx| {
+            this.open_help_dialog(window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_008_book_action_details_opens_details_view(cx: &mut TestAppContext) {
+        let (_root, dirs) = test_dirs("audit-008-details");
+        cx.update(gpui_kit::init);
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.library.add(Book {
+                    id: "b1".into(),
+                    title: "Test Book".into(),
+                    series: None,
+                    path: PathBuf::from("/tmp/b1.cbz"),
+                    kind: SourceKind::Archive,
+                    page_count: 10,
+                    current_page: 0,
+                    opened: false,
+                    added_at: 0,
+                    last_read: None,
+                    marks: Default::default(),
+                    spread_overrides: Default::default(),
+                    page_dimensions: Default::default(),
+                    metadata: None,
+                });
+                this.navigate_to(crate::ui::sidebar::MainView::AllManga, cx);
+                this.run_book_action(BookAction::Details, "b1", &[], window, cx);
+                assert_eq!(
+                    this.active_view,
+                    crate::ui::sidebar::MainView::Details("b1".into())
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&_root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_009_search_focus_click_typing_and_escape_lifecycle(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("audit-009-search");
+        cx.update(gpui_kit::init);
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.navigate_to(crate::ui::sidebar::MainView::AllManga, cx);
+                this.open_group = Some("series:demo".into());
+                window.focus(&this.focus_handle, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // 1. Ctrl+F focuses search input and allows immediate typing
+        cx.simulate_keystrokes("ctrl-f");
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, cx| {
+                assert!(this.search_active);
+                let input_focus = this
+                    .search_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .focus_handle(cx);
+                assert!(input_focus.is_focused(window));
+            });
+        });
+        cx.simulate_keystrokes("n a r u t o");
+        cx.run_until_parked();
+        cx.update(|_window, cx| {
+            view.read_with(cx, |this, _| {
+                assert_eq!(this.search_query, "naruto");
+            });
+        });
+
+        // 2. Escape clears query first, then deactivates search without exiting open_group
+        cx.simulate_keystrokes("escape");
+        cx.update(|_window, cx| {
+            view.read_with(cx, |this, _| {
+                assert!(this.search_query.is_empty());
+                assert!(this.search_active);
+                assert!(this.open_group.is_some());
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, _| {
+                assert!(!this.search_active);
+                assert!(this.open_group.is_some());
+                assert!(this.focus_handle.is_focused(window));
+            });
+        });
+
+        // 3. Mouse-clicking search input focuses it, allows typing, does NOT steal focus on 2nd click,
+        //    and Escape deactivates search without exiting open_group
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let search_bounds = cx
+            .debug_bounds("main-search-input-box")
+            .expect("main-search-input-box must be painted");
+        cx.simulate_mouse_move(search_bounds.center(), None, Modifiers::none());
+        cx.simulate_click(search_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, cx| {
+                assert!(
+                    this.is_search_focused(window, cx),
+                    "clicking main-search-input must focus search input"
+                );
+            });
+        });
+        cx.simulate_keystrokes("o n e");
+        cx.run_until_parked();
+        cx.update(|_window, cx| {
+            view.read_with(cx, |this, _| {
+                assert_eq!(this.search_query, "one");
+            });
+        });
+        // Clicking inside search input a second time must NOT steal focus
+        cx.simulate_click(search_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, cx| {
+                assert!(
+                    this.is_search_focused(window, cx),
+                    "clicking inside active search input must not steal focus"
+                );
+            });
+        });
+        // Escape clears query, then deactivates search without exiting open_group
+        cx.simulate_keystrokes("escape escape");
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, cx| {
+                assert!(this.search_query.is_empty());
+                assert!(!this.search_active);
+                assert!(!this.is_search_focused(window, cx));
+                assert!(this.open_group.is_some());
+                assert!(this.focus_handle.is_focused(window));
+            });
+        });
+
+        // 4. Reopening via Ctrl+F after blur restores focus
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.deactivate_search(window, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-f");
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, cx| {
+                assert!(this.search_active);
+                let input_focus = this
+                    .search_input
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .focus_handle(cx);
+                assert!(input_focus.is_focused(window));
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_010_modal_dialog_layer_shortcuts_tab_and_focus_restoration(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, dirs) = test_dirs("audit-010-modal-keys");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-,",
+                crate::OpenSettings,
+                None,
+            )]);
+        });
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.navigate_to(crate::ui::sidebar::MainView::AllManga, cx);
+                window.focus(&this.focus_handle, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Open Settings via Ctrl+, -> focus moves inside dialog-layer (not Yomu.focus_handle)
+        cx.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, _| {
+                assert!(matches!(this.overlay, Some(Overlay::Settings)));
+                assert!(
+                    !this.focus_handle.is_focused(window),
+                    "Settings focus must live inside dialog-layer for Tab traversal"
+                );
+            });
+        });
+
+        // Pressing Tab keeps focus inside dialog-layer, and modal shortcuts (1..6, q) still work
+        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("6");
+        cx.update(|_window, cx| {
+            view.read_with(cx, |this, _| {
+                assert_eq!(this.settings_tab, crate::ui::overlays::SettingsTab::About);
+            });
+        });
+
+        // Underlying library shortcuts (e.g. '/') must NOT activate search while Settings is open
+        cx.simulate_keystrokes("/");
+        cx.update(|_window, cx| {
+            view.read_with(cx, |this, _| {
+                assert!(!this.search_active);
+            });
+        });
+
+        // Pressing 'q' closes Settings and restores focus to Yomu.focus_handle
+        cx.simulate_keystrokes("q");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.read_with(cx, |this, _| {
+                assert!(this.overlay.is_none());
+                assert!(this.focus_handle.is_focused(window));
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_016_remove_books_cleans_state_persists_and_deletes_covers_async(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, dirs) = test_dirs("audit-016-remove-books");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let dirs_clone = dirs.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs_clone, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        // Pre-populate sized and legacy cover files for b1, b2, and b3.
+        for id in ["b1", "b2", "b3"] {
+            for size in yomu::library::ThumbnailSize::ALL {
+                let p = dirs.cover_for_size(id, size);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"cover").unwrap();
+            }
+            let legacy = dirs.cover(id);
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, b"legacy").unwrap();
+        }
+
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                for id in ["b1", "b2", "b3"] {
+                    this.library.add(Book {
+                        id: id.into(),
+                        title: format!("Book {id}"),
+                        series: None,
+                        path: comic_dir.clone(),
+                        kind: SourceKind::Folder,
+                        page_count: 5,
+                        current_page: 2,
+                        opened: true,
+                        added_at: 0,
+                        last_read: Some(100),
+                        marks: Default::default(),
+                        spread_overrides: Default::default(),
+                        page_dimensions: Default::default(),
+                        metadata: None,
+                    });
+                    this.progress.set(id, 2, true, Some(100));
+                }
+                this.missing_book_ids.insert("b2".into());
+                this.open_book("b1", window, cx);
+                assert!(this.reader.is_some());
+                this.selection.select_many(["b1", "b2", "b3"]);
+
+                this.remove_books(&["b1".into(), "b2".into()], cx);
+
+                assert!(this.reader.is_none());
+                assert!(this.library.get("b1").is_none());
+                assert!(this.library.get("b2").is_none());
+                assert!(this.library.get("b3").is_some());
+                assert!(this.progress.get("b1").is_none());
+                assert!(this.progress.get("b2").is_none());
+                assert!(this.progress.get("b3").is_some());
+                assert!(!this.selection.contains("b1"));
+                assert!(!this.selection.contains("b2"));
+                assert!(this.selection.contains("b3"));
+                assert!(!this.missing_book_ids.contains("b2"));
+            });
+        });
+
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+
+        // Cover files for removed books are deleted asynchronously; b3's covers remain.
+        for id in ["b1", "b2"] {
+            for size in yomu::library::ThumbnailSize::ALL {
+                assert!(!dirs.cover_for_size(id, size).exists());
+            }
+            assert!(!dirs.cover(id).exists());
+        }
+        for size in yomu::library::ThumbnailSize::ALL {
+            assert!(dirs.cover_for_size("b3", size).exists());
+        }
+        assert!(dirs.cover("b3").exists());
+
+        // Persisted library.json and progress.json reflect the removal on reload.
+        let reloaded_lib = yomu::library::Library::load(&dirs).unwrap();
+        assert!(reloaded_lib.get("b1").is_none());
+        assert!(reloaded_lib.get("b2").is_none());
+        assert!(reloaded_lib.get("b3").is_some());
+        let reloaded_prog = yomu::progress::ProgressStore::load(&dirs).unwrap();
+        assert!(reloaded_prog.get("b1").is_none());
+        assert!(reloaded_prog.get("b2").is_none());
+        assert!(reloaded_prog.get("b3").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_016_large_batch_removal_consistency(cx: &mut TestAppContext) {
+        let (root, dirs) = test_dirs("audit-016-large-batch");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx): (_, &mut VisualTestContext) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        cx.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                for i in 0..1000 {
+                    let id = format!("book-{i:04}");
+                    this.library.add(Book {
+                        id: id.clone(),
+                        title: format!("Book {i}"),
+                        series: None,
+                        path: comic_dir.clone(),
+                        kind: SourceKind::Folder,
+                        page_count: 5,
+                        current_page: 1,
+                        opened: true,
+                        added_at: 0,
+                        last_read: Some(10),
+                        marks: Default::default(),
+                        spread_overrides: Default::default(),
+                        page_dimensions: Default::default(),
+                        metadata: None,
+                    });
+                    this.progress.set(&id, 1, true, Some(10));
+                }
+
+                let to_remove: Vec<String> =
+                    (0..500).map(|i| format!("book-{:04}", i * 2)).collect();
+                this.remove_books(&to_remove, cx);
+
+                assert_eq!(this.library.books().len(), 500);
+                for i in 0..1000 {
+                    let id = format!("book-{i:04}");
+                    if i % 2 == 0 {
+                        assert!(this.library.get(&id).is_none());
+                        assert!(this.progress.get(&id).is_none());
+                    } else {
+                        assert_eq!(
+                            this.library.get(&id).map(|b| b.id.as_str()),
+                            Some(id.as_str())
+                        );
+                        assert!(this.progress.get(&id).is_some());
+                    }
+                }
+            });
+        });
+        cx.run_until_parked();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_026_stale_cover_deletion_does_not_delete_reimported_cover(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, dirs) = test_dirs("audit-026-cover-race");
+        let comic_dir = root.join("comic");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([20, 140, 220, 255]));
+        img.save(comic_dir.join("001.png")).unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let host: Rc<RefCell<Option<Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_slot = host.clone();
+        let d = dirs.clone();
+        let _window = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| Yomu::with_dirs(d, window, cx));
+            *host_slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+
+        // Seed initial covers for b1 and b2.
+        let seed = yomu::library::import_paths_with_progress_cancellable(
+            std::slice::from_ref(&comic_dir),
+            &dirs,
+            &std::collections::HashSet::new(),
+            None,
+            |_| {},
+        );
+        let b1_id = seed.added[0].id.clone();
+        for size in yomu::library::ThumbnailSize::ALL {
+            let p = dirs.cover_for_size("b2", size);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"old-cover").unwrap();
+        }
+
+        let coordinator =
+            view.read_with(cx, |this, _| std::sync::Arc::clone(&this.cover_coordinator));
+
+        // Step 1: Remove b1 and b2 -> delete_seq = 1.
+        let delete_seq = coordinator.next_seq();
+
+        // Step 2 & 3: Before background deletion runs, re-import b1 (import_seq = 2) using the
+        // real coordinated import pipeline.
+        let import_seq = coordinator.next_seq();
+        let report = yomu::library::import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic_dir),
+            &dirs,
+            &std::collections::HashSet::new(),
+            None,
+            Some((&coordinator, import_seq)),
+            |_| {},
+        );
+        assert_eq!(report.added.len(), 1);
+
+        // Step 4: Stale deletion task (delete_seq = 1) runs.
+        Yomu::remove_covers_with_coordinator(
+            &dirs,
+            &[b1_id.clone(), "b2".into()],
+            delete_seq,
+            &coordinator,
+        );
+
+        for size in yomu::library::ThumbnailSize::ALL {
+            assert!(
+                dirs.cover_for_size(&b1_id, size).exists(),
+                "re-imported cover size {size:?} must survive stale deletion"
+            );
+            assert!(
+                !dirs.cover_for_size("b2", size).exists(),
+                "deleted book cover size {size:?} must be removed"
+            );
+        }
+
+        // Step 5: Clear-all (global clear barrier) blocks an older pending import from recreating covers.
+        let stale_import_seq = coordinator.next_seq();
+        view.update(cx, |this, cx| {
+            this.clear_all_data(cx);
+        });
+        cx.run_until_parked();
+        let stale_report = yomu::library::import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic_dir),
+            &dirs,
+            &std::collections::HashSet::new(),
+            None,
+            Some((&coordinator, stale_import_seq)),
+            |_| {},
+        );
+        assert!(
+            stale_report.added.is_empty(),
+            "stale pre-clear import must be blocked by global_clear_seq"
+        );
+        for size in yomu::library::ThumbnailSize::ALL {
+            assert!(!dirs.cover_for_size(&b1_id, size).exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

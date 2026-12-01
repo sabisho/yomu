@@ -247,6 +247,18 @@ impl BoundedCoverCache {
         self.capacity
     }
 
+    /// Override the maximum byte budget for deterministic eviction testing.
+    #[cfg(test)]
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes;
+    }
+
+    /// Current tracked decoded pixel byte usage.
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
     /// Trim the cache to at most `max_entries` and `max_bytes` when entering the reader,
     /// releasing LRU covers from both CPU RAM and GPU atlas VRAM while keeping the most
     /// recently viewed library covers hot for instant return.
@@ -285,5 +297,223 @@ impl ImageCache for BoundedCoverCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         BoundedCoverCache::load(self, resource, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Context, IntoElement, Render, TestAppContext, VisualTestContext, div};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct CacheTestView {
+        cache: Entity<BoundedCoverCache>,
+        to_load: Vec<Resource>,
+        last_results: Vec<Option<Result<Arc<RenderImage>, ImageCacheError>>>,
+    }
+
+    impl Render for CacheTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.last_results = self
+                .to_load
+                .iter()
+                .map(|res| self.cache.update(cx, |c, cx| c.load(res, window, cx)))
+                .collect();
+            div()
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "yomu_cover_cache_test_{prefix}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn write_tiny_png(&self, name: &str, r: u8) -> Resource {
+            let path = self.0.join(name);
+            let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([r, 128, 255, 255]));
+            img.save(&path).expect("save tiny png");
+            Resource::from(path)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_cache_view(
+        capacity: usize,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<CacheTestView>,
+        Entity<BoundedCoverCache>,
+        &mut VisualTestContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let cache = BoundedCoverCache::new(capacity, cx);
+            CacheTestView {
+                cache,
+                to_load: Vec::new(),
+                last_results: Vec::new(),
+            }
+        });
+        let cache = view.read_with(cx, |v, _| v.cache.clone());
+        (view, cache, cx)
+    }
+
+    fn load_until_ready(
+        view: &Entity<CacheTestView>,
+        cx: &mut VisualTestContext,
+        resources: Vec<Resource>,
+    ) {
+        let count = resources.len();
+        view.update(cx, |v, cx| {
+            v.to_load = resources;
+            v.last_results.clear();
+            cx.notify();
+        });
+        for _ in 0..20 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            let all_ok = view.read_with(cx, |v, _| {
+                v.last_results.len() == count
+                    && v.last_results.iter().all(|r| matches!(r, Some(Ok(_))))
+            });
+            if all_ok {
+                return;
+            }
+            cx.run_until_parked();
+        }
+        let results_ok = view.read_with(cx, |v, _| {
+            v.last_results.len() == count && v.last_results.iter().all(|r| matches!(r, Some(Ok(_))))
+        });
+        assert!(results_ok, "expected all {count} cover images to decode");
+    }
+
+    #[gpui_kit::test]
+    fn test_cover_cache_load_tracks_decoded_bytes(cx: &mut TestAppContext) {
+        let temp = TempDirGuard::new("load");
+        let res = temp.write_tiny_png("cover.png", 42);
+
+        let (view, cache, cx) = setup_cache_view(32, cx);
+        load_until_ready(&view, cx, vec![res]);
+
+        cache.read_with(cx, |c, _| {
+            assert_eq!(c.len(), 1);
+            assert!(
+                c.total_bytes() > 0,
+                "total_bytes must be > 0 after loading a decoded cover"
+            );
+            // 32x32 RGBA = 4096 bytes
+            assert_eq!(c.total_bytes(), 32 * 32 * 4);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_cover_cache_byte_budget_eviction(cx: &mut TestAppContext) {
+        let temp = TempDirGuard::new("byte_budget");
+        let resources: Vec<Resource> = (0..18)
+            .map(|i| temp.write_tiny_png(&format!("cover_{i}.png"), i as u8))
+            .collect();
+
+        let (view, cache, cx) = setup_cache_view(64, cx);
+
+        // Each 32x32 RGBA cover is 4096 bytes. Set max_bytes to 16 * 4096 so that
+        // loading 18 covers (> 16 items and > max_bytes) triggers byte-budget eviction.
+        let max_bytes = 16 * 32 * 32 * 4;
+        cache.update(cx, |c, _| {
+            c.set_max_bytes(max_bytes);
+        });
+
+        for res in &resources {
+            load_until_ready(&view, cx, vec![res.clone()]);
+        }
+
+        // Trigger a hit on the newest entry so any final byte update is accounted for
+        // and make_room runs if needed.
+        load_until_ready(&view, cx, vec![resources[17].clone()]);
+
+        cache.read_with(cx, |c, _| {
+            assert!(
+                c.total_bytes() > 0 && c.total_bytes() <= max_bytes,
+                "total_bytes ({}) must be in (0, {max_bytes}]",
+                c.total_bytes()
+            );
+            assert!(
+                c.len() >= 16 && c.len() < 18,
+                "expected older entries to be evicted when exceeding byte budget, len={}",
+                c.len()
+            );
+            // Oldest entry should have been evicted, newest retained.
+            assert!(!c.items.contains_key(&hash(&resources[0])));
+            assert!(c.items.contains_key(&hash(&resources[17])));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_cover_cache_trim_for_reader_preserves_lru_order(cx: &mut TestAppContext) {
+        let temp = TempDirGuard::new("trim_lru");
+        let r0 = temp.write_tiny_png("c0.png", 10);
+        let r1 = temp.write_tiny_png("c1.png", 20);
+        let r2 = temp.write_tiny_png("c2.png", 30);
+        let r3 = temp.write_tiny_png("c3.png", 40);
+
+        let (view, cache, cx) = setup_cache_view(32, cx);
+
+        for res in [&r0, &r1, &r2, &r3] {
+            load_until_ready(&view, cx, vec![res.clone()]);
+        }
+
+        // Touch r0 (the oldest entry) via load so r1 becomes the oldest untouched entry.
+        // LRU order from oldest to newest becomes: r1, r2, r3, r0.
+        load_until_ready(&view, cx, vec![r0.clone()]);
+
+        // Trim to at most 2 entries and 2 * 4096 bytes.
+        let max_bytes = 2 * 32 * 32 * 4;
+        cx.update(|window, cx| {
+            cache.update(cx, |c, cx| {
+                c.trim_for_reader(2, max_bytes, window, cx);
+            });
+        });
+
+        cache.read_with(cx, |c, _| {
+            assert!(c.len() <= 2, "len ({}) must be <= 2", c.len());
+            assert!(
+                c.total_bytes() <= max_bytes,
+                "total_bytes ({}) must be <= {max_bytes}",
+                c.total_bytes()
+            );
+            assert!(
+                !c.items.contains_key(&hash(&r1)),
+                "oldest untouched entry r1 should be evicted"
+            );
+            assert!(
+                !c.items.contains_key(&hash(&r2)),
+                "second oldest untouched entry r2 should be evicted"
+            );
+            assert!(
+                c.items.contains_key(&hash(&r3)),
+                "recent entry r3 should be retained"
+            );
+            assert!(
+                c.items.contains_key(&hash(&r0)),
+                "recently touched entry r0 should be retained"
+            );
+        });
     }
 }

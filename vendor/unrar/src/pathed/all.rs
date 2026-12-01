@@ -4,8 +4,9 @@ use widestring::{WideCString, WideCStr};
 pub(crate) type RarString = WideCString;
 pub(crate) type RarStr = WideCStr;
 
-pub(crate) fn construct(path: &Path) -> RarString {
-    WideCString::from_os_str(path).expect("Unexpected nul in path")
+pub(crate) fn construct(path: &Path) -> crate::error::UnrarResult<RarString> {
+    WideCString::from_os_str(path)
+        .map_err(|_| crate::error::UnrarError::from(crate::error::Code::BadData, crate::error::When::Open))
 }
 
 pub(crate) fn process_file(
@@ -27,6 +28,6 @@ pub(crate) fn process_file(
 pub(crate) fn preprocess_extract(
     base: Option<&Path>,
     _filename: &PathBuf,
-) -> (Option<RarString>, Option<RarString>) {
-    (base.map(construct), None)
+) -> crate::error::UnrarResult<(Option<RarString>, Option<RarString>)> {
+    Ok((base.map(construct).transpose()?, None))
 }

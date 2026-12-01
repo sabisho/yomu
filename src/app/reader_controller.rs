@@ -21,8 +21,9 @@ use yomu::{
     vim::{Amount, Dir},
 };
 
+use crate::app::reader_state::{Drag, Outgoing, Page, Reader};
 use crate::app::state::{DRAG_THRESHOLD, EDGE_EPS, LINE_STEP, Side, WHEEL_LINE, Yomu};
-use crate::ui::reader::{Drag, Page, Reader, ReaderSyncOutcome, WheelParams, viewport_of};
+use crate::ui::reader::{ReaderSyncOutcome, WheelParams, viewport_of};
 
 struct ReaderInitPayload {
     pages: Vec<String>,
@@ -106,6 +107,7 @@ impl Yomu {
         })
         .detach();
 
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -139,6 +141,7 @@ impl Yomu {
                 let msg = format!("{err:#}");
                 if msg.contains("missing from disk") {
                     self.cleanup_current_reader();
+                    self.sync_reader_chrome(cx);
                     let _ = self.window_handle.update(cx, |_, window, _| {
                         window.set_window_title("yomu");
                     });
@@ -219,8 +222,11 @@ impl Yomu {
                 };
 
                 let mut page_count_changed = false;
-                if let Some(book) = self.library.get_mut(&book_id)
-                    && book.page_count != total
+                if self
+                    .library
+                    .get(&book_id)
+                    .is_some_and(|book| book.page_count != total)
+                    && let Some(book) = self.library.get_mut(&book_id)
                 {
                     book.page_count = total;
                     page_count_changed = true;
@@ -252,6 +258,7 @@ impl Yomu {
             }
             Err(err) => reader.error = Some(format!("{err:#}")),
         }
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -303,7 +310,7 @@ impl Yomu {
         self.reader_header_menu_mask = 0;
         self.reader_stillness_timer_active = false;
         self.reader_swipe_timer_active = false;
-        if let Some(reader) = self.reader.take() {
+        if let Some(mut reader) = self.reader.take() {
             if let Some(ref cancel) = reader.init_cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -312,6 +319,11 @@ impl Yomu {
             }
             for token in reader.cancellations.values() {
                 token.store(true, Ordering::Relaxed);
+            }
+            if let Some(session) = reader.rar_session.take() {
+                let _ = std::thread::Builder::new()
+                    .name("rar-session-drop".into())
+                    .spawn(move || drop(session));
             }
             self.garbage.extend(reader.into_images());
         }
@@ -328,6 +340,7 @@ impl Yomu {
             return;
         }
         self.cleanup_current_reader();
+        self.sync_reader_chrome(cx);
         self.cover_cache.update(cx, |cache, cx| {
             cache.trim_for_reader(32, 24 * 1024 * 1024, window, cx);
         });
@@ -360,34 +373,11 @@ impl Yomu {
             return;
         };
 
-        let series = current_book
-            .series
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let parent_dir = current_book.path.parent();
-
         let mut volumes: Vec<&yomu::library::Book> = self
             .library
             .books()
             .iter()
-            .filter(|b| {
-                if let Some(s) = series {
-                    b.series
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|bs| bs.eq_ignore_ascii_case(s))
-                } else if let Some(dir) = parent_dir {
-                    b.series
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .is_none()
-                        && b.path.parent() == Some(dir)
-                } else {
-                    b.id == current_id
-                }
-            })
+            .filter(|b| yomu::library::book_matches_book_group(b, &current_book))
             .collect();
 
         volumes.sort_by(|a, b| {
@@ -518,6 +508,7 @@ impl Yomu {
             .update_progress(&book_id, target, true, Some(now_secs()));
         self.progress.set(&book_id, target, true, Some(now_secs()));
         self.save_progress_debounced(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -866,6 +857,7 @@ impl Yomu {
             self.library.settings_mut().zoom = 1.0;
         }
         self.save_library(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -929,6 +921,7 @@ impl Yomu {
             },
             cx,
         );
+        self.sync_reader_chrome(cx);
     }
 
     pub(crate) fn set_continuous(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
@@ -1410,10 +1403,15 @@ impl Yomu {
             reader.animate = self.library.settings().animate;
             let pages_len = match reader.pages.as_deref() {
                 Some(pages) => pages.len(),
-                None => return false,
+                None => {
+                    self.sync_reader_chrome(cx);
+                    return false;
+                }
             };
             let previous_page = reader.page;
-            reader.settle(&vp);
+            if !reader.continuous || reader.arrive.is_some() {
+                reader.settle(&vp);
+            }
             let animating = reader.advance_animations(dt, &vp);
             if reader.continuous {
                 reader.settle(&vp);
@@ -1423,13 +1421,21 @@ impl Yomu {
             // Keep a bounded window of decoded pages around the current one, and stay under the
             // memory budget even with very large pages.
             let (keep, visible_continuous) = if reader.continuous {
-                let low = reader.off.1;
-                let high = low + vp.height;
-                let (first, last) = reader.continuous_visible_range(low, high, &vp);
-                (
-                    first.saturating_sub(1)..=(last + 2).min(pages_len.saturating_sub(1)),
-                    Some(first..=last),
-                )
+                if reader.arrive.is_some() {
+                    let target = reader.page.min(pages_len.saturating_sub(1));
+                    (
+                        target.saturating_sub(1)..=(target + 2).min(pages_len.saturating_sub(1)),
+                        Some(target..=target),
+                    )
+                } else {
+                    let low = reader.off.1;
+                    let high = low + vp.height;
+                    let (first, last) = reader.continuous_visible_range(low, high, &vp);
+                    (
+                        first.saturating_sub(1)..=(last + 2).min(pages_len.saturating_sub(1)),
+                        Some(first..=last),
+                    )
+                }
             } else if reader.is_double_page_active() {
                 let spread = reader.active_spread();
                 let min_p = spread
@@ -1460,7 +1466,7 @@ impl Yomu {
                 layout::tier_for(vp.width.max(vp.height) * vp.scale * reader.zoom)
             };
 
-            let sync_key = crate::ui::reader_state::ReaderSyncKey {
+            let sync_key = crate::app::reader_state::ReaderSyncKey {
                 page: reader.page,
                 keep_start: *keep.start(),
                 keep_end: *keep.end(),
@@ -1485,9 +1491,7 @@ impl Yomu {
                 let active_spread = is_double_active.then(|| reader.active_spread());
 
                 let drop_evicted_page =
-                    |outgoing: Option<&crate::ui::reader::Outgoing>,
-                     page: Page,
-                     window: &mut Window| {
+                    |outgoing: Option<&Outgoing>, page: Page, window: &mut Window| {
                         // A page that is still sliding out is freed when its slide ends instead.
                         let leaving = outgoing.is_some_and(|out| {
                             Arc::ptr_eq(&out.image, &page.image)
@@ -1619,11 +1623,139 @@ impl Yomu {
                     }
                 };
 
+                let vram_budget = pagecache::reader_vram_budget();
+                let cpu_budget = pagecache::system_memory_budget();
+                let mut retained_cpu: u64 = 0;
+                let mut retained_gpu: u64 = 0;
+                for page in reader.images.values() {
+                    let tex_size = page.image.size(0);
+                    retained_cpu = retained_cpu.saturating_add(page.bytes);
+                    retained_gpu =
+                        retained_gpu.saturating_add(pagecache::estimated_gpu_texture_bytes(
+                            tex_size.width.0.max(0) as u32,
+                            tex_size.height.0.max(0) as u32,
+                            page.bytes,
+                        ));
+                }
+
+                let estimate_page_bytes = |orig: Option<(u32, u32)>, tier: u32| -> (u64, u64) {
+                    let (w, h) = match orig {
+                        Some((w, h)) if w > 0 && h > 0 => (w, h),
+                        _ => {
+                            let th = tier.max(1);
+                            let tw = (th * 2 / 3).max(1);
+                            (tw, th)
+                        }
+                    };
+                    let scale = (tier as f32 / w as f32).min(tier as f32 / h as f32);
+                    let (tw, th) = if scale < 0.90 {
+                        (
+                            ((w as f32 * scale).round() as u32).max(1),
+                            ((h as f32 * scale).round() as u32).max(1),
+                        )
+                    } else {
+                        (w, h)
+                    };
+                    let cpu = u64::from(tw)
+                        .saturating_mul(u64::from(th))
+                        .saturating_mul(4);
+                    let gpu = pagecache::estimated_gpu_texture_bytes(tw, th, cpu);
+                    (cpu, gpu)
+                };
+
+                let mut try_push_wanted =
+                    |wanted_scratch: &mut Vec<(usize, u32)>,
+                     images: &std::collections::HashMap<usize, Page>,
+                     orig_sizes: &[Option<(u32, u32)>],
+                     ix: usize,
+                     tier: u32,
+                     is_visible: bool| {
+                        if ix >= pages_len {
+                            return;
+                        }
+                        if let Some(page) = images.get(&ix)
+                            && page.tier >= tier
+                        {
+                            wanted_scratch.push((ix, tier));
+                            return;
+                        }
+                        let (old_cpu, old_gpu) = match images.get(&ix) {
+                            Some(page) => {
+                                let tex_size = page.image.size(0);
+                                (
+                                    page.bytes,
+                                    pagecache::estimated_gpu_texture_bytes(
+                                        tex_size.width.0.max(0) as u32,
+                                        tex_size.height.0.max(0) as u32,
+                                        page.bytes,
+                                    ),
+                                )
+                            }
+                            None => (0, 0),
+                        };
+                        let orig = orig_sizes.get(ix).and_then(|v| *v);
+                        let (est_cpu, est_gpu) = estimate_page_bytes(orig, tier);
+                        let next_cpu = retained_cpu.saturating_sub(old_cpu).saturating_add(est_cpu);
+                        let next_gpu = retained_gpu.saturating_sub(old_gpu).saturating_add(est_gpu);
+                        if is_visible || (next_cpu <= cpu_budget && next_gpu <= vram_budget) {
+                            retained_cpu = next_cpu;
+                            retained_gpu = next_gpu;
+                            wanted_scratch.push((ix, tier));
+                        }
+                    };
+
                 if reader.continuous {
-                    for ix in keep {
-                        if ix < pages_len {
+                    if let Some(vis) = visible_continuous {
+                        let vis_start = (*vis.start()).min(pages_len);
+                        let vis_end = (*vis.end()).min(pages_len.saturating_sub(1));
+                        if vis_start <= vis_end && pages_len > 0 {
+                            for ix in vis_start..=vis_end {
+                                let tier = to_tier(ix);
+                                try_push_wanted(
+                                    &mut reader.wanted_scratch,
+                                    &reader.images,
+                                    &reader.orig_sizes,
+                                    ix,
+                                    tier,
+                                    ix == reader.page,
+                                );
+                            }
+                        }
+                        for ix in (vis_end + 1)..=(*keep.end()).min(pages_len.saturating_sub(1)) {
                             let tier = to_tier(ix);
-                            reader.wanted_scratch.push((ix, tier));
+                            try_push_wanted(
+                                &mut reader.wanted_scratch,
+                                &reader.images,
+                                &reader.orig_sizes,
+                                ix,
+                                tier,
+                                false,
+                            );
+                        }
+                        for ix in (*keep.start()..vis_start).rev() {
+                            let tier = to_tier(ix);
+                            try_push_wanted(
+                                &mut reader.wanted_scratch,
+                                &reader.images,
+                                &reader.orig_sizes,
+                                ix,
+                                tier,
+                                false,
+                            );
+                        }
+                    } else {
+                        for ix in keep {
+                            if ix < pages_len {
+                                let tier = to_tier(ix);
+                                try_push_wanted(
+                                    &mut reader.wanted_scratch,
+                                    &reader.images,
+                                    &reader.orig_sizes,
+                                    ix,
+                                    tier,
+                                    ix == reader.page,
+                                );
+                            }
                         }
                     }
                 } else if is_double_active {
@@ -1638,22 +1770,53 @@ impl Yomu {
                         [Some(current_s), next_s, prev_s, next2_s]
                     };
                     for s_idx in spread_order.into_iter().flatten() {
+                        let is_visible = s_idx == current_s;
                         if let Some(pages) = reader.pages_for_spread(s_idx) {
-                            reader
-                                .wanted_scratch
-                                .push((pages.primary, to_tier(pages.primary)));
+                            let p_tier = to_tier(pages.primary);
+                            try_push_wanted(
+                                &mut reader.wanted_scratch,
+                                &reader.images,
+                                &reader.orig_sizes,
+                                pages.primary,
+                                p_tier,
+                                is_visible,
+                            );
                             if let Some(sec) = pages.secondary {
-                                reader.wanted_scratch.push((sec, to_tier(sec)));
+                                let s_tier = to_tier(sec);
+                                try_push_wanted(
+                                    &mut reader.wanted_scratch,
+                                    &reader.images,
+                                    &reader.orig_sizes,
+                                    sec,
+                                    s_tier,
+                                    is_visible,
+                                );
                             }
                         }
                     }
                 } else if reader.rar_session.is_some() {
                     for ix in pagecache::prefetch_order_monotonic(reader.page, pages_len) {
-                        reader.wanted_scratch.push((ix, to_tier(ix)));
+                        let tier = to_tier(ix);
+                        try_push_wanted(
+                            &mut reader.wanted_scratch,
+                            &reader.images,
+                            &reader.orig_sizes,
+                            ix,
+                            tier,
+                            ix == reader.page,
+                        );
                     }
                 } else {
                     for ix in pagecache::prefetch_order(reader.page, pages_len) {
-                        reader.wanted_scratch.push((ix, to_tier(ix)));
+                        let tier = to_tier(ix);
+                        try_push_wanted(
+                            &mut reader.wanted_scratch,
+                            &reader.images,
+                            &reader.orig_sizes,
+                            ix,
+                            tier,
+                            ix == reader.page,
+                        );
                     }
                 }
             }
@@ -1721,6 +1884,7 @@ impl Yomu {
                 offset += chunk_len;
             }
         }
+        self.sync_reader_chrome(cx);
         animating
     }
 
@@ -1864,9 +2028,10 @@ impl Yomu {
             return;
         }
 
+        let mut page_dimensions_changed = false;
         match result {
             Ok((image, orig, bytes)) => {
-                if reader.continuous && ix < reader.page {
+                if reader.continuous && reader.arrive.is_none() && ix < reader.page {
                     let width = (reader.viewport.width * reader.zoom).max(1.0);
                     let (old_w, old_h) =
                         reader.orig_sizes.get(ix).and_then(|v| *v).unwrap_or((2, 3));
@@ -1879,10 +2044,14 @@ impl Yomu {
                 let classification_changed = reader.update_page_dimensions(ix, orig);
                 if let Some(pages) = reader.pages.as_ref()
                     && let Some(name) = pages.get(ix)
+                    && self
+                        .library
+                        .get(&book_id)
+                        .is_some_and(|book| book.page_dimensions.get(name.as_str()) != Some(&orig))
                     && let Some(book) = self.library.get_mut(&book_id)
-                    && book.page_dimensions.get(name.as_str()) != Some(&orig)
                 {
                     book.insert_page_dimension(name.clone(), orig);
+                    page_dimensions_changed = true;
                 }
                 if classification_changed {
                     reader.rebuild_spread_plan();
@@ -1915,6 +2084,9 @@ impl Yomu {
                 }
             }
         }
+        if page_dimensions_changed {
+            self.save_library_debounced(cx);
+        }
         cx.notify();
     }
 
@@ -1931,6 +2103,7 @@ impl Yomu {
             self.show_hud(layout.label(), cx);
         }
         self.save_library_debounced(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -1946,6 +2119,7 @@ impl Yomu {
             self.show_hud(dir.label(), cx);
         }
         self.save_library_debounced(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -1969,6 +2143,7 @@ impl Yomu {
             );
         }
         self.save_library_debounced(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 
@@ -2021,6 +2196,7 @@ impl Yomu {
         };
         self.show_hud(msg, cx);
         self.save_library_debounced(cx);
+        self.sync_reader_chrome(cx);
         cx.notify();
     }
 }
@@ -2692,6 +2868,388 @@ mod tests {
                 "non-visible lower-tier prefetch pages must be evicted on zoom-in"
             );
         });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_sync_reader_omits_excess_prefetch_pages_within_vram_budget(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("sync-vram-budget");
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let mut book = make_book("vram-book", "VRAM Budget", root.join("vram.cbz"), 10, 4);
+        book.opened = true;
+        for i in 0..10 {
+            book.insert_page_dimension(format!("p{i}.png"), (4096, 6144));
+        }
+
+        let _ = view.update(cx, |this, window, cx| {
+            this.library.add(book.clone());
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.pages = Some(Arc::new((0..10).map(|i| format!("p{i}.png")).collect()));
+            reader.total = 10;
+            reader.orig_sizes = vec![Some((4096, 6144)); 10];
+            reader.page = 4;
+            reader.fit = FitMode::Page;
+            reader.continuous = false;
+            reader.zoom = 8.0; // forces Tier 6144
+
+            // Seed all 10 pages at Tier 6144 with 1024x1536 texture dimensions (qualifies for
+            // mipmap 4/3 factor) and 96 MiB CPU bytes => 128 MiB estimated GPU bytes each.
+            // 10 * 128 MiB = 1280 MiB, which exceeds max reader_vram_budget() (768 MiB).
+            for ix in 0..10 {
+                let img = Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                    1024, 1536,
+                ))]));
+                reader.images.insert(
+                    ix,
+                    Page {
+                        image: img,
+                        orig: (4096, 6144),
+                        tier: 6144,
+                        bytes: 96 * 1024 * 1024,
+                    },
+                );
+            }
+            this.reader = Some(reader);
+            this.sync_reader(window, cx, 0.0);
+
+            let reader = this.reader.as_ref().unwrap();
+            assert!(
+                reader.images.contains_key(&4),
+                "active visible page 4 must be retained"
+            );
+            assert!(
+                reader.images.len() < 10,
+                "plan_eviction_with_keep must evict excess pages beyond reader_vram_budget()"
+            );
+
+            // Any evicted page must NOT be re-requested in wanted_scratch or reader.pending.
+            for ix in 0..10 {
+                if !reader.images.contains_key(&ix) {
+                    assert!(
+                        !reader.wanted_scratch.iter().any(|&(w_ix, _)| w_ix == ix),
+                        "evicted page {ix} must not be re-added to wanted_scratch"
+                    );
+                    assert!(
+                        !reader.pending.contains(&ix),
+                        "evicted page {ix} must not be re-dispatched into reader.pending"
+                    );
+                }
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_page_decoded_with_existing_dimensions_does_not_bump_mutation_seq(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("decoded-existing-dim");
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let mut book = make_book("dim-book-1", "Existing Dim", root.join("dim1.cbz"), 2, 0);
+        book.opened = true;
+        book.insert_page_dimension("p0.png".into(), (1200, 1800));
+
+        let _ = view.update(cx, |this, _window, cx| {
+            this.library.add(book.clone());
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.pages = Some(Arc::new(vec!["p0.png".into(), "p1.png".into()]));
+            reader.total = 2;
+            let cancel_token = Arc::new(AtomicBool::new(false));
+            reader.pending.insert(0);
+            reader.cancellations.insert(0, cancel_token.clone());
+            this.reader = Some(reader);
+
+            let seq_before = this.library.mutation_seq();
+            let save_seq_before = this.save_seq;
+            let save_pending_before = this.save_pending;
+            let img = Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                16, 24,
+            ))]));
+
+            this.page_decoded(
+                book.id.clone(),
+                0,
+                1024,
+                cancel_token,
+                Ok((img, (1200, 1800), 1024)),
+                cx,
+            );
+
+            assert_eq!(
+                this.library.mutation_seq(),
+                seq_before,
+                "page_decoded with already-stored dimensions must not bump mutation_seq"
+            );
+            assert_eq!(this.save_seq, save_seq_before);
+            assert_eq!(this.save_pending, save_pending_before);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_page_decoded_with_new_dimensions_inserts_and_schedules_save(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("decoded-new-dim");
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let mut book = make_book("dim-book-2", "New Dim", root.join("dim2.cbz"), 2, 0);
+        book.opened = true;
+
+        let _ = view.update(cx, |this, _window, cx| {
+            this.library.add(book.clone());
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.pages = Some(Arc::new(vec!["p0.png".into(), "p1.png".into()]));
+            reader.total = 2;
+            let cancel_token = Arc::new(AtomicBool::new(false));
+            reader.pending.insert(1);
+            reader.cancellations.insert(1, cancel_token.clone());
+            this.reader = Some(reader);
+
+            let seq_before = this.library.mutation_seq();
+            let save_seq_before = this.save_seq;
+            let img = Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                16, 24,
+            ))]));
+
+            this.page_decoded(
+                book.id.clone(),
+                1,
+                1024,
+                cancel_token,
+                Ok((img, (1400, 2100), 2048)),
+                cx,
+            );
+
+            assert!(
+                this.library.mutation_seq() > seq_before,
+                "page_decoded with new dimensions must bump mutation_seq"
+            );
+            assert_eq!(
+                this.library
+                    .get(&book.id)
+                    .unwrap()
+                    .page_dimensions
+                    .get("p1.png"),
+                Some(&(1400, 2100))
+            );
+            assert!(
+                this.save_seq > save_seq_before,
+                "page_decoded with new dimensions must increment save_seq via save_library_debounced"
+            );
+            assert!(
+                this.save_pending,
+                "page_decoded with new dimensions must set save_pending"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_003_continuous_arrive_requests_target_page_and_guards_scroll_shift(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("audit-003-continuous-arrive");
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let mut book = make_book(
+            "arrive-cont",
+            "Arrive Continuous",
+            root.join("arrive.cbz"),
+            20,
+            10,
+        );
+        book.opened = true;
+
+        let _ = view.update(cx, |this, window, cx| {
+            this.library.add(book.clone());
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.continuous = true;
+            reader.pages = Some(Arc::new((0..20).map(|i| format!("p{i:02}.png")).collect()));
+            reader.total = 20;
+            reader.page = 10;
+            reader.orig_sizes = vec![None; 20];
+            reader.arrive = Some(yomu::layout::Arrive::Start);
+            reader.rebuild_spread_plan();
+            this.reader = Some(reader);
+
+            this.sync_reader(window, cx, 0.0);
+
+            let reader = this.reader.as_ref().unwrap();
+            assert!(
+                reader.wanted_scratch.iter().any(|&(ix, _)| ix == 10),
+                "sync_reader with pending arrive must request target page 10, got {:?}",
+                reader.wanted_scratch
+            );
+            for ix in 0..=3 {
+                assert!(
+                    !reader.wanted_scratch.iter().any(|&(w_ix, _)| w_ix == ix),
+                    "sync_reader with pending arrive at page 10 must not request page {ix}"
+                );
+            }
+            assert_eq!(reader.arrive, Some(yomu::layout::Arrive::Start));
+            assert_eq!(reader.off.1, 0.0);
+
+            let cancel_token = Arc::new(AtomicBool::new(false));
+            let reader_mut = this.reader.as_mut().unwrap();
+            reader_mut.pending.insert(0);
+            reader_mut.cancellations.insert(0, cancel_token.clone());
+            let img = Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                16, 48,
+            ))]));
+
+            this.page_decoded(
+                book.id.clone(),
+                0,
+                1024,
+                cancel_token,
+                Ok((img, (1000, 3000), 1024)),
+                cx,
+            );
+
+            let reader = this.reader.as_ref().unwrap();
+            assert_eq!(
+                reader.off.1, 0.0,
+                "page_decoded while arrive is pending must not shift off.1"
+            );
+            assert_eq!(
+                reader.scroll_target.1, 0.0,
+                "page_decoded while arrive is pending must not shift scroll_target.1"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_002_continuous_zoomed_out_only_active_page_bypasses_vram_budget(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("audit-002-continuous-vram");
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+        let mut book = make_book(
+            "cont-vram",
+            "Continuous VRAM",
+            root.join("cont-vram.cbz"),
+            20,
+            0,
+        );
+        book.opened = true;
+        for i in 0..20 {
+            book.insert_page_dimension(format!("p{i:02}.png"), (1000, 100));
+        }
+
+        let _ = view.update(cx, |this, window, cx| {
+            this.library.add(book.clone());
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.continuous = true;
+            reader.zoom = 1.0;
+            reader.arrive = None;
+            reader.off = (0.0, 0.0);
+            reader.scroll_target = (0.0, 0.0);
+            reader.pages = Some(Arc::new((0..20).map(|i| format!("p{i:02}.png")).collect()));
+            reader.total = 20;
+            reader.orig_sizes = vec![Some((1000, 100)); 20];
+            reader.rebuild_spread_plan();
+
+            // Seed page 0 at the exact reader_vram_budget() so any additional uncached page in
+            // vis_start..=vis_end exceeds the budget unless it is the active reader.page.
+            let budget = yomu::pagecache::reader_vram_budget();
+            let seed_img = Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                1, 1,
+            ))]));
+            reader.images.insert(
+                0,
+                Page {
+                    image: seed_img,
+                    orig: (1000, 100),
+                    tier: 6144,
+                    bytes: budget,
+                },
+            );
+            this.reader = Some(reader);
+
+            this.sync_reader(window, cx, 0.0);
+
+            let reader = this.reader.as_ref().unwrap();
+            let (vis_start, vis_end) = reader.continuous_visible_range(
+                reader.off.1,
+                reader.off.1 + reader.viewport.height,
+                &reader.viewport,
+            );
+            assert!(
+                vis_end > 1,
+                "expected multiple visible pages in continuous mode, got {vis_start}..={vis_end}"
+            );
+            assert!(
+                reader.page > 0 && reader.page <= vis_end,
+                "expected active reader.page ({}) inside visible range {vis_start}..={vis_end}",
+                reader.page
+            );
+            assert!(
+                reader.wanted_scratch.iter().any(|&(ix, _)| ix == reader.page),
+                "active reader.page ({}) must bypass budget in wanted_scratch",
+                reader.page
+            );
+            for ix in vis_start..=vis_end {
+                if ix != 0 && ix != reader.page {
+                    assert!(
+                        !reader.wanted_scratch.iter().any(|&(w_ix, _)| w_ix == ix),
+                        "non-active visible page {ix} must be omitted from wanted_scratch when over budget"
+                    );
+                }
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn test_audit_005_cleanup_current_reader_offloads_rar_session_drop(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (root, dirs) = test_dirs("cleanup-rar-session");
+        let cbr_path = root.join("test.cbr");
+        std::fs::write(
+            &cbr_path,
+            yomu::archive::make_multi_page_cbr(&["page_001.jpg", "page_002.jpg"]),
+        )
+        .unwrap();
+
+        let session =
+            Arc::new(yomu::archive::RarSession::open(&cbr_path).expect("open rar session"));
+        let weak_session = Arc::downgrade(&session);
+
+        let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+        let book = make_book("cbr-book", "CBR Book", cbr_path.clone(), 2, 0);
+
+        let _ = view.update(cx, |this, _window, _cx| {
+            let mut reader = Reader::new(&book, this.library.settings());
+            reader.rar_session = Some(session);
+            this.reader = Some(reader);
+
+            this.cleanup_current_reader();
+            assert!(this.reader.is_none());
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while weak_session.strong_count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            weak_session.strong_count(),
+            0,
+            "offloaded rar-session-drop thread must drop RarSession cleanly"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

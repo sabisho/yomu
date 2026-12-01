@@ -5,8 +5,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -153,7 +153,7 @@ impl DataDirs {
     }
 
     /// Remove all sized and legacy cover files for a single book ID.
-    pub(crate) fn remove_book_covers(&self, id: &str) {
+    pub fn remove_book_covers(&self, id: &str) {
         if !is_safe_book_id(id) {
             return;
         }
@@ -218,6 +218,72 @@ impl DataDirs {
 
     pub fn try_cache_size_bytes(&self) -> Result<u64> {
         try_dir_size_recursive(&self.covers_dir)
+    }
+}
+
+/// Coordinates per-book cover filesystem mutations (writes, deletes, and directory clears)
+/// so concurrent background tasks cannot interleave or overwrite newer operations.
+///
+/// Lock ordering invariant (strictly acyclic):
+/// 1. `dir_rw` (`.read()` for per-book operations; `.write()` only for global `clear_covers()`).
+/// 2. `books` (outer map locked solely to `Arc::clone` / insert the per-book `Mutex<u64>`, then dropped).
+/// 3. Per-book `Mutex<u64>` (`latest_seq`, held across that book's filesystem mutation).
+///
+/// The UI thread never acquires any mutex or `RwLock` here; it only performs atomic `op_seq` /
+/// `global_clear_seq` updates. Independent book IDs run fully concurrently.
+#[derive(Debug, Default)]
+pub struct CoverCoordinator {
+    op_seq: AtomicU64,
+    global_clear_seq: AtomicU64,
+    dir_rw: RwLock<()>,
+    books: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
+}
+
+impl CoverCoordinator {
+    /// Allocate a monotonically increasing cover operation sequence number (wait-free).
+    pub fn next_seq(&self) -> u64 {
+        self.op_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Allocate a sequence number and advance the global clear barrier (wait-free).
+    /// Any per-book operation with `seq < global_clear_seq` will be skipped as stale.
+    pub fn record_global_clear(&self) -> u64 {
+        let seq = self.next_seq();
+        self.global_clear_seq.fetch_max(seq, Ordering::AcqRel);
+        seq
+    }
+
+    fn book_lock(&self, id: &str) -> Arc<Mutex<u64>> {
+        let mut map = self.books.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(id) {
+            Arc::clone(lock)
+        } else {
+            let lock = Arc::new(Mutex::new(0));
+            map.insert(id.to_string(), Arc::clone(&lock));
+            lock
+        }
+    }
+
+    /// Execute `op` while holding `id`'s per-book lock and a shared read lock on `covers_dir`,
+    /// unless `seq` has been superseded by a newer per-book operation or a global clear barrier.
+    pub fn run_book_op<R>(&self, id: &str, seq: u64, op: impl FnOnce() -> R) -> Option<R> {
+        let _dir_guard = self.dir_rw.read().unwrap_or_else(|e| e.into_inner());
+        let lock = self.book_lock(id);
+        let mut latest = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let clear_seq = self.global_clear_seq.load(Ordering::Acquire);
+        if seq < clear_seq || *latest > seq {
+            return None;
+        }
+        *latest = (*latest).max(seq);
+        Some(op())
+    }
+
+    /// Execute a global `covers_dir` wipe while holding an exclusive write lock on `dir_rw`,
+    /// waiting for any in-flight per-book operations to finish and preventing new ones from
+    /// interleaving with `remove_dir_all`.
+    pub fn run_global_clear<R>(&self, op: impl FnOnce() -> R) -> R {
+        let _dir_guard = self.dir_rw.write().unwrap_or_else(|e| e.into_inner());
+        op()
     }
 }
 
@@ -1836,6 +1902,41 @@ impl Library {
         dirs.remove_book_covers(id);
     }
 
+    /// Remove a batch of books from the in-memory library in $O(N + M)$ time without
+    /// touching the filesystem.
+    ///
+    /// Returns the number of books removed.
+    pub fn remove_batch(&mut self, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        if ids.len() == 1 {
+            let id = ids[0].as_str();
+            self.favorites.remove(id);
+            if let Some(idx) = self.index_by_id.remove(id) {
+                self.bump_mutation_seq();
+                self.books.remove(idx);
+                for (i, book) in self.books.iter().enumerate().skip(idx) {
+                    self.index_by_id.insert(book.id.clone(), i);
+                }
+                return 1;
+            }
+            return 0;
+        }
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let before = self.books.len();
+        self.books.retain(|b| !id_set.contains(b.id.as_str()));
+        let removed = before - self.books.len();
+        for id in &id_set {
+            self.favorites.remove(*id);
+        }
+        if removed > 0 {
+            self.rebuild_index();
+            self.bump_mutation_seq();
+        }
+        removed
+    }
+
     pub fn is_favorite(&self, id: &str) -> bool {
         self.favorites.contains(id)
     }
@@ -1862,6 +1963,185 @@ impl Library {
     }
 }
 
+/// A grouped set of books sharing a parent directory or an explicit series name.
+pub struct LibraryGroup<'a> {
+    pub key: String,
+    pub name: String,
+    pub first_seen: usize,
+    pub books: Vec<&'a Book>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum GroupKey<'a> {
+    Series(std::borrow::Cow<'a, str>),
+    Directory(&'a Path),
+}
+
+impl<'a> GroupKey<'a> {
+    fn from_book(book: &'a Book) -> (Self, Option<&'a str>) {
+        let manual_series = book
+            .series
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        let key = if let Some(series) = manual_series {
+            if series.chars().any(char::is_uppercase) {
+                Self::Series(std::borrow::Cow::Owned(series.to_lowercase()))
+            } else {
+                Self::Series(std::borrow::Cow::Borrowed(series))
+            }
+        } else {
+            Self::Directory(book.path.parent().unwrap_or_else(|| Path::new(".")))
+        };
+        (key, manual_series)
+    }
+}
+
+/// Partitions a slice of books into series or directory-based folders.
+pub fn directory_groups<'a>(books: impl IntoIterator<Item = &'a Book>) -> Vec<LibraryGroup<'a>> {
+    let mut buckets: std::collections::BTreeMap<
+        GroupKey<'a>,
+        (String, String, usize, Vec<&'a Book>),
+    > = std::collections::BTreeMap::new();
+    for (index, book) in books.into_iter().enumerate() {
+        let (group_key, manual_series) = GroupKey::from_book(book);
+
+        if let Some((_, _, _, members)) = buckets.get_mut(&group_key) {
+            members.push(book);
+        } else {
+            let (key_str, name) = match &group_key {
+                GroupKey::Series(series) => (
+                    format!("series:{series}"),
+                    manual_series
+                        .map(str::to_string)
+                        .unwrap_or_else(|| series.clone().into_owned()),
+                ),
+                GroupKey::Directory(parent) => {
+                    let key = format!("directory:{}", parent.display());
+                    let name = parent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| parent.display().to_string());
+                    (key, name)
+                }
+            };
+            buckets.insert(group_key, (key_str, name, index, vec![book]));
+        }
+    }
+
+    let mut groups: Vec<_> = buckets
+        .into_values()
+        .filter_map(|(key, name, first_seen, members)| {
+            if members.len() < 2 && !key.starts_with("series:") {
+                return None;
+            }
+            Some(LibraryGroup {
+                key,
+                name,
+                first_seen,
+                books: members,
+            })
+        })
+        .collect();
+    groups.sort_by_key(|group| group.first_seen);
+    groups
+}
+
+/// Checks group membership without constructing the full set of groups.
+pub fn book_belongs_to_group(book: &Book, key: &str) -> bool {
+    match GroupKey::from_book(book).0 {
+        GroupKey::Series(series) => key
+            .strip_prefix("series:")
+            .is_some_and(|group_series| series.as_ref() == group_series),
+        GroupKey::Directory(parent) => key
+            .strip_prefix("directory:")
+            .is_some_and(|group_path| parent == Path::new(group_path)),
+    }
+}
+
+/// Returns whether `candidate` belongs to the same series or directory group as `reference`.
+pub fn book_matches_book_group(candidate: &Book, reference: &Book) -> bool {
+    GroupKey::from_book(candidate).0 == GroupKey::from_book(reference).0
+}
+
+/// Sorts library folder groups according to the selected mode and direction.
+pub fn sort_groups<'a>(groups: &mut [LibraryGroup<'a>], by: SortBy, dir: SortDirection) {
+    match by {
+        SortBy::Default => {
+            groups.sort_by_key(|group| group.first_seen);
+            if dir == SortDirection::Descending {
+                groups.reverse();
+            }
+        }
+        SortBy::Title => {
+            groups.sort_by(|a, b| {
+                let ord = natural_cmp(&a.name, &b.name);
+                if dir == SortDirection::Descending {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+                .then_with(|| a.first_seen.cmp(&b.first_seen))
+            });
+        }
+        SortBy::DateAdded => {
+            groups.sort_by(|a, b| {
+                let max_a = a.books.iter().map(|bk| bk.added_at).max().unwrap_or(0);
+                let max_b = b.books.iter().map(|bk| bk.added_at).max().unwrap_or(0);
+                let ord = if dir == SortDirection::Descending {
+                    max_b.cmp(&max_a)
+                } else {
+                    max_a.cmp(&max_b)
+                };
+                ord.then_with(|| natural_cmp(&a.name, &b.name))
+                    .then_with(|| a.first_seen.cmp(&b.first_seen))
+            });
+        }
+        SortBy::LastRead => {
+            groups.sort_by(|a, b| {
+                let max_a = a.books.iter().filter_map(|bk| bk.last_read).max();
+                let max_b = b.books.iter().filter_map(|bk| bk.last_read).max();
+                let ord = match (max_a, max_b) {
+                    (Some(ta), Some(tb)) => {
+                        if dir == SortDirection::Descending {
+                            tb.cmp(&ta)
+                        } else {
+                            ta.cmp(&tb)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                ord.then_with(|| natural_cmp(&a.name, &b.name))
+                    .then_with(|| a.first_seen.cmp(&b.first_seen))
+            });
+        }
+        SortBy::Progress => {
+            groups.sort_by(|a, b| {
+                let pa = if a.books.is_empty() {
+                    0.0
+                } else {
+                    a.books.iter().map(|bk| bk.progress()).sum::<f32>() / a.books.len() as f32
+                };
+                let pb = if b.books.is_empty() {
+                    0.0
+                } else {
+                    b.books.iter().map(|bk| bk.progress()).sum::<f32>() / b.books.len() as f32
+                };
+                let ord = if dir == SortDirection::Descending {
+                    pb.total_cmp(&pa)
+                } else {
+                    pa.total_cmp(&pb)
+                };
+                ord.then_with(|| natural_cmp(&a.name, &b.name))
+                    .then_with(|| a.first_seen.cmp(&b.first_seen))
+            });
+        }
+    }
+}
+
 /// Lightweight book descriptor for background cover thumbnail generation.
 #[derive(Debug, Clone)]
 pub struct CoverJob {
@@ -1882,6 +2162,18 @@ pub fn ensure_covers_for_jobs_cancellable(
     size: ThumbnailSize,
     cancel: Option<&AtomicBool>,
 ) -> usize {
+    ensure_covers_for_jobs_cancellable_coordinated(jobs, dirs, size, cancel, None)
+}
+
+/// Rebuild/ensure cover thumbnails exist for the requested size, synchronized against
+/// concurrent per-book removals and global clears via an optional [`CoverCoordinator`].
+pub fn ensure_covers_for_jobs_cancellable_coordinated(
+    jobs: &[CoverJob],
+    dirs: &DataDirs,
+    size: ThumbnailSize,
+    cancel: Option<&AtomicBool>,
+    cover_sync: Option<(&CoverCoordinator, u64)>,
+) -> usize {
     let target_dir = dirs.cover_dir(size);
     let _ = fs::create_dir_all(target_dir);
     let (max_w, max_h) = size.pixel_dimensions();
@@ -1900,11 +2192,31 @@ pub fn ensure_covers_for_jobs_cancellable(
         }
         if let Ok(pages) = archive::list_pages(&job.path, job.kind) {
             for name in pages.iter().take(3) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 if let Ok(bytes) = archive::read_page(&job.path, job.kind, name)
                     && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
-                    && Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg).is_ok()
                 {
-                    built += 1;
+                    let wrote = match cover_sync {
+                        Some((coord, seq)) => coord
+                            .run_book_op(&job.id, seq, || {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                    || cover_path.exists()
+                                {
+                                    return false;
+                                }
+                                let _ = fs::create_dir_all(target_dir);
+                                Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg)
+                                    .is_ok()
+                            })
+                            .unwrap_or(false),
+                        None => Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg)
+                            .is_ok(),
+                    };
+                    if wrote {
+                        built += 1;
+                    }
                     break;
                 }
             }
@@ -2009,6 +2321,20 @@ pub fn import_paths_with_progress_cancellable<F>(
     dirs: &DataDirs,
     existing: &HashSet<String>,
     cancel: Option<&Arc<AtomicBool>>,
+    on_book: F,
+) -> ImportReport
+where
+    F: FnMut(&Book),
+{
+    import_paths_with_progress_cancellable_coordinated(paths, dirs, existing, cancel, None, on_book)
+}
+
+pub fn import_paths_with_progress_cancellable_coordinated<F>(
+    paths: &[PathBuf],
+    dirs: &DataDirs,
+    existing: &HashSet<String>,
+    cancel: Option<&Arc<AtomicBool>>,
+    cover_sync: Option<(&CoverCoordinator, u64)>,
     mut on_book: F,
 ) -> ImportReport
 where
@@ -2064,10 +2390,10 @@ where
             if is_cancelled(cancel) {
                 break;
             }
-            match build_book(&path, kind, group, dirs, cancel) {
+            match build_book_coordinated(&path, kind, group, dirs, cancel, cover_sync) {
                 Ok(book) => {
                     if is_cancelled(cancel) {
-                        dirs.remove_book_covers(&book.id);
+                        remove_covers_with_sync(dirs, &book.id, cover_sync);
                         break;
                     }
                     on_book(&book);
@@ -2109,7 +2435,14 @@ where
                     let Some((path, kind, group)) = work_ref.get(idx) else {
                         break;
                     };
-                    let res = build_book(path, *kind, group.clone(), dirs, cancel);
+                    let res = build_book_coordinated(
+                        path,
+                        *kind,
+                        group.clone(),
+                        dirs,
+                        cancel,
+                        cover_sync,
+                    );
                     let label = display_name(path);
                     if tx.send((idx, label, res)).is_err() {
                         break;
@@ -2123,7 +2456,7 @@ where
             match res {
                 Ok(book) => {
                     if is_cancelled(cancel) {
-                        dirs.remove_book_covers(&book.id);
+                        remove_covers_with_sync(dirs, &book.id, cover_sync);
                         continue;
                     }
                     on_book(&book);
@@ -2342,12 +2675,64 @@ fn collect_inner(
     }
 }
 
+fn remove_covers_with_sync(
+    dirs: &DataDirs,
+    id: &str,
+    cover_sync: Option<(&CoverCoordinator, u64)>,
+) {
+    match cover_sync {
+        Some((coord, seq)) => {
+            coord.run_book_op(id, seq, || dirs.remove_book_covers(id));
+        }
+        None => dirs.remove_book_covers(id),
+    }
+}
+
+fn write_book_covers_from_jpeg(dirs: &DataDirs, id: &str, jpeg: &[u8]) -> bool {
+    let _ = fs::create_dir_all(&dirs.covers_dir);
+    let _ = fs::create_dir_all(&dirs.small_dir);
+    let _ = fs::create_dir_all(&dirs.medium_dir);
+    let _ = fs::create_dir_all(&dirs.large_dir);
+
+    let medium_path = dirs
+        .cover_dir(ThumbnailSize::Medium)
+        .join(format!("{id}.jpg"));
+    if Library::write_cache_bytes_atomically(&medium_path, "cover", jpeg).is_err() {
+        return false;
+    }
+    let small_path = dirs
+        .cover_dir(ThumbnailSize::Small)
+        .join(format!("{id}.jpg"));
+    if fs::hard_link(&medium_path, &small_path).is_err() {
+        let _ = Library::write_cache_bytes_atomically(&small_path, "cover", jpeg);
+    }
+    let large_path = dirs
+        .cover_dir(ThumbnailSize::Large)
+        .join(format!("{id}.jpg"));
+    if fs::hard_link(&medium_path, &large_path).is_err() {
+        let _ = Library::write_cache_bytes_atomically(&large_path, "cover", jpeg);
+    }
+    true
+}
+
+#[cfg(test)]
 fn build_book(
     path: &Path,
     kind: SourceKind,
     group: Option<String>,
     dirs: &DataDirs,
     cancel: Option<&AtomicBool>,
+) -> Result<Book> {
+    build_book_coordinated(path, kind, group, dirs, cancel, None)
+}
+
+fn build_book_coordinated(
+    path: &Path,
+    kind: SourceKind,
+    group: Option<String>,
+    dirs: &DataDirs,
+    cancel: Option<&AtomicBool>,
+    cover_sync: Option<(&CoverCoordinator, u64)>,
 ) -> Result<Book> {
     if is_cancelled(cancel) {
         bail!("import cancelled");
@@ -2363,6 +2748,7 @@ fn build_book(
 
     // The first page is usually the cover, but fall back to the next few if it will not decode.
     let mut cover_written = false;
+    let mut superseded = false;
     for name in pages.iter().take(3) {
         if is_cancelled(cancel) {
             bail!("import cancelled");
@@ -2379,33 +2765,47 @@ fn build_book(
             if is_cancelled(cancel) {
                 bail!("import cancelled");
             }
-            let medium_path = dirs
-                .cover_dir(ThumbnailSize::Medium)
-                .join(format!("{id}.jpg"));
-            if Library::write_cache_bytes_atomically(&medium_path, "cover", &jpeg).is_err() {
-                continue;
+            match cover_sync {
+                Some((coord, seq)) => {
+                    match coord.run_book_op(&id, seq, || {
+                        if is_cancelled(cancel) {
+                            return false;
+                        }
+                        write_book_covers_from_jpeg(dirs, &id, &jpeg)
+                    }) {
+                        Some(true) => {
+                            cover_written = true;
+                            break;
+                        }
+                        Some(false) => {
+                            if is_cancelled(cancel) {
+                                bail!("import cancelled");
+                            }
+                            continue;
+                        }
+                        None => {
+                            superseded = true;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    if write_book_covers_from_jpeg(dirs, &id, &jpeg) {
+                        cover_written = true;
+                        break;
+                    }
+                }
             }
-            let small_path = dirs
-                .cover_dir(ThumbnailSize::Small)
-                .join(format!("{id}.jpg"));
-            if fs::hard_link(&medium_path, &small_path).is_err() {
-                let _ = Library::write_cache_bytes_atomically(&small_path, "cover", &jpeg);
-            }
-            let large_path = dirs
-                .cover_dir(ThumbnailSize::Large)
-                .join(format!("{id}.jpg"));
-            if fs::hard_link(&medium_path, &large_path).is_err() {
-                let _ = Library::write_cache_bytes_atomically(&large_path, "cover", &jpeg);
-            }
-            cover_written = true;
-            break;
         }
     }
     if is_cancelled(cancel) {
         if cover_written {
-            dirs.remove_book_covers(&id);
+            remove_covers_with_sync(dirs, &id, cover_sync);
         }
         bail!("import cancelled");
+    }
+    if superseded {
+        bail!("cover import superseded by newer operation");
     }
     if !cover_written {
         bail!("could not decode a cover image");
@@ -4519,5 +4919,486 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_batch_single_multi_favorites_and_large_batch() {
+        let mut lib = Library::default();
+        for i in 0..5 {
+            let mut b = sample_book();
+            b.id = format!("b{i}");
+            b.title = format!("Book {i}");
+            b.path = PathBuf::from(format!("/tmp/b{i}.cbz"));
+            assert!(lib.add(b));
+        }
+        lib.toggle_favorite("b1");
+        lib.toggle_favorite("b2");
+        lib.toggle_favorite("b4");
+
+        // Empty batch is a no-op and does not bump mutation_seq.
+        let seq_before_empty = lib.mutation_seq();
+        assert_eq!(lib.remove_batch(&[]), 0);
+        assert_eq!(lib.mutation_seq(), seq_before_empty);
+
+        // Single-ID fast path removes book, cleans favorite, updates indices, bumps seq once.
+        let seq_before_single = lib.mutation_seq();
+        assert_eq!(lib.remove_batch(&["b1".to_string()]), 1);
+        assert_eq!(lib.mutation_seq(), seq_before_single + 1);
+        assert!(lib.get("b1").is_none());
+        assert!(!lib.is_favorite("b1"));
+        assert_eq!(lib.books().len(), 4);
+        for b in lib.books() {
+            assert_eq!(lib.get(&b.id).map(|found| &found.id), Some(&b.id));
+        }
+
+        // Non-existent ID returns 0 without bumping mutation_seq.
+        let seq_before_missing = lib.mutation_seq();
+        assert_eq!(lib.remove_batch(&["missing".to_string()]), 0);
+        assert_eq!(lib.mutation_seq(), seq_before_missing);
+
+        // Multi-book removal handles duplicates, unknown IDs, favorites, and index rebuild.
+        let seq_before_multi = lib.mutation_seq();
+        let removed = lib.remove_batch(&[
+            "b0".to_string(),
+            "b2".to_string(),
+            "b2".to_string(),
+            "unknown".to_string(),
+        ]);
+        assert_eq!(removed, 2);
+        assert_eq!(lib.mutation_seq(), seq_before_multi + 1);
+        assert!(lib.get("b0").is_none());
+        assert!(lib.get("b2").is_none());
+        assert!(!lib.is_favorite("b2"));
+        assert!(lib.is_favorite("b4"));
+        assert_eq!(lib.books().len(), 2);
+        for (idx, b) in lib.books().iter().enumerate() {
+            assert_eq!(lib.index_by_id.get(&b.id).copied(), Some(idx));
+            assert_eq!(lib.get(&b.id).map(|found| &found.id), Some(&b.id));
+        }
+
+        // Large batch: remove 1,000 books from 2,000 books.
+        let mut large = Library::default();
+        for i in 0..2000 {
+            let mut b = sample_book();
+            b.id = format!("bulk-{i:04}");
+            b.title = format!("Bulk {i}");
+            b.path = PathBuf::from(format!("/tmp/bulk-{i:04}.cbz"));
+            assert!(large.add(b));
+            if i % 2 == 0 {
+                large.toggle_favorite(&format!("bulk-{i:04}"));
+            }
+        }
+        let to_remove: Vec<String> = (0..1000).map(|i| format!("bulk-{:04}", i * 2)).collect();
+        let seq_before_large = large.mutation_seq();
+        assert_eq!(large.remove_batch(&to_remove), 1000);
+        assert_eq!(large.mutation_seq(), seq_before_large + 1);
+        assert_eq!(large.books().len(), 1000);
+        for i in 0..2000 {
+            let id = format!("bulk-{i:04}");
+            if i % 2 == 0 {
+                assert!(large.get(&id).is_none());
+                assert!(!large.is_favorite(&id));
+            } else {
+                assert_eq!(large.get(&id).map(|b| b.id.as_str()), Some(id.as_str()));
+            }
+        }
+        for (idx, b) in large.books().iter().enumerate() {
+            assert_eq!(large.index_by_id.get(&b.id).copied(), Some(idx));
+        }
+    }
+
+    #[test]
+    fn book_matches_book_group_matches_unicode_case_and_directory_fallback() {
+        let mut a = sample_book();
+        a.id = "u1".into();
+        a.path = PathBuf::from("/tmp/a/vol1.cbz");
+        a.series = Some("Über Manga".into());
+
+        let mut b = sample_book();
+        b.id = "u2".into();
+        b.path = PathBuf::from("/tmp/b/vol2.cbz");
+        b.series = Some("über manga".into());
+
+        let mut c = sample_book();
+        c.id = "d1".into();
+        c.path = PathBuf::from("/tmp/shared/ch1.cbz");
+        c.series = None;
+
+        let mut d = sample_book();
+        d.id = "d2".into();
+        d.path = PathBuf::from("/tmp/shared/ch2.cbz");
+        d.series = None;
+
+        assert!(book_matches_book_group(&a, &b));
+        assert!(!book_matches_book_group(&a, &c));
+        assert!(book_matches_book_group(&c, &d));
+
+        let groups = directory_groups([&a, &b, &c, &d]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].books.len(), 2);
+        assert_eq!(groups[1].books.len(), 2);
+        assert!(book_belongs_to_group(&a, &groups[0].key));
+        assert!(book_belongs_to_group(&b, &groups[0].key));
+    }
+
+    fn make_cover_test_folder(root: &Path, name: &str) -> (PathBuf, String) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 40, 60, 255]));
+        img.save(dir.join("001.png")).unwrap();
+        let id = book_id(&dir);
+        (dir, id)
+    }
+
+    fn assert_all_cover_sizes(dirs: &DataDirs, id: &str, expected: bool) {
+        for size in ThumbnailSize::ALL {
+            assert_eq!(
+                dirs.cover_for_size(id, size).exists(),
+                expected,
+                "cover size {size:?} for {id} expected exists={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn cover_coordinator_older_delete_then_newer_import_preserves_all_sizes() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_del_imp_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga1");
+        let coord = CoverCoordinator::default();
+
+        // 1) Seed old covers, then allocate delete_seq=1 and import_seq=2.
+        let _ = build_book(&comic, SourceKind::Folder, None, &dirs, None).unwrap();
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let delete_seq = coord.next_seq();
+        let import_seq = coord.next_seq();
+
+        // Deletion runs first, then import runs: all 3 sizes must exist.
+        coord.run_book_op(&id, delete_seq, || dirs.remove_book_covers(&id));
+        assert_all_cover_sizes(&dirs, &id, false);
+        let report = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, import_seq)),
+            |_| {},
+        );
+        assert_eq!(report.added.len(), 1);
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_newer_import_wins_when_locking_before_older_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_rev_del_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga_rev");
+        let coord = Arc::new(CoverCoordinator::default());
+
+        let delete_seq = coord.next_seq();
+        let import_seq = coord.next_seq();
+
+        // Import (seq=2) runs first, then stale deletion (seq=1) runs: all 3 sizes must survive.
+        let report = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, import_seq)),
+            |_| {},
+        );
+        assert_eq!(report.added.len(), 1);
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let ran = coord.run_book_op(&id, delete_seq, || dirs.remove_book_covers(&id));
+        assert!(ran.is_none(), "stale delete_seq must be skipped");
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_older_import_followed_by_newer_delete_removes_all_sizes() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_imp_del_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga2");
+        let coord = CoverCoordinator::default();
+
+        let import_seq = coord.next_seq();
+        let delete_seq = coord.next_seq();
+
+        // Reversed execution: newer deletion runs first, then stale import must be skipped.
+        coord.run_book_op(&id, delete_seq, || dirs.remove_book_covers(&id));
+        let report = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, import_seq)),
+            |_| {},
+        );
+        assert!(
+            report.added.is_empty(),
+            "superseded import must not report added book or write orphan covers"
+        );
+        assert_all_cover_sizes(&dirs, &id, false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_deletion_during_multi_size_generation_never_leaves_split_covers() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_mid_write_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = Arc::new(DataDirs::at(root.join("data")).unwrap());
+        let (comic, id) = make_cover_test_folder(&root, "manga_mid");
+        let coord = Arc::new(CoverCoordinator::default());
+
+        let import_seq = coord.next_seq();
+        let delete_seq = coord.next_seq();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let coord_imp = Arc::clone(&coord);
+        let dirs_imp = Arc::clone(&dirs);
+        let id_imp = id.clone();
+        let barrier_imp = Arc::clone(&barrier);
+
+        let jpeg = imaging::make_cover_jpeg(
+            &fs::read(comic.join("001.png")).unwrap(),
+            imaging::COVER_MAX_W,
+            imaging::COVER_MAX_H,
+        )
+        .unwrap();
+
+        let t_imp = std::thread::spawn(move || {
+            coord_imp.run_book_op(&id_imp, import_seq, || {
+                barrier_imp.wait();
+                write_book_covers_from_jpeg(&dirs_imp, &id_imp, &jpeg)
+            })
+        });
+
+        // Wait until import holds the per-book lock, then run newer deletion.
+        barrier.wait();
+        let coord_del = Arc::clone(&coord);
+        let dirs_del = Arc::clone(&dirs);
+        let id_del = id.clone();
+        let t_del = std::thread::spawn(move || {
+            coord_del.run_book_op(&id_del, delete_seq, || dirs_del.remove_book_covers(&id_del))
+        });
+
+        assert_eq!(t_imp.join().unwrap(), Some(true));
+        assert!(t_del.join().unwrap().is_some());
+        // Deletion ran strictly after all 3 sizes were written, leaving zero orphan covers.
+        assert_all_cover_sizes(&dirs, &id, false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_overlapping_imports_never_downgrade_epoch() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_two_imp_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga_two");
+        let coord = CoverCoordinator::default();
+
+        let imp1 = coord.next_seq();
+        let del = coord.next_seq();
+        let imp2 = coord.next_seq();
+
+        // Newer import (3) runs first, then stale import (1) runs (must be skipped, not downgrade 3->1),
+        // then stale deletion (2) runs (must still see 3 > 2 and skip).
+        let r2 = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, imp2)),
+            |_| {},
+        );
+        assert_eq!(r2.added.len(), 1);
+
+        let r1 = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, imp1)),
+            |_| {},
+        );
+        assert!(r1.added.is_empty());
+
+        let del_ran = coord.run_book_op(&id, del, || dirs.remove_book_covers(&id));
+        assert!(del_ran.is_none());
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_different_books_execute_concurrently() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_parallel_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = Arc::new(DataDirs::at(root.join("data")).unwrap());
+        let (_comic_a, id_a) = make_cover_test_folder(&root, "book_a");
+        let (comic_b, id_b) = make_cover_test_folder(&root, "book_b");
+        let coord = Arc::new(CoverCoordinator::default());
+
+        let seq_a = coord.next_seq();
+        let seq_b = coord.next_seq();
+        let entered_a = Arc::new(std::sync::Barrier::new(2));
+        let release_a = Arc::new(std::sync::Barrier::new(2));
+
+        let coord_a = Arc::clone(&coord);
+        let entered_a_bg = Arc::clone(&entered_a);
+        let release_a_bg = Arc::clone(&release_a);
+        let t_a = std::thread::spawn(move || {
+            coord_a.run_book_op(&id_a, seq_a, || {
+                entered_a_bg.wait();
+                release_a_bg.wait();
+            });
+        });
+
+        // Book A is now holding its per-book lock. Book B must finish without waiting for A.
+        entered_a.wait();
+        let report_b = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic_b),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, seq_b)),
+            |_| {},
+        );
+        assert_eq!(report_b.added.len(), 1);
+        assert_all_cover_sizes(&dirs, &id_b, true);
+
+        release_a.wait();
+        t_a.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_cancelled_import_cleans_up_without_deleting_newer_import() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_cancel_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga_cancel");
+        let coord = CoverCoordinator::default();
+
+        let seq1 = coord.next_seq();
+        let cancel1 = Arc::new(AtomicBool::new(true));
+        let r1 = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            Some(&cancel1),
+            Some((&coord, seq1)),
+            |_| {},
+        );
+        assert!(r1.added.is_empty());
+        assert_all_cover_sizes(&dirs, &id, false);
+
+        // If a newer import (seq2) succeeds and then stale cleanup for seq1 runs, seq2 survives.
+        let seq2 = coord.next_seq();
+        let r2 = import_paths_with_progress_cancellable_coordinated(
+            std::slice::from_ref(&comic),
+            &dirs,
+            &HashSet::new(),
+            None,
+            Some((&coord, seq2)),
+            |_| {},
+        );
+        assert_eq!(r2.added.len(), 1);
+        remove_covers_with_sync(&dirs, &id, Some((&coord, seq1)));
+        assert_all_cover_sizes(&dirs, &id, true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_coordinator_repeated_import_removal_cycles_stay_consistent() {
+        let root = std::env::temp_dir().join(format!(
+            "yomu_coord_cycles_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dirs = DataDirs::at(root.join("data")).unwrap();
+        let (comic, id) = make_cover_test_folder(&root, "manga_cycle");
+        let coord = CoverCoordinator::default();
+
+        for cycle in 0..5 {
+            let imp_seq = coord.next_seq();
+            let report = import_paths_with_progress_cancellable_coordinated(
+                std::slice::from_ref(&comic),
+                &dirs,
+                &HashSet::new(),
+                None,
+                Some((&coord, imp_seq)),
+                |_| {},
+            );
+            assert_eq!(report.added.len(), 1, "cycle {cycle}");
+            assert_all_cover_sizes(&dirs, &id, true);
+
+            let del_seq = coord.next_seq();
+            let imp2_seq = coord.next_seq();
+            // Simulate re-import finishing before deletion runs: covers must stay intact.
+            let report2 = import_paths_with_progress_cancellable_coordinated(
+                std::slice::from_ref(&comic),
+                &dirs,
+                &HashSet::new(),
+                None,
+                Some((&coord, imp2_seq)),
+                |_| {},
+            );
+            assert_eq!(report2.added.len(), 1, "cycle {cycle} reimport");
+            assert!(
+                coord
+                    .run_book_op(&id, del_seq, || dirs.remove_book_covers(&id))
+                    .is_none()
+            );
+            assert_all_cover_sizes(&dirs, &id, true);
+
+            // Final removal for this cycle cleans all 3 sizes.
+            let final_del = coord.next_seq();
+            coord.run_book_op(&id, final_del, || dirs.remove_book_covers(&id));
+            assert_all_cover_sizes(&dirs, &id, false);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

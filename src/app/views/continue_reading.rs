@@ -7,8 +7,7 @@ use gpui_kit::{AnyElement, Context, Window, px};
 
 use crate::app::state::{CachedContinueRecent, ContinueReadingViewCache, Yomu};
 use crate::ui;
-use crate::ui::library_view::{LibraryGroup, directory_groups};
-use yomu::library::Book;
+use yomu::library::{Book, LibraryGroup, directory_groups};
 
 impl Yomu {
     pub(crate) fn render_continue_reading_view(

@@ -12,20 +12,27 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Theme as KitTheme, ThemeConfig, VirtualListScrollHandle};
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, Point, RenderImage, ScrollHandle,
-    SharedString, Window, px,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, ParentElement, Point, RenderImage,
+    ScrollEvent, ScrollHandle, SharedString, Styled, TouchPhase, Window, px,
 };
 use yomu::{
-    library::{Book, CornerRounding, DataDirs, Library, SortBy, SortDirection, sort_book_indices},
+    library::{
+        Book, CornerRounding, DataDirs, Library, SortBy, SortDirection, ThumbnailSize,
+        sort_book_indices,
+    },
+    motion,
     selection::Selection,
 };
 
+use crate::SettingsModal;
 use crate::ui;
 use crate::ui::overlays::{Overlay, SettingsTab};
 use crate::ui::reader::Reader;
@@ -170,6 +177,7 @@ pub struct Yomu {
     pub(crate) imported_count: usize,
     pub(crate) import_cancel: Option<Arc<AtomicBool>>,
     pub(crate) cover_gen_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) cover_coordinator: Arc<yomu::library::CoverCoordinator>,
     pub(crate) missing_book_ids: HashSet<String>,
     pub(crate) system_dark: bool,
     /// When the previous animated frame was drawn; `None` while nothing is animating.
@@ -224,6 +232,7 @@ pub struct Yomu {
     pub(crate) save_pending_since: Option<Instant>,
     pub(crate) last_saved_library_mutation_seq: Arc<AtomicU64>,
     pub(crate) library_saved_once: Arc<AtomicBool>,
+    pub(crate) library_load_failed: bool,
     pub(crate) progress: yomu::progress::ProgressStore,
     pub(crate) progress_seq: u64,
     pub(crate) last_saved_progress_seq: Arc<AtomicU64>,
@@ -258,6 +267,8 @@ pub struct Yomu {
     pub(crate) sidebar_collections_cache: RefCell<Option<SidebarCollectionsCache>>,
     #[cfg(test)]
     pub(crate) last_context_menu_book: Option<String>,
+    pub(crate) reader_header_view: gpui_kit::Entity<crate::app::views::reader::ReaderHeaderView>,
+    pub(crate) reader_turners_view: gpui_kit::Entity<crate::app::views::reader::ReaderTurnersView>,
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
 }
 
@@ -270,9 +281,9 @@ impl Yomu {
     pub fn with_dirs(dirs: DataDirs, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _ = yomu::pagecache::system_memory_budget();
         let dirs = Arc::new(dirs);
-        let (mut library, lib_toast) = match Library::load_metadata(&dirs) {
-            Ok(library) => (library, None),
-            Err(err) => (Library::default(), Some(format!("{err:#}"))),
+        let (mut library, lib_toast, library_load_failed) = match Library::load_metadata(&dirs) {
+            Ok(library) => (library, None, false),
+            Err(err) => (Library::default(), Some(format!("{err:#}")), true),
         };
         let (progress, prog_toast) = match yomu::progress::ProgressStore::load_with_outcome(&dirs) {
             yomu::progress::ProgressLoadOutcome::Loaded(store) => {
@@ -425,6 +436,7 @@ impl Yomu {
             imported_count: 0,
             import_cancel: None,
             cover_gen_cancel: None,
+            cover_coordinator: Arc::new(yomu::library::CoverCoordinator::default()),
             missing_book_ids: HashSet::new(),
             system_dark,
             last_frame: None,
@@ -467,6 +479,7 @@ impl Yomu {
             save_pending_since: None,
             last_saved_library_mutation_seq: Arc::new(AtomicU64::new(initial_mutation_seq)),
             library_saved_once: Arc::new(AtomicBool::new(library_saved_once)),
+            library_load_failed,
             progress,
             progress_seq: 0,
             last_saved_progress_seq: Arc::new(AtomicU64::new(0)),
@@ -502,6 +515,14 @@ impl Yomu {
             sidebar_collections_cache: RefCell::new(None),
             #[cfg(test)]
             last_context_menu_book: None,
+            reader_header_view: {
+                let yomu_weak = cx.entity().downgrade();
+                cx.new(|_| crate::app::views::reader::ReaderHeaderView::new(yomu_weak))
+            },
+            reader_turners_view: {
+                let yomu_weak = cx.entity().downgrade();
+                cx.new(|_| crate::app::views::reader::ReaderTurnersView::new(yomu_weak))
+            },
             window_handle: window.window_handle(),
         };
 
@@ -622,6 +643,12 @@ impl Yomu {
         };
 
         cached.indices.iter().map(|&idx| &all_books[idx]).collect()
+    }
+
+    pub(crate) fn is_search_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.search_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub fn activate_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -936,5 +963,624 @@ impl Yomu {
             return;
         }
         self.spawn_cover_size_task(cx, |dirs| dirs.try_cache_size_bytes());
+    }
+}
+impl Yomu {
+    pub(crate) fn toggle_vim_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        self.library.settings_mut().vim_mode = enabled;
+        self.save_library(cx);
+        self.sync_reader_chrome(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_group_series(&mut self, group: bool, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        self.library.settings_mut().group_series = group;
+        if !group {
+            self.open_group = None;
+            self.group_scroll.set_offset(Point::default());
+        }
+        self.save_library(cx);
+        cx.notify();
+    }
+
+    /// Seconds since the previous animated frame, with display VSync low-pass filtering.
+    ///
+    /// On the very first animated frame after idle (`last_frame == None`), returns
+    /// `motion::DEFAULT_FRAME_DT` without seeding `dt_smoothed` so input-to-render latency
+    /// does not bias the VSync filter.
+    pub(crate) fn frame_delta(&mut self, now: Instant) -> f32 {
+        #[cfg(test)]
+        {
+            if let Some(dt) = self.frame_dt {
+                return dt;
+            }
+        }
+        let Some(previous) = self.last_frame else {
+            return motion::DEFAULT_FRAME_DT;
+        };
+        let raw_dt = now.duration_since(previous).as_secs_f32();
+        if !raw_dt.is_finite() || raw_dt <= 0.0 {
+            return 0.0;
+        }
+        // Resume from sleep or a long stall: reset the VSync filter and cap the step.
+        if raw_dt > 0.25 {
+            self.dt_smoothed = None;
+            return motion::MAX_FRAME_SECS;
+        }
+
+        // Display VSync frame-delta filter:
+        // Wayland compositor frame callbacks fluctuate by ±1-3ms due to process scheduling latency,
+        // even when scanout is locked to the physical display's fixed hardware refresh cycle.
+        // Feeding raw jittery CPU timestamps into inertial momentum causes visible micro-jitter.
+        // When consecutive frames arrive within normal scheduling variance (0.6x to 1.6x of the
+        // running frame interval), apply a low-pass filter to absorb timer noise.
+        // True frame drops (>1.6x) or rate changes immediately update the interval without lag.
+        let dt = match self.dt_smoothed {
+            Some(smoothed) if raw_dt >= smoothed * 0.6 && raw_dt <= smoothed * 1.6 => {
+                let filtered = smoothed * 0.8 + raw_dt * 0.2;
+                self.dt_smoothed = Some(filtered);
+                filtered
+            }
+            _ => {
+                self.dt_smoothed = Some(raw_dt);
+                raw_dt
+            }
+        };
+
+        motion::clamp_frame_dt(dt)
+    }
+
+    /// Schedule a single coalesced stillness-timeout check for Linux/Windows trackpad inertia
+    /// so we never spin `request_animation_frame()` while fingers are resting on the touchpad.
+    pub(crate) fn schedule_stillness_check(
+        &mut self,
+        is_collections: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if ui::scroll::PlatformScrollController::has_native_momentum() {
+            return;
+        }
+        let seq = if is_collections {
+            self.collections_stillness_seq = self.collections_stillness_seq.wrapping_add(1);
+            self.collections_stillness_seq
+        } else {
+            self.library_stillness_seq = self.library_stillness_seq.wrapping_add(1);
+            self.library_stillness_seq
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(yomu::motion::INERTIA_STILLNESS_THRESHOLD)
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.is_quitting {
+                        return;
+                    }
+                    let (current_seq, controller) = if is_collections {
+                        (
+                            this.collections_stillness_seq,
+                            &mut this.collections_scroll_controller,
+                        )
+                    } else {
+                        (
+                            this.library_stillness_seq,
+                            &mut this.library_scroll_controller,
+                        )
+                    };
+                    if current_seq != seq {
+                        return;
+                    }
+                    if controller.check_stillness_timeout(Instant::now()) {
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_ui_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        is_collections: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_handle = if is_collections {
+            self.collections_scroll.base_handle().clone()
+        } else {
+            self.current_scroll_handle()
+        };
+        let (animating, awaiting) = {
+            let controller = if is_collections {
+                &mut self.collections_scroll_controller
+            } else {
+                &mut self.library_scroll_controller
+            };
+            (
+                controller.handle_wheel(event, &scroll_handle),
+                controller.is_awaiting_release(),
+            )
+        };
+        if animating {
+            cx.notify();
+        } else if awaiting {
+            self.schedule_stillness_check(is_collections, cx);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Housekeeping
+    // ------------------------------------------------------------------------------------
+
+    pub(crate) fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        let msg: SharedString = message.into();
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some(msg.clone());
+        let _ = self.window_handle.update(cx, |_, window, cx| {
+            if let Some(Some(_)) = window.root::<gpui_kit::component::Root>() {
+                window.push_notification(Notification::info(msg), cx);
+            }
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if this.toast_seq == seq {
+                        this.toast = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// A short message at the top of the reader (zoom level, fit mode, errors).
+    pub(crate) fn show_hud(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        if self.reader.is_none() {
+            self.show_toast(message, cx);
+            return;
+        }
+        self.hud_seq += 1;
+        let seq = self.hud_seq;
+        self.hud = Some(message.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(HUD_SECS))
+                .await;
+            let _ = this
+                .update(cx, |this, cx| {
+                    if !this.is_quitting && this.hud_seq == seq {
+                        this.hud = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Menus and dialogs
+    // ------------------------------------------------------------------------------------
+
+    /// Close the current overlay without touching anything else.
+    pub(crate) fn dismiss(&mut self) {
+        if self.overlay.take().is_some() {
+            self.overlay_closed_at = Some(Instant::now());
+        }
+    }
+
+    /// Escape / click outside. Cancelling the "reset settings?" question goes back to Settings.
+    pub(crate) fn close_overlay_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        let back_to_settings = self.confirm_return_to_settings
+            && matches!(
+                &self.overlay,
+                Some(Overlay::Confirm(dialog)) if dialog.action.returns_to_settings()
+            );
+        self.confirm_return_to_settings = false;
+        self.dismiss();
+        self.library_scroll_controller.reset();
+        window.close_dialog(cx);
+        if back_to_settings {
+            self.overlay = Some(Overlay::Settings);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Escape / click outside (without a Window reference, used by tests).
+    #[cfg(test)]
+    pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        let back_to_settings = self.confirm_return_to_settings
+            && matches!(
+                &self.overlay,
+                Some(Overlay::Confirm(dialog)) if dialog.action.returns_to_settings()
+            );
+        self.confirm_return_to_settings = false;
+        self.dismiss();
+        if back_to_settings {
+            self.overlay = Some(Overlay::Settings);
+        }
+        let _ = self.window_handle.update(cx, move |_, window, cx| {
+            window.close_dialog(cx);
+        });
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Settings
+    // ------------------------------------------------------------------------------------
+
+    pub(crate) fn show_settings_dialog_on_window(
+        window: &mut Window,
+        cx: &mut App,
+        yomu: Entity<Self>,
+    ) {
+        let modal = cx.new(|cx| SettingsModal::new(yomu.clone(), cx));
+        let modal_focus = modal.read(cx).focus_handle.clone();
+        let initial_focus = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                window.focus(&modal_focus, cx);
+            }
+            let yomu_close = yomu.clone();
+            let viewport = window.viewport_size();
+            let dialog_h = px(520.).min((viewport.height - px(48.)).max(px(280.)));
+            dialog
+                .p_0()
+                .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
+                .close_button(true)
+                .centered()
+                .w(px(840.))
+                .h(dialog_h)
+                .max_w(px(960.))
+                .on_close(move |_, window, cx| {
+                    yomu_close.update(cx, |this, cx| {
+                        if matches!(this.overlay, Some(Overlay::Settings)) {
+                            this.dismiss();
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(modal.clone())
+        });
+    }
+
+    pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        if matches!(self.overlay, Some(Overlay::Settings)) {
+            window.close_dialog(cx);
+            self.dismiss();
+            self.library_scroll_controller.reset();
+            cx.notify();
+            return;
+        }
+        if self.overlay.is_some() {
+            return;
+        }
+        self.library_scroll_controller.reset();
+        self.overlay = Some(Overlay::Settings);
+        self.refresh_cover_cache_size(cx);
+        cx.notify();
+        let entity = cx.entity().clone();
+        Self::show_settings_dialog_on_window(window, cx, entity);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting {
+            return;
+        }
+        if matches!(self.overlay, Some(Overlay::Settings)) {
+            self.close_overlay(cx);
+            return;
+        }
+        if self.overlay.is_some() {
+            return;
+        }
+        self.overlay = Some(Overlay::Settings);
+        self.refresh_cover_cache_size(cx);
+        cx.notify();
+        let entity = cx.entity().clone();
+        let _ = self.window_handle.update(cx, move |_, window, cx| {
+            Self::show_settings_dialog_on_window(window, cx, entity);
+        });
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Selection and bulk removal
+    // ------------------------------------------------------------------------------------
+
+    /// Book ids in the currently viewed scope (the open group, or the full library, filtered by active search query).
+    #[cfg(test)]
+    pub(crate) fn current_view_order(&self) -> Vec<String> {
+        self.current_view_order_shared().to_vec()
+    }
+
+    pub(crate) fn filtered_books_in_current_view(
+        &self,
+        query: &str,
+    ) -> (Vec<&yomu::library::Book>, usize) {
+        let sorted = self.get_sorted_books();
+        let pq = yomu::search::PreparedQuery::new(query);
+        let mut group_count = sorted.len();
+
+        let books = if let Some(open_key) = self.open_group.as_deref() {
+            let group_exists = sorted
+                .iter()
+                .any(|book| yomu::library::book_belongs_to_group(book, open_key));
+            if group_exists {
+                group_count = 0;
+                let mut group_books = Vec::new();
+                for book in sorted {
+                    if yomu::library::book_belongs_to_group(book, open_key) {
+                        group_count += 1;
+                        if pq.matches(&book.title, &book.path, book.series.as_deref()) {
+                            group_books.push(book);
+                        }
+                    }
+                }
+                group_books
+            } else {
+                group_count = 0;
+                sorted
+                    .into_iter()
+                    .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
+                    .collect()
+            }
+        } else {
+            sorted
+                .into_iter()
+                .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
+                .collect()
+        };
+
+        (books, group_count)
+    }
+
+    pub(crate) fn current_view_order_shared(&self) -> Rc<[String]> {
+        let mutation_seq = self.library.mutation_seq();
+        let books_len = self.library.books().len();
+        let query = self.search_query.trim();
+        let sort_by = self.library.settings().sort_by;
+        let sort_direction = self.library.settings().sort_direction;
+        let group_series = self.library.settings().group_series;
+        let open_group = self.open_group.as_deref();
+        let effective_progress_seq = if matches!(
+            sort_by,
+            yomu::library::SortBy::LastRead | yomu::library::SortBy::Progress
+        ) {
+            self.progress_seq
+        } else {
+            0
+        };
+
+        let mut cache = self.current_view_order_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref()
+            && cached.mutation_seq == mutation_seq
+            && cached.progress_seq == effective_progress_seq
+            && cached.books_len == books_len
+            && cached.search_query == query
+            && cached.sort_by == sort_by
+            && cached.sort_direction == sort_direction
+            && cached.group_series == group_series
+            && cached.open_group.as_deref() == open_group
+        {
+            return Rc::clone(&cached.ids);
+        }
+
+        let (books, group_count) = self.filtered_books_in_current_view(query);
+        let ids: Rc<[String]> = books
+            .into_iter()
+            .map(|book| book.id.clone())
+            .collect::<Vec<_>>()
+            .into();
+        *cache = Some(CurrentViewOrderCache {
+            mutation_seq,
+            progress_seq: effective_progress_seq,
+            books_len,
+            search_query: query.to_string(),
+            sort_by,
+            sort_direction,
+            group_series,
+            open_group: open_group.map(str::to_owned),
+            ids: Rc::clone(&ids),
+            group_count,
+        });
+        ids
+    }
+
+    pub(crate) fn current_view_group_count(&self) -> usize {
+        let _ = self.current_view_order_shared();
+        self.current_view_order_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |cache| cache.group_count)
+    }
+
+    pub(crate) fn continue_reading_count(&self) -> usize {
+        let mutation_seq = self.library.mutation_seq();
+        let progress_seq = self.progress_seq;
+        let books_len = self.library.books().len();
+        let mut cache = self.continue_reading_count_cache.borrow_mut();
+        if let Some(cached) = *cache
+            && cached.mutation_seq == mutation_seq
+            && cached.progress_seq == progress_seq
+            && cached.books_len == books_len
+        {
+            return cached.count;
+        }
+
+        let count = self
+            .library
+            .books()
+            .iter()
+            .filter(|book| book.has_progress())
+            .count();
+        *cache = Some(ContinueReadingCountCache {
+            mutation_seq,
+            progress_seq,
+            books_len,
+            count,
+        });
+        count
+    }
+
+    pub(crate) fn prune_open_group(&mut self) {
+        if self.open_group.is_some() {
+            let still_exists = self.open_group.as_deref().is_some_and(|open_key| {
+                self.library
+                    .books()
+                    .iter()
+                    .any(|b| yomu::library::book_belongs_to_group(b, open_key))
+            });
+            if !still_exists {
+                self.open_group = None;
+                self.group_scroll.set_offset(Point::default());
+            }
+        }
+    }
+
+    pub(crate) fn selected_ids(&self) -> Vec<String> {
+        let order = self.current_view_order_shared();
+        self.selection.in_order(&order)
+    }
+
+    pub(crate) fn prune_selection(&mut self) {
+        let existing = self.library.ids();
+        self.selection.retain_existing(&existing);
+    }
+
+    /// A click on a book card with the given modifiers. Returns `false` if it is a plain click
+    /// that should open the book instead.
+    pub(crate) fn select_click(
+        &mut self,
+        id: &str,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !ctrl && !shift && self.selection.is_empty() {
+            return false;
+        }
+        let order = self.current_view_order_shared();
+        let handled = self.selection.click(&order, id, ctrl, shift);
+        if handled {
+            cx.notify();
+        }
+        handled
+    }
+
+    pub(crate) fn toggle_group_selection(&mut self, member_ids: &[String], cx: &mut Context<Self>) {
+        let state = ui::library_view::compute_group_selection_state(
+            member_ids.iter().map(String::as_str),
+            &self.selection,
+        );
+        match state {
+            ui::library_view::GroupSelectionState::FullySelected => {
+                self.selection.deselect_many(member_ids);
+            }
+            ui::library_view::GroupSelectionState::PartiallySelected
+            | ui::library_view::GroupSelectionState::Unselected => {
+                self.selection.select_many(member_ids);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        let order = self.current_view_order_shared();
+        self.selection.select_all(&order);
+        cx.notify();
+    }
+
+    pub(crate) fn unselect_all(&mut self, cx: &mut Context<Self>) {
+        self.selection.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn enter_group(&mut self, key: String, cx: &mut Context<Self>) {
+        let name = key.rsplit(['/', '\\']).next().unwrap_or(&key).to_string();
+        self.enter_group_named(key, name, cx);
+    }
+
+    pub(crate) fn enter_group_named(&mut self, key: String, name: String, cx: &mut Context<Self>) {
+        self.group_scroll.set_offset(Point::default());
+        self.navigate_to_dest(NavDestination::Group { key, name }, cx);
+    }
+
+    pub(crate) fn exit_group(&mut self, cx: &mut Context<Self>) {
+        self.group_scroll.set_offset(Point::default());
+        if matches!(
+            self.nav_history.get(self.nav_history_idx),
+            Some(NavDestination::Group { .. })
+        ) {
+            self.navigate_back(cx);
+        } else {
+            self.open_group = None;
+            self.navigate_to_dest(NavDestination::Section(self.active_section), cx);
+        }
+    }
+
+    pub(crate) fn on_library_pinch(
+        &mut self,
+        delta: f32,
+        phase: TouchPhase,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_quitting {
+            return;
+        }
+        if phase == TouchPhase::Started || phase == TouchPhase::Cancelled {
+            return;
+        }
+        if phase == TouchPhase::Ended {
+            let current = self.library.settings().thumbnail_size;
+            let effective_w = current.card_width() * self.library_pinch_scale;
+            let new_size = if effective_w < 200.0 {
+                ThumbnailSize::Small
+            } else if effective_w < 245.0 {
+                ThumbnailSize::Medium
+            } else {
+                ThumbnailSize::Large
+            };
+            if new_size != current {
+                let preserved_scale = (effective_w / new_size.card_width()).clamp(0.65, 1.65);
+                self.set_thumbnail_size(new_size, cx);
+                self.library_pinch_scale = preserved_scale;
+                cx.notify();
+            }
+            return;
+        }
+        if delta.abs() > 1e-5 {
+            let factor = (1.0 + delta).clamp(0.5, 2.0);
+            self.library_pinch_scale = (self.library_pinch_scale * factor).clamp(0.65, 1.65);
+            cx.notify();
+        }
     }
 }

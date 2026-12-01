@@ -21,6 +21,7 @@ pub struct WgpuContext {
     backend: WgpuBackend,
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
+    pub(crate) color_atlas_supports_render_attachment: bool,
     errors: Arc<DeviceErrorState>,
 }
 
@@ -312,6 +313,10 @@ impl WgpuContext {
             adapter.get_info().backend
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
+        let color_atlas_supports_render_attachment = adapter
+            .get_texture_format_features(color_texture_format)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
         Self {
             instance,
@@ -321,6 +326,7 @@ impl WgpuContext {
             backend,
             dual_source_blending,
             color_texture_format,
+            color_atlas_supports_render_attachment,
             errors,
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
         }
@@ -425,6 +431,11 @@ impl WgpuContext {
             device.limits(),
         );
 
+        let color_atlas_supports_render_attachment = adapter
+            .get_texture_format_features(color_texture_format)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+
         let context = Self {
             instance,
             adapter,
@@ -433,6 +444,7 @@ impl WgpuContext {
             backend,
             dual_source_blending,
             color_texture_format,
+            color_atlas_supports_render_attachment,
             errors,
             fast_dynamic_textures: crate::fast::dynamic_textures::TextureStore::default(),
         };
@@ -700,6 +712,7 @@ impl WgpuContext {
 
     fn select_color_texture_format(adapter: &wgpu::Adapter) -> anyhow::Result<wgpu::TextureFormat> {
         let required_usages = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let mipmap_usages = required_usages | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let bgra_features = adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm);
         let rgba_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
         #[cfg(target_family = "wasm")]
@@ -708,17 +721,37 @@ impl WgpuContext {
         {
             return Ok(wgpu::TextureFormat::Rgba8Unorm);
         }
-        if bgra_features.allowed_usages.contains(required_usages) {
+        if bgra_features.allowed_usages.contains(mipmap_usages) {
             return Ok(wgpu::TextureFormat::Bgra8Unorm);
         }
-        if rgba_features.allowed_usages.contains(required_usages) {
+        if rgba_features.allowed_usages.contains(mipmap_usages) {
             let info = adapter.get_info();
             log::warn!(
                 "Adapter {} ({:?}) does not support Bgra8Unorm atlas textures with usages {:?}; \
                  falling back to Rgba8Unorm atlas textures.",
                 info.name,
                 info.backend,
-                required_usages,
+                mipmap_usages,
+            );
+            return Ok(wgpu::TextureFormat::Rgba8Unorm);
+        }
+        if bgra_features.allowed_usages.contains(required_usages) {
+            let info = adapter.get_info();
+            log::warn!(
+                "Adapter {} ({:?}) does not support RENDER_ATTACHMENT on Bgra8Unorm or Rgba8Unorm \
+                 atlas textures; mipmap generation will be disabled (using Bgra8Unorm).",
+                info.name,
+                info.backend,
+            );
+            return Ok(wgpu::TextureFormat::Bgra8Unorm);
+        }
+        if rgba_features.allowed_usages.contains(required_usages) {
+            let info = adapter.get_info();
+            log::warn!(
+                "Adapter {} ({:?}) does not support Bgra8Unorm atlas textures or RENDER_ATTACHMENT \
+                 on Rgba8Unorm; falling back to Rgba8Unorm without mipmap generation.",
+                info.name,
+                info.backend,
             );
             return Ok(wgpu::TextureFormat::Rgba8Unorm);
         }

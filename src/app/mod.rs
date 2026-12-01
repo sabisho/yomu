@@ -6,6 +6,7 @@ pub mod import;
 pub mod keybindings;
 pub mod persistence;
 pub mod reader_controller;
+pub mod reader_state;
 pub mod state;
 pub mod theme_controller;
 pub mod views;

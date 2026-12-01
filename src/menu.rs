@@ -18,6 +18,8 @@ pub enum BookAction {
     MarkUnread,
     ResetProgress,
     RevealFile,
+    /// Open the book's detail view.
+    Details,
     Properties,
     /// Assign one or more books to a named series.
     SetSeries,
@@ -97,6 +99,7 @@ pub fn book_menu(book: &Book, file_exists: bool) -> Vec<Entry> {
         "Open File Location",
         file_exists,
     ));
+    entries.push(item(BookAction::Details, "View Details", true));
     entries.push(item(BookAction::Properties, "Properties", true));
     entries.push(item(
         BookAction::SetSeries,
@@ -371,7 +374,9 @@ mod tests {
         use BookAction::*;
         assert_eq!(
             actions(&book_menu(&book(ReadStatus::Unread), true)),
-            vec![Open, MarkRead, RevealFile, Properties, SetSeries, Remove]
+            vec![
+                Open, MarkRead, RevealFile, Details, Properties, SetSeries, Remove
+            ]
         );
         assert_eq!(
             actions(&book_menu(&book(ReadStatus::InProgress), true)),
@@ -381,6 +386,7 @@ mod tests {
                 MarkRead,
                 ResetProgress,
                 RevealFile,
+                Details,
                 Properties,
                 SetSeries,
                 Remove
@@ -389,7 +395,7 @@ mod tests {
         assert_eq!(
             actions(&book_menu(&book(ReadStatus::Finished), true)),
             vec![
-                StartOver, MarkUnread, RevealFile, Properties, SetSeries, Remove
+                StartOver, MarkUnread, RevealFile, Details, Properties, SetSeries, Remove
             ]
         );
     }
@@ -424,6 +430,29 @@ mod tests {
     }
 
     #[test]
+    fn details_menu_entry_is_always_present_and_enabled() {
+        for status in [
+            ReadStatus::Unread,
+            ReadStatus::InProgress,
+            ReadStatus::Finished,
+        ] {
+            for file_exists in [true, false] {
+                let entries = book_menu(&book(status), file_exists);
+                let details = entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        Entry::Item(item) if item.action == BookAction::Details => Some(item),
+                        _ => None,
+                    })
+                    .expect("Details item must be present in book_menu");
+                assert_eq!(details.label, "View Details");
+                assert!(details.enabled);
+                assert!(!details.danger);
+            }
+        }
+    }
+
+    #[test]
     fn missing_file_disables_only_what_needs_it() {
         let entries = book_menu(&book(ReadStatus::InProgress), false);
         for entry in &entries {
@@ -450,18 +479,19 @@ mod tests {
     fn keyboard_navigation_skips_separators_and_disabled_items_and_wraps() {
         let entries = book_menu(&book(ReadStatus::Unread), false);
         // Start Reading (0, disabled), sep (1), Mark as Read (2), sep (3), Open File Location (4,
-        // disabled), Properties (5), Set Series (6), sep (7), Remove (8)
+        // disabled), View Details (5), Properties (6), Set Series (7), sep (8), Remove (9)
         assert_eq!(step(&entries, None, true), Some(2));
         assert_eq!(step(&entries, Some(2), true), Some(5));
         assert_eq!(step(&entries, Some(5), true), Some(6));
-        assert_eq!(step(&entries, Some(6), true), Some(8));
+        assert_eq!(step(&entries, Some(6), true), Some(7));
+        assert_eq!(step(&entries, Some(7), true), Some(9));
         assert_eq!(
-            step(&entries, Some(8), true),
+            step(&entries, Some(9), true),
             Some(2),
             "wraps to the first enabled item"
         );
-        assert_eq!(step(&entries, None, false), Some(8));
-        assert_eq!(step(&entries, Some(2), false), Some(8));
+        assert_eq!(step(&entries, None, false), Some(9));
+        assert_eq!(step(&entries, Some(2), false), Some(9));
         assert_eq!(step(&entries, Some(5), false), Some(2));
         assert_eq!(step(&[], None, true), None);
     }
@@ -485,6 +515,7 @@ mod tests {
             BookAction::MarkRead,
             BookAction::MarkUnread,
             BookAction::RevealFile,
+            BookAction::Details,
             BookAction::Properties,
         ] {
             assert!(confirmation(action, &reading).is_none(), "{action:?}");

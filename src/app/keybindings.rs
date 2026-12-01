@@ -123,11 +123,13 @@ impl Yomu {
             }
             return;
         }
-        if matches!(token, "C-f" | "/" | "slash" | "C-k") {
+        let search_focused = self.search_active || self.is_search_focused(window, cx);
+        if matches!(token, "C-f" | "C-k") || (!search_focused && matches!(token, "/" | "slash")) {
             self.activate_search(window, cx);
             return;
         }
-        if self.search_active {
+        if search_focused {
+            self.search_active = true;
             match token {
                 "escape" => {
                     if self.search_query.is_empty() {
@@ -184,6 +186,22 @@ impl Yomu {
         }
     }
 
+    pub(crate) fn key_token_from_event(event: &KeyDownEvent) -> Option<String> {
+        let keystroke = &event.keystroke;
+        let mods = &keystroke.modifiers;
+        if mods.platform && !cfg!(target_os = "macos") {
+            return None;
+        }
+        let primary_ctrl = mods.control || (cfg!(target_os = "macos") && mods.platform);
+        Some(vim::key_token(
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            primary_ctrl,
+            mods.alt,
+            mods.shift,
+        ))
+    }
+
     pub(crate) fn on_key(
         &mut self,
         event: &KeyDownEvent,
@@ -193,19 +211,11 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        let Some(token) = Self::key_token_from_event(event) else {
+            return;
+        };
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
-        if mods.platform && !cfg!(target_os = "macos") {
-            return;
-        }
-        let primary_ctrl = mods.control || (cfg!(target_os = "macos") && mods.platform);
-        let token = vim::key_token(
-            &keystroke.key,
-            keystroke.key_char.as_deref(),
-            primary_ctrl,
-            mods.alt,
-            mods.shift,
-        );
 
         // An open menu or dialog gets every key; nothing leaks through.
         if self.overlay.is_some() {

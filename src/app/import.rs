@@ -46,10 +46,18 @@ impl Yomu {
             })
             .collect();
         let dirs = (*self.dirs).clone();
+        let size_seq = self.cover_coordinator.next_seq();
+        let coordinator = Arc::clone(&self.cover_coordinator);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
-                    library::ensure_covers_for_jobs_cancellable(&jobs, &dirs, size, Some(&cancel));
+                    library::ensure_covers_for_jobs_cancellable_coordinated(
+                        &jobs,
+                        &dirs,
+                        size,
+                        Some(&cancel),
+                        Some((&coordinator, size_seq)),
+                    );
                 })
                 .await;
             let _ = this
@@ -98,9 +106,17 @@ impl Yomu {
         if let Some(id) = self.selected_book_id.clone() {
             self.check_details_cover(&id, cx);
         }
+        let clear_seq = self.cover_coordinator.record_global_clear();
+        let coordinator = Arc::clone(&self.cover_coordinator);
         self.spawn_cover_size_task(cx, move |dirs| {
-            let _ = dirs.clear_covers();
-            library::ensure_covers_for_jobs_cancellable(&jobs, dirs, size, Some(&cancel));
+            let _ = coordinator.run_global_clear(|| dirs.clear_covers());
+            library::ensure_covers_for_jobs_cancellable_coordinated(
+                &jobs,
+                dirs,
+                size,
+                Some(&cancel),
+                Some((&coordinator, clear_seq)),
+            );
             dirs.try_cache_size_bytes()
         });
         self.show_toast("Thumbnail cache cleared", cx);
@@ -124,6 +140,11 @@ impl Yomu {
         if let Some(prev) = self.cover_gen_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
+        if let Some(prev) = self.import_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.importing = false;
+        self.imported_count = 0;
         self.cleanup_current_reader();
         self.cover_cache.update(cx, |cache, cx| {
             cache.clear_without_window(cx);
@@ -133,6 +154,7 @@ impl Yomu {
         self.open_group = None;
         self.group_scroll.set_offset(Point::default());
         self.library.clear_all_data();
+        self.library_load_failed = false;
         self.progress.clear();
         let defaults = self.library.settings().clone();
         self.view_mode_grid = defaults.view_mode_grid;
@@ -165,8 +187,10 @@ impl Yomu {
         self.invalidate_cover_cache_size();
         self.cover_size.cached_bytes = None;
         yomu::archive::clear_archive_pool();
-        self.spawn_cover_size_task(cx, |dirs| {
-            dirs.clear_covers()?;
+        let _clear_seq = self.cover_coordinator.record_global_clear();
+        let coordinator = Arc::clone(&self.cover_coordinator);
+        self.spawn_cover_size_task(cx, move |dirs| {
+            coordinator.run_global_clear(|| dirs.clear_covers())?;
             dirs.try_cache_size_bytes()
         });
         self.save_progress(cx);
@@ -224,15 +248,18 @@ impl Yomu {
 
         let dirs = self.dirs.clone();
         let existing = self.library.ids();
+        let import_seq = self.cover_coordinator.next_seq();
+        let coordinator = Arc::clone(&self.cover_coordinator);
         let (sender, receiver) = mpsc::channel();
         let cancel_worker = Arc::clone(&cancel_token);
         cx.background_executor()
             .spawn(async move {
-                let report = library::import_paths_with_progress_cancellable(
+                let report = library::import_paths_with_progress_cancellable_coordinated(
                     &paths,
                     &dirs,
                     &existing,
                     Some(&cancel_worker),
+                    Some((&coordinator, import_seq)),
                     |book| {
                         let _ = sender.send(ImportEvent::Book(book.clone()));
                     },
@@ -259,7 +286,10 @@ impl Yomu {
                         if was_active {
                             this.import_cancel = None;
                             this.importing = false;
-                            if this.imported_count > 0 && !this.is_quitting {
+                            if !cancel_ui.load(Ordering::Relaxed)
+                                && this.imported_count > 0
+                                && !this.is_quitting
+                            {
                                 this.save_library(cx);
                             }
                             cx.notify();
@@ -294,11 +324,16 @@ impl Yomu {
                     empty_wait_ms = 4;
                     let _ = this
                         .update(cx, |this, cx| {
+                            let is_active = this
+                                .import_cancel
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &cancel_ui));
+                            let cancelled = cancel_ui.load(Ordering::Relaxed);
                             let mut added_any = false;
                             for event in batch {
                                 match event {
                                     ImportEvent::Book(book) => {
-                                        if this.is_quitting || cancel_ui.load(Ordering::Relaxed) {
+                                        if this.is_quitting || cancelled || !is_active {
                                             continue;
                                         }
                                         this.missing_book_ids.remove(&book.id);
@@ -313,10 +348,14 @@ impl Yomu {
                                             .import_cancel
                                             .as_ref()
                                             .is_some_and(|active| Arc::ptr_eq(active, &cancel_ui));
+                                        let cancelled = cancel_ui.load(Ordering::Relaxed);
                                         if was_active {
                                             this.import_cancel = None;
                                             this.importing = false;
-                                            if this.imported_count > 0 && !this.is_quitting {
+                                            if !cancelled
+                                                && this.imported_count > 0
+                                                && !this.is_quitting
+                                            {
                                                 if report.added.iter().any(|b| b.series.is_some()) {
                                                     this.library.settings_mut().group_series = true;
                                                 }
@@ -327,9 +366,9 @@ impl Yomu {
                                                 this.save_library(cx);
                                             }
                                         }
-                                        if !this.is_quitting && !cancel_ui.load(Ordering::Relaxed) {
+                                        if was_active && !this.is_quitting && !cancelled {
                                             this.show_toast(report.summary(), cx);
-                                        } else {
+                                        } else if was_active {
                                             cx.notify();
                                         }
                                     }
@@ -338,7 +377,7 @@ impl Yomu {
                             if added_any && !finished {
                                 this.save_library_debounced(cx);
                                 cx.notify();
-                            } else if !finished {
+                            } else if !finished && is_active {
                                 cx.notify();
                             }
                         })
@@ -358,7 +397,10 @@ impl Yomu {
                             if was_active {
                                 this.import_cancel = None;
                                 this.importing = false;
-                                if this.imported_count > 0 && !this.is_quitting {
+                                if !cancel_ui.load(Ordering::Relaxed)
+                                    && this.imported_count > 0
+                                    && !this.is_quitting
+                                {
                                     this.save_library(cx);
                                 }
                                 cx.notify();
@@ -374,5 +416,167 @@ impl Yomu {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext, Entity, KeyBinding, TestAppContext, VisualTestContext};
+    use yomu::library::{DataDirs, Library};
+
+    use crate::Quit;
+    use crate::app::state::Yomu;
+    use crate::app::test_support::test_dirs;
+
+    fn launch_test(
+        dirs: DataDirs,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Yomu>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        });
+        let host = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            let focus = view.read(cx).focus_handle.clone();
+            *host_clone.borrow_mut() = Some(view.clone());
+            window.focus(&focus, cx);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
+        (view, cx)
+    }
+
+    fn test_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([120, 60, 200, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn write_test_cbz(path: &std::path::Path, pages: &[&str]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for name in pages {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(&test_png_bytes(64, 96)).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn test_clear_all_data_cancels_active_import_and_keeps_library_empty(cx: &mut TestAppContext) {
+        let (_tmp, dirs) = test_dirs("clear-all-data-cancels-import");
+        let (view, cx) = launch_test(dirs.clone(), cx);
+
+        let comic_dir = dirs.root().join("incoming");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        let cbz1 = comic_dir.join("vol1.cbz");
+        let cbz2 = comic_dir.join("vol2.cbz");
+        let cbz3 = comic_dir.join("vol3.cbz");
+        write_test_cbz(&cbz1, &["1.png"]);
+        write_test_cbz(&cbz2, &["1.png"]);
+        write_test_cbz(&cbz3, &["1.png"]);
+
+        view.update(cx, |this, cx| {
+            this.import_paths(vec![cbz1, cbz2, cbz3], cx);
+            assert!(this.importing, "import must be active initially");
+            assert!(
+                this.import_cancel.is_some(),
+                "import_cancel handle must be registered"
+            );
+
+            this.clear_all_data(cx);
+            assert!(
+                !this.importing,
+                "clear_all_data must reset importing flag immediately"
+            );
+            assert_eq!(
+                this.imported_count, 0,
+                "clear_all_data must reset imported_count"
+            );
+            assert!(
+                this.import_cancel.is_none(),
+                "clear_all_data must clear import_cancel"
+            );
+            assert!(
+                this.library.books().is_empty(),
+                "clear_all_data must clear library books"
+            );
+        });
+
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.library.books().is_empty(),
+                "cancelled import must not add books back into library"
+            );
+            assert!(!this.importing, "importing must remain false after reset");
+            assert_eq!(this.imported_count, 0);
+            assert!(
+                this.import_cancel.is_none(),
+                "import_cancel must remain None after reset"
+            );
+        });
+
+        let loaded = Library::load(&dirs).unwrap();
+        assert!(
+            loaded.books().is_empty(),
+            "library.json must remain empty after cancelled import"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn test_clear_all_data_allows_immediate_reimport_without_stale_cancellation(
+        cx: &mut TestAppContext,
+    ) {
+        let (_tmp, dirs) = test_dirs("clear-all-data-reimport");
+        let (view, cx) = launch_test(dirs.clone(), cx);
+
+        let comic_dir = dirs.root().join("incoming");
+        std::fs::create_dir_all(&comic_dir).unwrap();
+        let cbz1 = comic_dir.join("old1.cbz");
+        let cbz2 = comic_dir.join("old2.cbz");
+        let cbz3 = comic_dir.join("new1.cbz");
+        write_test_cbz(&cbz1, &["1.png"]);
+        write_test_cbz(&cbz2, &["1.png"]);
+        write_test_cbz(&cbz3, &["1.png"]);
+
+        view.update(cx, |this, cx| {
+            this.import_paths(vec![cbz1, cbz2], cx);
+            this.clear_all_data(cx);
+            assert!(!this.importing);
+            assert!(this.import_cancel.is_none());
+
+            this.import_paths(vec![cbz3], cx);
+            assert!(this.importing, "new import after reset must start cleanly");
+            assert!(this.import_cancel.is_some());
+        });
+
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            assert!(!this.importing);
+            assert!(this.import_cancel.is_none());
+            assert_eq!(
+                this.library.books().len(),
+                1,
+                "only the post-reset import book should be present"
+            );
+            assert_eq!(this.library.books()[0].title, "new1");
+        });
+
+        let loaded = Library::load(&dirs).unwrap();
+        assert_eq!(loaded.books().len(), 1);
+        assert_eq!(loaded.books()[0].title, "new1");
     }
 }

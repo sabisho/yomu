@@ -19,7 +19,41 @@ use yomu::{
     vim::Vim,
 };
 
-use super::reader::{Drag, Outgoing, OutgoingSecond, Page};
+/// A decoded page, drawn at a size we compute ourselves (see `yomu::layout`).
+pub struct Page {
+    pub image: Arc<RenderImage>,
+    /// Dimensions of the original image, which is what fit modes are computed from.
+    pub orig: (u32, u32),
+    /// Decode tier (longest side in pixels) this image was made at.
+    pub tier: u32,
+    /// Memory the decoded pixels take (BGRA), for the cache budget.
+    pub bytes: u64,
+}
+
+/// Secondary page for dual-page spreads that is sliding out during a page turn.
+#[derive(Clone)]
+pub struct OutgoingSecond {
+    pub image: Arc<RenderImage>,
+    pub display: (f32, f32),
+    pub origin: (f32, f32),
+}
+
+/// The page (or spread) that is sliding out during a page turn, frozen as it was when the turn began.
+#[derive(Clone)]
+pub struct Outgoing {
+    pub image: Arc<RenderImage>,
+    pub display: (f32, f32),
+    pub origin: (f32, f32),
+    pub second: Option<OutgoingSecond>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Drag {
+    pub start: (f32, f32),
+    pub off0: (f32, f32),
+    pub moved: bool,
+    pub last_at: (f32, f32),
+}
 
 /// State of the book that is currently open.
 #[derive(Debug, Clone, Default)]
@@ -889,7 +923,7 @@ impl Reader {
 
         // On macOS, native momentum events are dispatched directly by the OS window server.
         // Software stillness timeout is reserved for Linux and Windows (triggered by a coalesced timer).
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos") && self.kinetic.is_awaiting_release() {
             let _ = self
                 .kinetic
                 .check_stillness_timeout(Instant::now(), self.animate);

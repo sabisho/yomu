@@ -55,8 +55,18 @@ impl WgpuAtlas {
         queue: Arc<wgpu::Queue>,
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_mipmap_support(device, queue, color_texture_format, true)
+    }
+
+    pub fn new_with_mipmap_support(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        color_texture_format: wgpu::TextureFormat,
+        supports_render_attachment: bool,
+    ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
-        let mipmap_generator = MipmapGenerator::new(&device, color_texture_format);
+        let mipmap_generator =
+            MipmapGenerator::new(&device, color_texture_format, supports_render_attachment);
         WgpuAtlas(Mutex::new(AtlasState::new(WgpuAtlasTextures {
             device,
             queue,
@@ -71,10 +81,11 @@ impl WgpuAtlas {
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
+        Self::new_with_mipmap_support(
             context.device.clone(),
             context.queue.clone(),
             context.color_texture_format(),
+            context.color_atlas_supports_render_attachment,
         )
     }
 
@@ -117,8 +128,11 @@ impl WgpuAtlas {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.pending_mipmaps.clear();
-            textures.mipmap_generator =
-                MipmapGenerator::new(&context.device, context.color_texture_format());
+            textures.mipmap_generator = MipmapGenerator::new(
+                &context.device,
+                context.color_texture_format(),
+                context.color_atlas_supports_render_attachment,
+            );
         });
     }
 }
@@ -505,8 +519,12 @@ impl MipmapGenerator {
         )
     }
 
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Self> {
-        if !Self::supports_format(format) {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        supports_render_attachment: bool,
+    ) -> Option<Self> {
+        if !supports_render_attachment || !Self::supports_format(format) {
             return None;
         }
         const SHADER_SRC: &str = r#"
@@ -1059,6 +1077,75 @@ mod tests {
         );
         atlas.before_frame();
         assert!(atlas.0.lock().backend.pending_mipmaps.is_empty());
+        atlas.remove(&page_key);
+        Ok(())
+    }
+
+    #[test]
+    fn mipmap_generator_disabled_without_render_attachment() -> anyhow::Result<()> {
+        let (device, _queue) = test_device_and_queue()?;
+        assert!(
+            MipmapGenerator::new(&device, wgpu::TextureFormat::Bgra8Unorm, false).is_none(),
+            "Bgra8Unorm must not create a MipmapGenerator when RENDER_ATTACHMENT is unsupported"
+        );
+        assert!(
+            MipmapGenerator::new(&device, wgpu::TextureFormat::Rgba8Unorm, false).is_none(),
+            "Rgba8Unorm must not create a MipmapGenerator when RENDER_ATTACHMENT is unsupported"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_without_render_attachment_disables_mipmaps_and_render_attachment_usage()
+    -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new_with_mipmap_support(
+            device,
+            queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            false,
+        );
+        assert!(atlas.0.lock().backend.mipmap_generator.is_none());
+
+        let page_size = Size {
+            width: DevicePixels(1024),
+            height: DevicePixels(1536),
+        };
+        let page_buf = vec![0x66u8; 1024 * 1536 * 4];
+        let page_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(504),
+            frame_index: 0,
+        });
+        let tile = atlas
+            .get_or_insert_with(page_key.clone(), &mut || {
+                Ok(Some((page_size, Cow::Borrowed(&page_buf))))
+            })?
+            .expect("standalone tile");
+
+        {
+            let lock = atlas.0.lock();
+            let page_tex = lock
+                .backend
+                .storage
+                .get(tile.texture_id)
+                .expect("standalone texture");
+            assert!(page_tex.is_standalone);
+            assert_eq!(page_tex.mip_level_count, 1);
+            assert!(
+                !page_tex
+                    .texture
+                    .usage()
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            );
+            assert!(lock.backend.pending_mipmaps.is_empty());
+        }
+        assert!(
+            !atlas
+                .get_texture_info(tile.texture_id)
+                .expect("info")
+                .is_mipmapped
+        );
+        atlas.before_frame();
         atlas.remove(&page_key);
         Ok(())
     }

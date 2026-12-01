@@ -18,6 +18,8 @@ use crate::util::natural_cmp;
 
 /// Refuse to inflate a single page beyond this size (guards against zip bombs).
 const MAX_PAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of entries allowed when scanning an archive or caching RAR positions.
+pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_FOLDER_DEPTH: usize = 4;
 /// Initial buffer allocation cap to guard against untrusted zip header size claims.
 /// The buffer will dynamically grow via `read_to_end` up to `MAX_PAGE_BYTES` if needed.
@@ -204,15 +206,36 @@ pub fn clear_archive_pool() {
 }
 
 fn list_zip_pages(path: &Path) -> Result<Vec<String>> {
+    list_zip_pages_with_limit(path, MAX_ARCHIVE_ENTRIES)
+}
+
+fn list_zip_pages_with_limit(path: &Path, max_entries: usize) -> Result<Vec<String>> {
     let (archive, len, modified) = checkout_archive(path)?;
-    let pages: Vec<String> = archive
-        .file_names()
-        .filter_map(std::result::Result::ok)
-        .filter(|name| {
-            !name.ends_with('/') && is_safe_archive_entry_name(name) && is_image_name(name)
-        })
-        .map(std::borrow::Cow::into_owned)
-        .collect();
+    if archive.len() > max_entries {
+        bail!(
+            "archive {} exceeds maximum entry count ({} > {})",
+            path.display(),
+            archive.len(),
+            max_entries
+        );
+    }
+    let mut pages = Vec::new();
+    for (count, name) in archive.file_names().enumerate() {
+        if count >= max_entries {
+            bail!(
+                "archive {} exceeds maximum entry count ({})",
+                path.display(),
+                max_entries
+            );
+        }
+        if let Ok(name) = name
+            && !name.ends_with('/')
+            && is_safe_archive_entry_name(&name)
+            && is_image_name(&name)
+        {
+            pages.push(name.into_owned());
+        }
+    }
     checkin_archive(path.to_path_buf(), archive, len, modified);
     Ok(pages)
 }
@@ -223,7 +246,14 @@ fn list_rar_pages(path: &Path) -> Result<Vec<String>> {
         .open_for_listing()
         .with_context(|| format!("{} is not a valid rar/cbr", path.display()))?;
     let mut pages = Vec::new();
-    for entry in entries {
+    for (count, entry) in entries.enumerate() {
+        if count >= MAX_ARCHIVE_ENTRIES {
+            bail!(
+                "archive {} exceeds maximum entry count ({})",
+                path.display(),
+                MAX_ARCHIVE_ENTRIES
+            );
+        }
         let entry = entry.with_context(|| format!("reading entry from {}", path.display()))?;
         if entry.is_directory() || entry.is_encrypted() {
             continue;
@@ -488,7 +518,9 @@ fn rar_worker_loop(path: PathBuf, receiver: Receiver<RarTask>, session_cancelled
             let current_name = normalize_entry_path(&header.entry().filename);
 
             let entry_name_str = current_name.as_ref();
-            if !known_positions.contains_key(entry_name_str) {
+            if known_positions.len() < MAX_ARCHIVE_ENTRIES
+                && !known_positions.contains_key(entry_name_str)
+            {
                 known_positions.insert(entry_name_str.to_string(), current_physical_index);
             }
 
@@ -831,7 +863,7 @@ pub fn read_comic_info(path: &Path, kind: SourceKind) -> Option<Vec<u8>> {
             let result = (|| -> Option<Vec<u8>> {
                 let mut root_match: Option<usize> = None;
                 let mut nested_match: Option<usize> = None;
-                for i in 0..archive.len() {
+                for i in 0..archive.len().min(MAX_ARCHIVE_ENTRIES) {
                     let Ok(entry) = archive.by_index_raw(i) else {
                         continue;
                     };
@@ -2326,6 +2358,44 @@ mod tests {
         evict_archive_pool(&cbz);
         assert!(ARCHIVE_POOL.lock().unwrap().iter().all(|c| c.path != cbz));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_zip_pages_enforces_max_archive_entries_limit() {
+        assert_eq!(MAX_ARCHIVE_ENTRIES, 100_000);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "yomu-zip-limit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let cbz = tmp.join("many.cbz");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&cbz).unwrap());
+        for i in 1..=5 {
+            zip.start_file(
+                format!("{i:02}.png"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"img").unwrap();
+        }
+        zip.finish().unwrap();
+
+        let exact = list_zip_pages_with_limit(&cbz, 5).unwrap();
+        assert_eq!(exact.len(), 5);
+        assert_eq!(list_zip_pages(&cbz).unwrap().len(), 5);
+
+        let err = list_zip_pages_with_limit(&cbz, 4).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum entry count"),
+            "unexpected error: {err}"
+        );
+
+        evict_archive_pool(&cbz);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
