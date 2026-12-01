@@ -12,6 +12,7 @@ use image::Frame;
 pub const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 /// Embedded hicolor application icons across standard desktop resolutions.
+#[cfg(any(target_os = "linux", test))]
 pub const HICOLOR_ICON_SIZES: &[(&str, &[u8])] = &[
     ("16x16", include_bytes!("../../assets/icons/16x16.png")),
     ("24x24", include_bytes!("../../assets/icons/24x24.png")),
@@ -127,11 +128,6 @@ pub fn uninstall_desktop_integration_to(data_dir: &Path) -> anyhow::Result<bool>
     }
 
     Ok(removed)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn uninstall_desktop_integration_to(_data_dir: &Path) -> anyhow::Result<bool> {
-    anyhow::bail!("Desktop integration removal is only supported on Linux.");
 }
 
 #[cfg(target_os = "linux")]

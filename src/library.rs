@@ -1616,12 +1616,12 @@ fn is_stale_tmp_file(name: &str, tmp_prefix: &str, path: &Path) -> bool {
         return false;
     };
     let mut parts = rest.split('.');
-    let pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let _pid = parts.next().and_then(|s| s.parse::<u32>().ok());
     let embedded_nanos = parts.next().and_then(|s| s.parse::<u128>().ok());
 
     // On Linux/Unix with /proc, a temp file from a non-existent PID is definitely orphaned.
     #[cfg(target_os = "linux")]
-    if let Some(pid) = pid
+    if let Some(pid) = _pid
         && pid != std::process::id()
         && Path::new("/proc").is_dir()
         && !Path::new(&format!("/proc/{pid}")).exists()
