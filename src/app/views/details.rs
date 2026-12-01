@@ -66,14 +66,11 @@ impl Yomu {
             synopsis_expanded: self.details_synopsis_expanded,
             colors,
             radius,
+            border_px: self.border_px(),
         };
 
         ui::details::render_manga_details(
             props,
-            {
-                let yomu = yomu.clone();
-                move |_, _, cx| yomu.update(cx, |this, cx| this.navigate_back(cx))
-            },
             {
                 let yomu = yomu.clone();
                 let book_id = book.id.clone();

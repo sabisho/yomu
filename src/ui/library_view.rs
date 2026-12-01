@@ -20,7 +20,7 @@ use gpui_kit::{
     Pixels, SharedString, Styled, Window, div, img, px,
 };
 
-use crate::library::{Book, CollectionSort, SortBy, SortDirection, ThumbnailSize};
+use crate::library::{Book, CollectionSort, ReadStatus, SortBy, SortDirection, ThumbnailSize};
 use crate::ui::components::{stat_badge, stat_badge_label, with_alpha};
 use crate::ui::theme::UiColors;
 use yomu::selection::Selection;
@@ -48,8 +48,6 @@ pub fn book_format_label(book: &Book) -> &'static str {
             "ZIP"
         } else if ext.eq_ignore_ascii_case("rar") {
             "RAR"
-        } else if ext.eq_ignore_ascii_case("pdf") {
-            "PDF"
         } else {
             "ARC"
         }
@@ -119,28 +117,61 @@ pub struct CachedBookMeta {
     pub series_tag: Option<SharedString>,
 }
 
+pub fn format_book_grid_subtitle(book: &Book) -> String {
+    let total = book.page_count;
+    if let Some(series) = book.series.as_deref() {
+        format!("{series} · {total} pages")
+    } else if book.opened {
+        format!("Page {} of {total}", book.display_page_number())
+    } else {
+        format!("{total} pages")
+    }
+}
+
+pub fn format_book_list_subtitle(book: &Book) -> String {
+    let total = book.page_count;
+    if book.opened {
+        format!(
+            "Page {} of {total} · {:.0}%",
+            book.display_page_number(),
+            book.progress() * 100.0
+        )
+    } else {
+        format!("{total} pages")
+    }
+}
+
+pub fn format_book_page_badge(book: &Book) -> Option<String> {
+    (book.opened && book.page_count > 0)
+        .then(|| format!("{}/{}", book.display_page_number(), book.page_count))
+}
+
+pub fn format_book_progress_pct(book: &Book) -> Option<String> {
+    book.opened
+        .then(|| format!("{:.0}%", book.progress() * 100.0))
+}
+
+pub fn format_folder_card_subtitle(count: usize) -> String {
+    format!(
+        "{count} {} · Series",
+        if count == 1 { "volume" } else { "volumes" }
+    )
+}
+
+pub fn format_folder_list_subtitle(count: usize) -> String {
+    format!(
+        "{count} {} · Series folder",
+        if count == 1 { "volume" } else { "volumes" }
+    )
+}
+
 impl CachedBookMeta {
     /// Builds cached render strings and paths for a book.
     pub fn from_book(book: &Book, cover_path: PathBuf) -> Self {
-        let total = book.page_count;
-        let current = book.display_page_number();
-        let progress = book.progress();
-        let grid_subtitle: SharedString = if let Some(series) = book.series.as_deref() {
-            format!("{series} · {total} pages").into()
-        } else if book.opened {
-            format!("Page {current} of {total}").into()
-        } else {
-            format!("{total} pages").into()
-        };
-        let list_subtitle: SharedString = if book.opened {
-            format!("Page {current} of {total} · {:.0}%", progress * 100.0).into()
-        } else {
-            format!("{total} pages").into()
-        };
-        let page_badge = (book.opened && total > 0).then(|| format!("{current}/{total}").into());
-        let progress_pct = book
-            .opened
-            .then(|| format!("{:.0}%", progress * 100.0).into());
+        let grid_subtitle: SharedString = format_book_grid_subtitle(book).into();
+        let list_subtitle: SharedString = format_book_list_subtitle(book).into();
+        let page_badge = format_book_page_badge(book).map(SharedString::from);
+        let progress_pct = format_book_progress_pct(book).map(SharedString::from);
         let series_tag = book
             .series
             .as_deref()
@@ -173,12 +204,8 @@ pub struct CachedFolderMeta {
 impl CachedFolderMeta {
     /// Builds cached render strings and paths for a folder group.
     pub fn new(key: &str, name: &str, count: usize, cover_path: PathBuf) -> Self {
-        let card_subtitle: SharedString = format!(
-            "{count} {} · Series",
-            if count == 1 { "volume" } else { "volumes" }
-        )
-        .into();
-        let list_subtitle: SharedString = format!("{count} volumes · Series folder").into();
+        let card_subtitle: SharedString = format_folder_card_subtitle(count).into();
+        let list_subtitle: SharedString = format_folder_list_subtitle(count).into();
         Self {
             key_arc: Arc::from(key),
             name_arc: Arc::from(name),
@@ -215,7 +242,6 @@ pub enum LibraryItem {
 #[derive(Clone, Default)]
 pub struct LibraryRowCache {
     pub mutation_seq: u64,
-    pub save_seq: u64,
     pub progress_seq: u64,
     pub books_len: usize,
     pub search_query: String,
@@ -235,10 +261,37 @@ pub struct LibraryRowCache {
 }
 
 impl LibraryRowCache {
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_logically_valid(
+        &self,
+        mutation_seq: u64,
+        progress_seq: u64,
+        books_len: usize,
+        search_query: &str,
+        sort_by: SortBy,
+        sort_direction: SortDirection,
+        group_series: bool,
+        open_group: Option<&str>,
+        view_mode_grid: bool,
+        thumb_size: ThumbnailSize,
+    ) -> bool {
+        self.cols > 0
+            && self.mutation_seq == mutation_seq
+            && self.progress_seq == progress_seq
+            && self.books_len == books_len
+            && self.search_query == search_query
+            && self.sort_by == sort_by
+            && self.sort_direction == sort_direction
+            && self.group_series == group_series
+            && self.open_group.as_deref() == open_group
+            && self.view_mode_grid == view_mode_grid
+            && self.thumb_size == thumb_size
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn is_valid(
         &self,
         mutation_seq: u64,
-        save_seq: u64,
         progress_seq: u64,
         books_len: usize,
         search_query: &str,
@@ -254,18 +307,18 @@ impl LibraryRowCache {
         gap: f32,
         pad_x: f32,
     ) -> bool {
-        self.mutation_seq == mutation_seq
-            && self.save_seq == save_seq
-            && self.progress_seq == progress_seq
-            && self.books_len == books_len
-            && self.search_query == search_query
-            && self.sort_by == sort_by
-            && self.sort_direction == sort_direction
-            && self.group_series == group_series
-            && self.open_group.as_deref() == open_group
-            && self.view_mode_grid == view_mode_grid
-            && self.thumb_size == thumb_size
-            && self.cols == cols
+        self.is_logically_valid(
+            mutation_seq,
+            progress_seq,
+            books_len,
+            search_query,
+            sort_by,
+            sort_direction,
+            group_series,
+            open_group,
+            view_mode_grid,
+            thumb_size,
+        ) && self.cols == cols
             && (self.card_w - card_w).abs() < 0.1
             && (self.cover_h - cover_h).abs() < 0.1
             && (self.gap - gap).abs() < 0.1
@@ -519,6 +572,7 @@ pub struct BookCardProps<'a> {
     pub radius: Pixels,
     pub border_px: f32,
     pub is_selected: bool,
+    pub is_focused: bool,
     pub colors: UiColors,
     pub meta: Option<&'a CachedBookMeta>,
 }
@@ -535,10 +589,9 @@ pub fn render_book_card(
     let radius = props.radius;
     let border_px = props.border_px;
     let is_selected = props.is_selected;
+    let is_focused = props.is_focused;
     let colors = props.colors;
     let progress = book.progress();
-    let total = book.page_count;
-    let current = book.display_page_number();
     let format_label = book_format_label(book);
     let title: SharedString = props
         .meta
@@ -547,15 +600,7 @@ pub fn render_book_card(
     let subtitle: SharedString = props
         .meta
         .map(|m| m.grid_subtitle.clone())
-        .unwrap_or_else(|| {
-            if let Some(series) = book.series.as_deref() {
-                format!("{series} · {total} pages").into()
-            } else if book.opened {
-                format!("Page {current} of {total}").into()
-            } else {
-                format!("{total} pages").into()
-            }
-        });
+        .unwrap_or_else(|| format_book_grid_subtitle(book).into());
 
     library_poster_tile((ElementId::from("manga-item"), book.id.as_str()), card_w)
         .role(gpui_kit::Role::ListItem)
@@ -570,13 +615,15 @@ pub fn render_book_card(
                 .h(px(cover_h))
                 .rounded(radius)
                 .bg(with_alpha(colors.surface, 0.5))
-                .border(px(if is_selected {
+                .border(px(if is_selected || is_focused {
                     border_px.max(2.0)
                 } else {
                     border_px.max(1.0)
                 }))
                 .border_color(if is_selected {
                     colors.accent.into()
+                } else if is_focused {
+                    with_alpha(colors.accent, 0.85)
                 } else {
                     with_alpha(colors.border, 0.5)
                 })
@@ -616,17 +663,19 @@ pub fn render_book_card(
                         .bg(with_alpha(colors.accent, 0.15))
                 }))
                 // 4. In-progress page indicator pill on cover
-                .children((book.opened && total > 0).then(|| {
-                    let page_badge = props
+                .children(
+                    props
                         .meta
                         .and_then(|m| m.page_badge.clone())
-                        .unwrap_or_else(|| format!("{current}/{total}").into());
-                    div()
-                        .absolute()
-                        .bottom_1p5()
-                        .right_1p5()
-                        .child(Tag::secondary().small().child(page_badge))
-                })),
+                        .or_else(|| format_book_page_badge(book).map(SharedString::from))
+                        .map(|page_badge| {
+                            div()
+                                .absolute()
+                                .bottom_1p5()
+                                .right_1p5()
+                                .child(Tag::secondary().small().child(page_badge))
+                        }),
+                ),
         )
         .child(
             div()
@@ -659,7 +708,9 @@ pub fn render_book_card(
                             let pct = props
                                 .meta
                                 .and_then(|m| m.progress_pct.clone())
-                                .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into());
+                                .unwrap_or_else(|| {
+                                    format_book_progress_pct(book).unwrap_or_default().into()
+                                });
                             Label::new(pct)
                                 .id((ElementId::from("card-pct"), book.id.as_str()))
                                 .text_xs()
@@ -687,6 +738,7 @@ pub fn render_book_list_row(
     radius: Pixels,
     _border_px: f32,
     is_selected: bool,
+    is_focused: bool,
     colors: UiColors,
     meta: Option<&CachedBookMeta>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -695,25 +747,19 @@ pub fn render_book_list_row(
     let (cover_w, cover_h) = crate::ui::components::list_thumbnail_dimensions(thumb_size);
     let row_height = crate::ui::components::list_row_height(thumb_size);
     let progress = book.progress();
-    let total = book.page_count;
-    let current = book.display_page_number();
     let display_title: SharedString = meta
         .map(|m| m.title.clone())
         .unwrap_or_else(|| book.title.clone().into());
-    let subtitle: SharedString = meta.map(|m| m.list_subtitle.clone()).unwrap_or_else(|| {
-        if book.opened {
-            format!("Page {current} of {total} · {:.0}%", progress * 100.0).into()
-        } else {
-            format!("{total} pages").into()
-        }
-    });
+    let subtitle: SharedString = meta
+        .map(|m| m.list_subtitle.clone())
+        .unwrap_or_else(|| format_book_list_subtitle(book).into());
     let thumb_radius = px(f32::from(radius).min(4.));
     let book_id = book.id.clone();
-    let pct_label: Option<SharedString> = book.opened.then(|| {
-        meta.and_then(|m| m.progress_pct.clone())
-            .unwrap_or_else(|| format!("{:.0}%", progress * 100.0).into())
-    });
+    let pct_label: Option<SharedString> = meta
+        .and_then(|m| m.progress_pct.clone())
+        .or_else(|| format_book_progress_pct(book).map(SharedString::from));
     let opened = book.opened;
+    let status = book.status();
 
     ListItem::new((ElementId::from("manga-item"), book.id.as_str()))
         .h(px(row_height))
@@ -721,6 +767,9 @@ pub fn render_book_list_row(
         .rounded(radius)
         .accessibility_label(display_title.clone())
         .selected(is_selected)
+        .when(is_focused && !is_selected, |this| {
+            this.border_1().border_color(colors.accent)
+        })
         .on_click(on_click)
         .suffix(move |_, _| {
             div()
@@ -748,12 +797,10 @@ pub fn render_book_list_row(
                                 .text_color(colors.muted),
                         )
                 }))
-                .child(if progress >= 1.0 {
-                    Tag::success().small().child("Completed")
-                } else if opened {
-                    Tag::primary().small().child("Reading")
-                } else {
-                    Tag::secondary().small().child("Unread")
+                .child(match status {
+                    ReadStatus::Finished => Tag::success().small().child("Completed"),
+                    ReadStatus::InProgress => Tag::primary().small().child("Reading"),
+                    ReadStatus::Unread => Tag::secondary().small().child("Unread"),
                 })
         })
         .child(
@@ -842,6 +889,7 @@ pub fn render_folder_card(
     radius: Pixels,
     border_px: f32,
     selection_state: GroupSelectionState,
+    is_focused: bool,
     colors: UiColors,
     meta: Option<&CachedFolderMeta>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -851,13 +899,9 @@ pub fn render_folder_card(
     let display_name: SharedString = meta
         .map(|m| m.name_shared.clone())
         .unwrap_or_else(|| group_name.to_string().into());
-    let subtitle: SharedString = meta.map(|m| m.card_subtitle.clone()).unwrap_or_else(|| {
-        format!(
-            "{count} {} · Series",
-            if count == 1 { "volume" } else { "volumes" }
-        )
-        .into()
-    });
+    let subtitle: SharedString = meta
+        .map(|m| m.card_subtitle.clone())
+        .unwrap_or_else(|| format_folder_card_subtitle(count).into());
 
     library_poster_tile((ElementId::from("folder"), group_key), card_w)
         .role(gpui_kit::Role::ListItem)
@@ -872,13 +916,15 @@ pub fn render_folder_card(
                 .h(px(cover_h))
                 .rounded(radius)
                 .bg(with_alpha(colors.surface, 0.5))
-                .border(px(if is_selected {
+                .border(px(if is_selected || is_focused {
                     border_px.max(2.0)
                 } else {
                     border_px.max(1.0)
                 }))
                 .border_color(if is_selected {
                     colors.accent.into()
+                } else if is_focused {
+                    with_alpha(colors.accent, 0.85)
                 } else {
                     with_alpha(colors.border, 0.5)
                 })
@@ -989,6 +1035,7 @@ pub fn render_folder_list_row(
     radius: Pixels,
     _border_px: f32,
     selection_state: GroupSelectionState,
+    is_focused: bool,
     colors: UiColors,
     meta: Option<&CachedFolderMeta>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
@@ -1002,7 +1049,7 @@ pub fn render_folder_list_row(
         .unwrap_or_else(|| group_name.to_string().into());
     let subtitle: SharedString = meta
         .map(|m| m.list_subtitle.clone())
-        .unwrap_or_else(|| format!("{count} volumes · Series folder").into());
+        .unwrap_or_else(|| format_folder_list_subtitle(count).into());
     let count_badge = meta.map(|m| m.count_badge.clone());
 
     ListItem::new((ElementId::from("folder-item"), group_key))
@@ -1012,6 +1059,10 @@ pub fn render_folder_list_row(
         .accessibility_label(display_name.clone())
         .selected(selection_state == GroupSelectionState::FullySelected)
         .secondary_selected(selection_state == GroupSelectionState::PartiallySelected)
+        .when(
+            is_focused && selection_state == GroupSelectionState::Unselected,
+            |this| this.border_1().border_color(colors.accent),
+        )
         .on_click(on_click)
         .suffix(move |_, _| {
             div()
@@ -1132,6 +1183,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         }
     }
 

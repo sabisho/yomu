@@ -58,6 +58,7 @@ impl UiColors {
 
     /// Whether the active theme background is in light mode (luminance >= 0.5).
     #[inline]
+    #[cfg(test)]
     pub fn is_light(&self) -> bool {
         self.background.l >= 0.5
     }

@@ -16,8 +16,8 @@ use gpui_kit::{
 use yomu::library::CollectionSort;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
-    open_shortcut_str, settings_shortcut_str, stat_badge,
+    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT,
+    button_radius, open_shortcut_str, settings_shortcut_str, stat_badge, toolbar_icon_button,
 };
 use super::theme::UiColors;
 
@@ -26,7 +26,6 @@ pub enum MainView {
     ContinueReading,
     AllManga,
     Details(String),
-    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,6 +37,8 @@ pub enum SidebarSection {
 
 pub struct SidebarProps {
     pub collapsed: bool,
+    pub width: Pixels,
+    pub show_narrow_close: bool,
     pub current_section: SidebarSection,
     pub continue_reading_count: usize,
     pub all_manga_count: usize,
@@ -144,6 +145,7 @@ pub fn render_sidebar(
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_import_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_import_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_close_narrow: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_select = std::rc::Rc::new(on_select);
     let on_change_collection_sort = std::rc::Rc::new(on_change_collection_sort);
@@ -158,8 +160,12 @@ pub fn render_sidebar(
 
     Sidebar::new("app-sidebar")
         .side(Side::Left)
-        .w(px(240.))
-        .collapsible(SidebarCollapsible::Offcanvas)
+        .w(props.width)
+        .collapsible(if props.show_narrow_close {
+            SidebarCollapsible::None
+        } else {
+            SidebarCollapsible::Offcanvas
+        })
         .collapsed(props.collapsed)
         .header(
             h_flex()
@@ -168,6 +174,7 @@ pub fn render_sidebar(
                 .when(cfg!(target_os = "macos"), |s| s.pl(px(80.)))
                 .when(!cfg!(target_os = "macos"), |s| s.px_2())
                 .items_center()
+                .when(props.show_narrow_close, |s| s.justify_between())
                 .when(!props.collapsed, |this| {
                     this.child(
                         h_flex()
@@ -195,6 +202,18 @@ pub fn render_sidebar(
                                     ),
                             ),
                     )
+                    .when(props.show_narrow_close, |this| {
+                        this.child(
+                            toolbar_icon_button(
+                                "sidebar-narrow-close",
+                                IconName::PanelLeft,
+                                "Hide sidebar",
+                                props.radius,
+                                on_close_narrow,
+                            )
+                            .debug_selector(|| "sidebar-narrow-close".into()),
+                        )
+                    })
                 })
                 .when(props.collapsed, |this| {
                     this.justify_center().child(
@@ -255,6 +274,7 @@ pub fn render_sidebar(
             let sort_cb = on_change_collection_sort.clone();
             let sort_tooltip: gpui_kit::SharedString =
                 format!("Sort collections: {}", current_sort.label()).into();
+            let sort_radius = button_radius(props.radius, CONTROL_HEIGHT_TOOLBAR);
             sidebar.child(AppSidebarGroup::Collections(
                 SidebarGroup::new("COLLECTIONS")
                     .collapsed(props.collapsed)
@@ -265,8 +285,8 @@ pub fn render_sidebar(
                             .child(
                                 Button::new("collections-sort-btn")
                                     .ghost()
-                                    .with_size(Size::Size(px(22.)))
-                                    .rounded(ButtonRounded::Size(px(4.)))
+                                    .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                                    .rounded(ButtonRounded::Size(sort_radius))
                                     .icon(Icon::new(IconName::ArrowUpDown).size(ICON_SIZE_COMPACT))
                                     .tooltip(sort_tooltip.clone())
                                     .accessibility_label(sort_tooltip.clone())

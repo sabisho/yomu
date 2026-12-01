@@ -641,6 +641,7 @@ mod tests {
             marks: std::collections::BTreeMap::new(),
             spread_overrides: std::collections::BTreeMap::new(),
             page_dimensions: std::sync::Arc::default(),
+            metadata: None,
         };
         library.add(book);
 

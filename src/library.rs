@@ -50,6 +50,15 @@ impl PageSpreadOverride {
             PageSpreadOverride::ForceSpread => "Force Double Spread",
         }
     }
+
+    /// Cycles to the next spread override mode (`Auto -> ForceSpread -> ForceSingle -> Auto`).
+    pub const fn next(self) -> Self {
+        match self {
+            PageSpreadOverride::Auto => PageSpreadOverride::ForceSpread,
+            PageSpreadOverride::ForceSpread => PageSpreadOverride::ForceSingle,
+            PageSpreadOverride::ForceSingle => PageSpreadOverride::Auto,
+        }
+    }
 }
 
 const MAX_SCAN_DEPTH: usize = 6;
@@ -243,6 +252,282 @@ fn try_dir_size_recursive(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Optional offline metadata parsed from `ComicInfo.xml` inside CBZ/ZIP archives or folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BookMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penciller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+}
+
+/// Parsed fields from an optional `ComicInfo.xml` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComicInfo {
+    pub title: Option<String>,
+    pub series: Option<String>,
+    pub number: Option<String>,
+    pub summary: Option<String>,
+    pub writer: Option<String>,
+    pub penciller: Option<String>,
+    pub publisher: Option<String>,
+    pub genres: Vec<String>,
+    pub year: Option<u16>,
+}
+
+impl ComicInfo {
+    pub fn into_book_metadata(self) -> Option<BookMetadata> {
+        let meta = BookMetadata {
+            number: self.number,
+            summary: self.summary,
+            writer: self.writer,
+            penciller: self.penciller,
+            publisher: self.publisher,
+            genres: self.genres,
+            year: self.year,
+        };
+        let is_empty = meta.number.is_none()
+            && meta.summary.is_none()
+            && meta.writer.is_none()
+            && meta.penciller.is_none()
+            && meta.publisher.is_none()
+            && meta.genres.is_empty()
+            && meta.year.is_none();
+        (!is_empty).then_some(meta)
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_closing_tag(body_lower: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let needle = format!("</{tag_name}");
+    let mut search_from = from;
+    while let Some(rel) = body_lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after_name = start + needle.len();
+        let rest = &body_lower[after_name..];
+        let ws_len = rest.len()
+            - rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .len();
+        if rest[ws_len..].starts_with('>') {
+            return Some((start, after_name + ws_len + 1));
+        }
+        search_from = after_name;
+    }
+    None
+}
+
+/// Safely parses `ComicInfo.xml` bytes (bounded by `archive::MAX_COMIC_INFO_BYTES`).
+/// Returns `None` on oversized, invalid UTF-8, missing `<ComicInfo>` root, or empty metadata.
+pub fn parse_comic_info_xml(bytes: &[u8]) -> Option<ComicInfo> {
+    if bytes.len() as u64 > archive::MAX_COMIC_INFO_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let lower = text.to_ascii_lowercase();
+    let mut search_root = 0usize;
+    let after_open = loop {
+        let rel = lower[search_root..].find("<comicinfo")?;
+        let start_open = search_root + rel;
+        let after_kw = start_open + "<comicinfo".len();
+        let next_byte = lower.as_bytes().get(after_kw).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let gt_rel = text[after_kw..].find('>')?;
+            break after_kw + gt_rel + 1;
+        }
+        search_root = after_kw;
+    };
+    let end_close = {
+        let needle = "</comicinfo";
+        let mut pos = lower.len();
+        loop {
+            let found = lower[after_open..pos].rfind(needle)? + after_open;
+            let after_kw = found + needle.len();
+            let rest = &lower[after_kw..];
+            let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.starts_with('>') {
+                break found;
+            }
+            pos = found;
+        }
+    };
+    let body = &text[after_open..end_close];
+    let body_lower = &lower[after_open..end_close];
+
+    let mut info = ComicInfo::default();
+    let mut i = 0usize;
+    while i < body.len() {
+        let Some(lt_rel) = body[i..].find('<') else {
+            break;
+        };
+        i += lt_rel;
+        if body[i..].starts_with("<!--") {
+            if let Some(end_c) = body[i + 4..].find("-->") {
+                i += 4 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        if body[i..].starts_with("<![CDATA[") {
+            if let Some(end_c) = body[i + 9..].find("]]>") {
+                i += 9 + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(gt_rel) = body[i..].find('>') else {
+            break;
+        };
+        let tag_raw = body[i + 1..i + gt_rel].trim();
+        i += gt_rel + 1;
+        if tag_raw.is_empty()
+            || tag_raw.starts_with('/')
+            || tag_raw.starts_with('?')
+            || tag_raw.starts_with('!')
+            || tag_raw.ends_with('/')
+        {
+            continue;
+        }
+        let tag_name = tag_raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if tag_name.is_empty() {
+            continue;
+        }
+
+        let trimmed_after_open = body[i..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let cleaned_owned: String;
+        let cleaned: &str;
+        if let Some(after_cdata_start) = trimmed_after_open.strip_prefix("<![CDATA[") {
+            let Some(cdata_end_rel) = after_cdata_start.find("]]>") else {
+                if let Some((_, after_gt)) = find_closing_tag(body_lower, i, &tag_name) {
+                    i = after_gt;
+                } else {
+                    i = body.len() - after_cdata_start.len();
+                }
+                continue;
+            };
+            let cdata_inner = &after_cdata_start[..cdata_end_rel];
+            let after_cdata_offset = body.len() - after_cdata_start.len() + cdata_end_rel + 3;
+            let Some((close_start, after_gt)) =
+                find_closing_tag(body_lower, after_cdata_offset, &tag_name)
+            else {
+                continue;
+            };
+            if !body[after_cdata_offset..close_start].trim().is_empty() {
+                i = after_gt;
+                continue;
+            }
+            i = after_gt;
+            cleaned = cdata_inner.trim();
+        } else {
+            let Some((close_start, after_gt)) = find_closing_tag(body_lower, i, &tag_name) else {
+                // Skip unclosed or malformed tag without discarding already-parsed or later fields.
+                continue;
+            };
+            let raw_val = &body[i..close_start];
+            i = after_gt;
+            if raw_val.contains('<') {
+                continue;
+            }
+            let val_trimmed = raw_val.trim();
+            if val_trimmed.is_empty() {
+                continue;
+            }
+            cleaned_owned = decode_xml_entities(val_trimmed);
+            cleaned = cleaned_owned.trim();
+        }
+        if cleaned.is_empty() {
+            continue;
+        }
+        match tag_name.as_str() {
+            "title" => info.title = Some(cleaned.to_string()),
+            "series" => info.series = Some(cleaned.to_string()),
+            "number" => info.number = Some(cleaned.to_string()),
+            "summary" => info.summary = Some(cleaned.to_string()),
+            "writer" => info.writer = Some(cleaned.to_string()),
+            "penciller" => info.penciller = Some(cleaned.to_string()),
+            "publisher" => info.publisher = Some(cleaned.to_string()),
+            "genre" => {
+                for g in cleaned.split(',') {
+                    let g = g.trim();
+                    if !g.is_empty() && !info.genres.iter().any(|x| x.eq_ignore_ascii_case(g)) {
+                        info.genres.push(g.to_string());
+                    }
+                }
+            }
+            "year" => {
+                if let Ok(y) = cleaned.parse::<u16>()
+                    && (1800..=3000).contains(&y)
+                {
+                    info.year = Some(y);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let has_any = info.title.is_some()
+        || info.series.is_some()
+        || info.number.is_some()
+        || info.summary.is_some()
+        || info.writer.is_some()
+        || info.penciller.is_some()
+        || info.publisher.is_some()
+        || !info.genres.is_empty()
+        || info.year.is_some();
+    has_any.then_some(info)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Book {
     pub id: String,
@@ -271,6 +556,9 @@ pub struct Book {
     /// Cached dimensions for archive entries: archive entry name -> (width, height).
     #[serde(default)]
     pub page_dimensions: Arc<BTreeMap<String, (u32, u32)>>,
+    /// Optional offline metadata parsed from `ComicInfo.xml` on import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Box<BookMetadata>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1159,6 +1447,21 @@ impl Library {
     /// Write `bytes` atomically to `dest` via a unique temporary file, `sync_all`,
     /// bounded `atomic_replace`, and Unix parent-directory sync.
     pub fn write_bytes_atomically(dest: &Path, tmp_prefix: &str, bytes: &[u8]) -> Result<()> {
+        Self::write_bytes_atomically_impl(dest, tmp_prefix, bytes, true)
+    }
+
+    /// Atomic temp-file write + rename for regenerable cache artifacts (such as cover thumbnails)
+    /// that do not require `fsync()` durability barriers.
+    pub fn write_cache_bytes_atomically(dest: &Path, tmp_prefix: &str, bytes: &[u8]) -> Result<()> {
+        Self::write_bytes_atomically_impl(dest, tmp_prefix, bytes, false)
+    }
+
+    fn write_bytes_atomically_impl(
+        dest: &Path,
+        tmp_prefix: &str,
+        bytes: &[u8],
+        durable_sync: bool,
+    ) -> Result<()> {
         use std::io::Write as _;
 
         let parent = dest
@@ -1204,8 +1507,10 @@ impl Library {
         let mut write_and_sync = || -> Result<()> {
             f.write_all(bytes)
                 .with_context(|| format!("writing to {}", tmp.display()))?;
-            f.sync_all()
-                .with_context(|| format!("synchronizing {}", tmp.display()))?;
+            if durable_sync {
+                f.sync_all()
+                    .with_context(|| format!("synchronizing {}", tmp.display()))?;
+            }
             Ok(())
         };
 
@@ -1219,10 +1524,12 @@ impl Library {
             return Err(err).with_context(|| format!("replacing {}", dest.display()));
         }
 
-        #[cfg(unix)]
-        {
-            if let Ok(dir_file) = fs::File::open(parent) {
-                let _ = dir_file.sync_all();
+        if durable_sync {
+            #[cfg(unix)]
+            {
+                if let Ok(dir_file) = fs::File::open(parent) {
+                    let _ = dir_file.sync_all();
+                }
             }
         }
 
@@ -1595,7 +1902,7 @@ pub fn ensure_covers_for_jobs_cancellable(
             for name in pages.iter().take(3) {
                 if let Ok(bytes) = archive::read_page(&job.path, job.kind, name)
                     && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
-                    && Library::write_bytes_atomically(&cover_path, "cover", &jpeg).is_ok()
+                    && Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg).is_ok()
                 {
                     built += 1;
                     break;
@@ -1731,6 +2038,7 @@ where
     }
 
     let mut seen = existing.clone();
+    let mut work: Vec<(PathBuf, SourceKind, Option<String>)> = Vec::new();
     for candidate in candidates {
         if is_cancelled(cancel) {
             return report;
@@ -1744,25 +2052,100 @@ where
             report.skipped += 1;
             continue;
         }
-        match build_book(&path, kind, group, dirs, cancel) {
-            Ok(book) => {
-                if is_cancelled(cancel) {
-                    dirs.remove_book_covers(&book.id);
-                    return report;
-                }
-                on_book(&book);
-                report.added.push(book);
+        work.push((path, kind, group));
+    }
+
+    if work.is_empty() {
+        return report;
+    }
+
+    if work.len() < 4 {
+        for (path, kind, group) in work {
+            if is_cancelled(cancel) {
+                break;
             }
-            Err(err) => {
-                if is_cancelled(cancel) {
-                    return report;
+            match build_book(&path, kind, group, dirs, cancel) {
+                Ok(book) => {
+                    if is_cancelled(cancel) {
+                        dirs.remove_book_covers(&book.id);
+                        break;
+                    }
+                    on_book(&book);
+                    report.added.push(book);
                 }
-                report
-                    .errors
-                    .push(format!("{}: {err:#}", display_name(&path)));
+                Err(err) => {
+                    if is_cancelled(cancel) {
+                        break;
+                    }
+                    report
+                        .errors
+                        .push(format!("{}: {err:#}", display_name(&path)));
+                }
             }
         }
+        return report;
     }
+
+    let worker_count = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 4)
+        .min(work.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, String, Result<Book>)>();
+    let mut indexed_added: Vec<(usize, Book)> = Vec::with_capacity(work.len());
+    let mut indexed_errors: Vec<(usize, String)> = Vec::new();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let work_ref = &work;
+            let next_ref = &next_idx;
+            scope.spawn(move || {
+                loop {
+                    if is_cancelled(cancel) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((path, kind, group)) = work_ref.get(idx) else {
+                        break;
+                    };
+                    let res = build_book(path, *kind, group.clone(), dirs, cancel);
+                    let label = display_name(path);
+                    if tx.send((idx, label, res)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        for (idx, label, res) in rx {
+            match res {
+                Ok(book) => {
+                    if is_cancelled(cancel) {
+                        dirs.remove_book_covers(&book.id);
+                        continue;
+                    }
+                    on_book(&book);
+                    indexed_added.push((idx, book));
+                }
+                Err(err) => {
+                    if !is_cancelled(cancel) {
+                        indexed_errors.push((idx, format!("{label}: {err:#}")));
+                    }
+                }
+            }
+        }
+    });
+
+    indexed_added.sort_by_key(|(idx, _)| *idx);
+    indexed_errors.sort_by_key(|(idx, _)| *idx);
+    report
+        .added
+        .extend(indexed_added.into_iter().map(|(_, book)| book));
+    report
+        .errors
+        .extend(indexed_errors.into_iter().map(|(_, err)| err));
     report
 }
 
@@ -1999,20 +2382,20 @@ fn build_book(
             let medium_path = dirs
                 .cover_dir(ThumbnailSize::Medium)
                 .join(format!("{id}.jpg"));
-            if Library::write_bytes_atomically(&medium_path, "cover", &jpeg).is_err() {
+            if Library::write_cache_bytes_atomically(&medium_path, "cover", &jpeg).is_err() {
                 continue;
             }
             let small_path = dirs
                 .cover_dir(ThumbnailSize::Small)
                 .join(format!("{id}.jpg"));
             if fs::hard_link(&medium_path, &small_path).is_err() {
-                let _ = Library::write_bytes_atomically(&small_path, "cover", &jpeg);
+                let _ = Library::write_cache_bytes_atomically(&small_path, "cover", &jpeg);
             }
             let large_path = dirs
                 .cover_dir(ThumbnailSize::Large)
                 .join(format!("{id}.jpg"));
             if fs::hard_link(&medium_path, &large_path).is_err() {
-                let _ = Library::write_bytes_atomically(&large_path, "cover", &jpeg);
+                let _ = Library::write_cache_bytes_atomically(&large_path, "cover", &jpeg);
             }
             cover_written = true;
             break;
@@ -2028,10 +2411,21 @@ fn build_book(
         bail!("could not decode a cover image");
     }
 
+    let comic_info =
+        archive::read_comic_info(path, kind).and_then(|raw| parse_comic_info_xml(&raw));
+    let title = comic_info
+        .as_ref()
+        .and_then(|c| c.title.clone())
+        .unwrap_or_else(|| title_for(path, kind));
+    let series = group.or_else(|| comic_info.as_ref().and_then(|c| c.series.clone()));
+    let metadata = comic_info
+        .and_then(ComicInfo::into_book_metadata)
+        .map(Box::new);
+
     Ok(Book {
         id,
-        title: title_for(path, kind),
-        series: group,
+        title,
+        series,
         path: path.to_path_buf(),
         kind,
         page_count: pages.len(),
@@ -2042,6 +2436,7 @@ fn build_book(
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata,
     })
 }
 
@@ -2176,6 +2571,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Arc::default(),
+            metadata: None,
         };
         assert_eq!(book.progress(), 0.0);
         book.opened = true;
@@ -2253,6 +2649,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Arc::default(),
+            metadata: None,
         }
     }
 
@@ -2411,6 +2808,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Arc::default(),
+            metadata: None,
         };
         book.spread_overrides
             .insert("page_02.jpg".into(), PageSpreadOverride::ForceSpread);
@@ -3447,6 +3845,7 @@ mod tests {
             last_read: None,
             marks: BTreeMap::new(),
             page_dimensions: Arc::new(BTreeMap::new()),
+            metadata: None,
             spread_overrides: BTreeMap::new(),
         };
         assert_eq!(book.display_page_number(), 0);
@@ -3927,6 +4326,196 @@ mod tests {
         assert!(
             !stale_old_tmp.exists(),
             "stale temp file from old timestamp/dead PID must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn comic_info_xml_parsing_security_and_compatibility() {
+        let valid = br#"<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo>
+  <!-- comment -->
+  <Title>Dusk &amp; Dawn</Title>
+  <Series>Twilight</Series>
+  <Number>03</Number>
+  <Summary><![CDATA[A story of <light> & shadow.]]></Summary>
+  <Writer>A. Author</Writer>
+  <Penciller>B. Artist</Penciller>
+  <Publisher>Indie Press</Publisher>
+  <Genre>Action, Drama, action</Genre>
+  <Year>2024</Year>
+  <UnknownNested><Sub>ignored</Sub></UnknownNested>
+</ComicInfo>"#;
+        let parsed = parse_comic_info_xml(valid).expect("valid ComicInfo.xml");
+        assert_eq!(parsed.title.as_deref(), Some("Dusk & Dawn"));
+        assert_eq!(parsed.series.as_deref(), Some("Twilight"));
+        assert_eq!(parsed.number.as_deref(), Some("03"));
+        assert_eq!(
+            parsed.summary.as_deref(),
+            Some("A story of <light> & shadow.")
+        );
+        assert_eq!(parsed.writer.as_deref(), Some("A. Author"));
+        assert_eq!(parsed.penciller.as_deref(), Some("B. Artist"));
+        assert_eq!(parsed.publisher.as_deref(), Some("Indie Press"));
+        assert_eq!(parsed.genres, vec!["Action", "Drama"]);
+        assert_eq!(parsed.year, Some(2024));
+
+        // Malformed / empty / missing root / oversized
+        assert!(parse_comic_info_xml(b"<ComicInfo><Title>Unclosed").is_none());
+        assert!(parse_comic_info_xml(b"<ComicInfo></ComicInfo>").is_none());
+        assert!(parse_comic_info_xml(b"<OtherRoot><Title>X</Title></OtherRoot>").is_none());
+        assert!(parse_comic_info_xml(&[0xff, 0xfe]).is_none());
+        let oversized = vec![b'a'; (archive::MAX_COMIC_INFO_BYTES as usize) + 1];
+        assert!(parse_comic_info_xml(&oversized).is_none());
+    }
+
+    #[test]
+    fn comic_info_xml_cdata_whitespace_and_malformed_tag_recovery() {
+        // Multiline, whitespace-padded CDATA with XML-like characters + whitespace before `>`
+        let xml = br#"<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Title>Vol. 1 </Title >
+  <Summary>
+    <![CDATA[
+      Line 1: <hero> & <rival>
+      Line 2: </Summary> fake close & literal &amp;
+    ]]>
+  </Summary >
+  <UnknownUnclosed>dangling text
+  <Writer>Valid Writer</Writer>
+  <Penciller>Unclosed penciller
+  <Publisher>Valid Press</Publisher>
+  <MalformedTitle>A < B</MalformedTitle>
+  <Year>2025</Year\t>
+</ComicInfo >"#;
+        // Replace literal `\t` with actual tab byte
+        let xml_str = String::from_utf8_lossy(xml).replace("\\t", "\t");
+        let parsed = parse_comic_info_xml(xml_str.as_bytes()).expect("recovers valid fields");
+        assert_eq!(parsed.title.as_deref(), Some("Vol. 1"));
+        assert_eq!(
+            parsed.summary.as_deref(),
+            Some("Line 1: <hero> & <rival>\n      Line 2: </Summary> fake close & literal &amp;")
+        );
+        assert_eq!(parsed.writer.as_deref(), Some("Valid Writer"));
+        assert_eq!(parsed.penciller, None);
+        assert_eq!(parsed.publisher.as_deref(), Some("Valid Press"));
+        assert_eq!(parsed.year, Some(2025));
+
+        // Unclosed known tag at end with no other valid fields still returns None.
+        assert!(parse_comic_info_xml(b"<ComicInfo><Summary>Only unclosed").is_none());
+        // Unclosed CDATA is skipped without discarding surrounding valid fields.
+        let unclosed_cdata = br#"<ComicInfo>
+  <Title>Keep Title</Title>
+  <Summary>
+    <![CDATA[never closed
+  </Summary>
+  <Writer>Keep Writer</Writer>
+</ComicInfo>"#;
+        let recovered = parse_comic_info_xml(unclosed_cdata).expect("skips malformed CDATA");
+        assert_eq!(recovered.title.as_deref(), Some("Keep Title"));
+        assert_eq!(recovered.summary, None);
+        assert_eq!(recovered.writer.as_deref(), Some("Keep Writer"));
+    }
+
+    #[test]
+    fn comic_info_cbz_import_precedence_and_backward_compatibility() {
+        let tmp = temp_dir("comicinfo-import");
+        let dirs = DataDirs::at(tmp.clone()).unwrap();
+        let group_dir = tmp.join("FolderSeries");
+        fs::create_dir_all(&group_dir).unwrap();
+
+        let make_cbz = |path: &Path, xml: Option<&[u8]>| {
+            let f = fs::File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            let mut png = Vec::new();
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([120, 120, 120, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            zw.start_file("001.png", opts).unwrap();
+            std::io::Write::write_all(&mut zw, &png).unwrap();
+            if let Some(xml_bytes) = xml {
+                zw.start_file("ComicInfo.xml", opts).unwrap();
+                std::io::Write::write_all(&mut zw, xml_bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        };
+
+        let standalone_cbz = tmp.join("standalone.cbz");
+        make_cbz(
+            &standalone_cbz,
+            Some(b"<ComicInfo><Title>Custom Title</Title><Series>XmlSeries</Series><Summary>Real summary</Summary></ComicInfo>"),
+        );
+        let grouped_cbz = group_dir.join("vol1.cbz");
+        make_cbz(
+            &grouped_cbz,
+            Some(b"<ComicInfo><Series>XmlSeries</Series><Writer>Writer X</Writer></ComicInfo>"),
+        );
+        let oversized_cbz = tmp.join("oversized.cbz");
+        let huge_xml = format!(
+            "<ComicInfo><Summary>{}</Summary></ComicInfo>",
+            "x".repeat((archive::MAX_COMIC_INFO_BYTES as usize) + 64)
+        );
+        make_cbz(&oversized_cbz, Some(huge_xml.as_bytes()));
+        let malformed_cbz = tmp.join("malformed.cbz");
+        make_cbz(&malformed_cbz, Some(b"<ComicInfo><Broken"));
+
+        let report = import_paths(
+            &[
+                standalone_cbz.clone(),
+                group_dir.clone(),
+                oversized_cbz.clone(),
+                malformed_cbz.clone(),
+            ],
+            &dirs,
+            &HashSet::new(),
+        );
+        assert_eq!(report.added.len(), 4);
+
+        let mut lib = Library::default();
+        for b in report.added {
+            lib.add(b);
+        }
+        let by_path = |p: &Path| lib.books().iter().find(|b| b.path == p).unwrap();
+
+        let b_standalone = by_path(&standalone_cbz);
+        assert_eq!(b_standalone.title, "Custom Title");
+        assert_eq!(b_standalone.series.as_deref(), Some("XmlSeries"));
+        assert_eq!(
+            b_standalone
+                .metadata
+                .as_ref()
+                .and_then(|m| m.summary.as_deref()),
+            Some("Real summary")
+        );
+
+        // Explicit folder group takes precedence over ComicInfo <Series>.
+        let b_grouped = by_path(&grouped_cbz);
+        assert_eq!(b_grouped.series.as_deref(), Some("FolderSeries"));
+        assert_eq!(
+            b_grouped
+                .metadata
+                .as_ref()
+                .and_then(|m| m.writer.as_deref()),
+            Some("Writer X")
+        );
+
+        // Oversized or malformed ComicInfo.xml never blocks import.
+        assert!(by_path(&oversized_cbz).metadata.is_none());
+        assert!(by_path(&malformed_cbz).metadata.is_none());
+
+        // Persistence round-trip preserves metadata, and legacy JSON without metadata loads cleanly.
+        lib.save(&dirs).unwrap();
+        let loaded = Library::load(&dirs).unwrap();
+        assert_eq!(
+            loaded
+                .get(&b_standalone.id)
+                .unwrap()
+                .metadata
+                .as_ref()
+                .and_then(|m| m.summary.as_deref()),
+            Some("Real summary")
         );
 
         let _ = fs::remove_dir_all(&tmp);

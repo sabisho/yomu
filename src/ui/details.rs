@@ -18,10 +18,11 @@ use gpui_kit::{
     ScrollHandle, Styled, Window, div, img, px,
 };
 use yomu::archive::SourceKind;
-use yomu::library::Book;
+use yomu::library::{Book, ReadStatus};
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, with_alpha,
+    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag,
+    with_alpha,
 };
 use super::theme::UiColors;
 
@@ -34,12 +35,12 @@ pub struct MangaDetailsProps<'a> {
     pub synopsis_expanded: bool,
     pub colors: UiColors,
     pub radius: Pixels,
+    pub border_px: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_manga_details(
     props: MangaDetailsProps,
-    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_continue_reading: impl Fn(&str, &mut Window, &mut App) + 'static,
     on_select_tab: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_toggle_synopsis: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -51,14 +52,21 @@ pub fn render_manga_details(
     let book_id_clone = book_id.clone();
 
     let display_title = book.title.as_str();
-    let subtitle = book.series.as_deref();
+    let meta = book.metadata.as_ref();
+    let subtitle: Option<String> = match (
+        book.series.as_deref(),
+        meta.and_then(|m| m.number.as_deref()),
+    ) {
+        (Some(s), Some(n)) => Some(format!("{s} · #{n}")),
+        (Some(s), None) => Some(s.to_string()),
+        (None, Some(n)) => Some(format!("#{n}")),
+        (None, None) => None,
+    };
 
-    let status_str = if book.is_finished() {
-        "Completed"
-    } else if book.opened {
-        "Reading"
-    } else {
-        "Unread"
+    let status_str = match book.status() {
+        ReadStatus::Finished => "Completed",
+        ReadStatus::InProgress => "Reading",
+        ReadStatus::Unread => "Unread",
     };
 
     let kind_str = match book.kind {
@@ -68,17 +76,11 @@ pub fn render_manga_details(
 
     let metadata_line = format!("Local · {kind_str} · {status_str}");
 
-    let genres = if let Some(series) = book.series.as_ref() {
-        vec![series.clone(), kind_str.to_string()]
-    } else {
-        vec!["Manga".to_string(), kind_str.to_string()]
-    };
-
-    let synopsis = if let Some(series) = book.series.as_ref() {
-        format!("Part of the {series} series. {} pages.", book.page_count)
-    } else {
-        format!("Imported local comic book. {} pages.", book.page_count)
-    };
+    let genres: Vec<String> = meta.map(|m| m.genres.clone()).unwrap_or_default();
+    let synopsis: Option<&str> = meta
+        .and_then(|m| m.summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let current_pos = book.display_page_number();
     let progress_val = book.progress();
@@ -94,22 +96,12 @@ pub fn render_manga_details(
         .flex()
         .flex_col()
         .gap_6()
-        // Top Back Navigation
-        .child(
-            div().flex().items_center().gap_2().child(
-                Button::new("details-back-btn")
-                    .ghost()
-                    .small()
-                    .icon(control_icon(IconName::ArrowLeft))
-                    .label("Back to Library")
-                    .on_click(on_back),
-            ),
-        )
         // Hero section: Left cover, right rich information
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap_8()
                 .child(
                     // Left: Cover Preview Card
@@ -120,8 +112,10 @@ pub fn render_manga_details(
                         .rounded(props.radius)
                         .overflow_hidden()
                         .shadow_lg()
-                        .border_1()
-                        .border_color(with_alpha(colors.border, 0.6))
+                        .when(props.border_px > 0.0, |s| {
+                            s.border(px(props.border_px))
+                                .border_color(with_alpha(colors.border, 0.6))
+                        })
                         .bg(with_alpha(colors.surface, 0.4))
                         .child(if props.cover_available {
                             img(props.cover_path.clone())
@@ -153,6 +147,7 @@ pub fn render_manga_details(
                     // Right: Title, Metadata, Synopsis, Action Buttons
                     div()
                         .flex_1()
+                        .min_w(px(240.))
                         .flex()
                         .flex_col()
                         .justify_between()
@@ -168,7 +163,7 @@ pub fn render_manga_details(
                                         .text_color(colors.foreground),
                                 )
                                 .children(subtitle.map(|sub| {
-                                    Label::new(sub.to_string())
+                                    Label::new(sub)
                                         .text_sm()
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(colors.muted)
@@ -179,14 +174,16 @@ pub fn render_manga_details(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted),
                                 )
-                                .child(
-                                    div().flex().flex_wrap().gap_1p5().pt_1().children(
-                                        genres
-                                            .iter()
-                                            .map(|g| genre_tag(g.as_str(), colors, props.radius)),
-                                    ),
-                                )
-                                .child(
+                                .when(!genres.is_empty(), |this| {
+                                    this.child(
+                                        div().flex().flex_wrap().gap_1p5().pt_1().children(
+                                            genres.iter().map(|g| {
+                                                genre_tag(g.as_str(), colors, props.radius)
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .children(synopsis.map(|summary| {
                                     Collapsible::new()
                                         .open(props.synopsis_expanded)
                                         .pt_2()
@@ -198,7 +195,7 @@ pub fn render_manga_details(
                                                 .line_height(px(18.))
                                                 .text_color(colors.foreground)
                                                 .when(!props.synopsis_expanded, |s| s.line_clamp(3))
-                                                .child(synopsis),
+                                                .child(summary.to_string()),
                                         )
                                         .child(
                                             div()
@@ -214,8 +211,8 @@ pub fn render_manga_details(
                                                         })
                                                         .on_click(on_toggle_synopsis),
                                                 ),
-                                        ),
-                                ),
+                                        )
+                                })),
                         )
                         // Action buttons row
                         .child(
@@ -227,6 +224,7 @@ pub fn render_manga_details(
                                 .child(
                                     Button::new("details-continue-btn")
                                         .primary()
+                                        .with_size(Size::Size(CONTROL_HEIGHT_PRIMARY))
                                         .label(if !props.book.opened {
                                             "Start Reading"
                                         } else if props.book.is_finished() {
@@ -234,7 +232,10 @@ pub fn render_manga_details(
                                         } else {
                                             "Continue Reading"
                                         })
-                                        .rounded(ButtonRounded::Medium)
+                                        .rounded(ButtonRounded::Size(button_radius(
+                                            props.radius,
+                                            CONTROL_HEIGHT_PRIMARY,
+                                        )))
                                         .tooltip("Start or resume reading")
                                         .on_click(move |_, window, cx| {
                                             on_continue_reading(&book_id, window, cx)
@@ -279,8 +280,9 @@ pub fn render_manga_details(
                         .p_4()
                         .rounded(props.radius)
                         .bg(with_alpha(colors.surface, 0.5))
-                        .border_1()
-                        .border_color(colors.border)
+                        .when(props.border_px > 0.0, |s| {
+                            s.border(px(props.border_px)).border_color(colors.border)
+                        })
                         .child(
                             DescriptionList::new()
                                 .layout(Axis::Vertical)
@@ -299,8 +301,9 @@ pub fn render_manga_details(
                         .p_4()
                         .rounded(props.radius)
                         .bg(with_alpha(colors.surface, 0.6))
-                        .border_1()
-                        .border_color(colors.border)
+                        .when(props.border_px > 0.0, |s| {
+                            s.border(px(props.border_px)).border_color(colors.border)
+                        })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -374,22 +377,37 @@ pub fn render_manga_details(
                     .p_4()
                     .rounded(props.radius)
                     .bg(with_alpha(colors.surface, 0.5))
-                    .border_1()
-                    .border_color(colors.border)
+                    .when(props.border_px > 0.0, |s| {
+                        s.border(px(props.border_px)).border_color(colors.border)
+                    })
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(
-                        DescriptionList::new()
+                    .child({
+                        let mut list = DescriptionList::new()
                             .layout(Axis::Vertical)
                             .columns(4)
                             .bordered(false)
                             .item("Added", added_str, 1)
                             .item("Last Read", last_read_str, 1)
                             .item("Marks", format!("{}", book.marks.len()), 1)
-                            .item("Source", kind_str, 1)
-                            .item("Location", location_str, 4),
-                    ),
+                            .item("Source", kind_str, 1);
+                        if let Some(m) = meta {
+                            if let Some(writer) = m.writer.as_deref() {
+                                list = list.item("Writer", writer.to_string(), 1);
+                            }
+                            if let Some(penciller) = m.penciller.as_deref() {
+                                list = list.item("Penciller", penciller.to_string(), 1);
+                            }
+                            if let Some(publisher) = m.publisher.as_deref() {
+                                list = list.item("Publisher", publisher.to_string(), 1);
+                            }
+                            if let Some(year) = m.year {
+                                list = list.item("Year", year.to_string(), 1);
+                            }
+                        }
+                        list.item("Location", location_str, 4)
+                    }),
             )
         })
         .into_any_element()

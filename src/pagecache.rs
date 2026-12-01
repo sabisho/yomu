@@ -415,6 +415,43 @@ fn detect_system_memory_budget() -> u64 {
     BUDGET_BYTES
 }
 
+/// Minimum steady-state reader texture budget (384 MiB).
+pub const MIN_READER_TEXTURE_BUDGET_BYTES: u64 = 384 * 1024 * 1024;
+
+/// Maximum steady-state reader texture budget (768 MiB) to bound combined CPU+VRAM residency
+/// on 4 GB VRAM systems while comfortably holding a 10-page Tier 4096 window (~447 MiB).
+pub const MAX_READER_TEXTURE_BUDGET_BYTES: u64 = 768 * 1024 * 1024;
+
+/// Returns the deterministic steady-state budget for decoded pages retained in `Reader.images`.
+///
+/// Scales as half of `system_memory_budget()` clamped to `[384 MiB, 768 MiB]` so combined
+/// CPU `RenderImage` + GPU `WgpuAtlas` residency stays bounded on 4 GB VRAM systems.
+pub fn reader_texture_budget() -> u64 {
+    (system_memory_budget() / 2).clamp(
+        MIN_READER_TEXTURE_BUDGET_BYTES,
+        MAX_READER_TEXTURE_BUDGET_BYTES,
+    )
+}
+
+/// Policy cap for estimated GPU VRAM consumed by standalone/mipmapped reader page textures.
+///
+/// Note: This is a conservative heuristic policy cap (`[384 MiB, 768 MiB]`), **not** live
+/// hardware VRAM telemetry from the graphics driver.
+pub fn reader_vram_budget() -> u64 {
+    reader_texture_budget()
+}
+
+/// Estimates the GPU VRAM footprint (in bytes) of a decoded reader page texture, accounting for
+/// the `+33.3%` mipmap chain overhead (`1 + 1/4 + 1/16 + ... ≈ 4/3`) when the page qualifies
+/// for standalone mipmapped GPU storage (`max(w, h) >= 1024 && min(w, h) >= 256`).
+pub fn estimated_gpu_texture_bytes(width: u32, height: u32, cpu_bytes: u64) -> u64 {
+    if width.max(height) >= 1024 && width.min(height) >= 256 {
+        (cpu_bytes.saturating_mul(4)).div_ceil(3)
+    } else {
+        cpu_bytes
+    }
+}
+
 /// Parses the total physical memory from `/proc/meminfo` contents and computes 1/8th of RAM,
 /// clamped between 512 MiB and 3.0 GiB.
 pub fn parse_meminfo_budget(meminfo: &str) -> Option<u64> {
@@ -464,6 +501,35 @@ pub fn prefetch_order(current: usize, total: usize) -> Vec<usize> {
     order
 }
 
+/// Monotonic prefetch order for sequential-stream archives (e.g. CBR/RAR) where backward jumps
+/// require reopening and rescanning from the start of the archive.
+///
+/// Emits `current` first, then all forward pages (`current + 1..=current + PREFETCH_AHEAD`) in
+/// ascending order (zero rewinds), then all behind pages (`current - PREFETCH_BEHIND..current`)
+/// in ascending order (at most one rewind).
+pub fn prefetch_order_monotonic(current: usize, total: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut order = Vec::with_capacity(1 + PREFETCH_AHEAD + PREFETCH_BEHIND);
+    if current < total {
+        order.push(current);
+    }
+    let ahead_end = current
+        .saturating_add(PREFETCH_AHEAD)
+        .min(total.saturating_sub(1));
+    let ahead_start = current.saturating_add(1);
+    if ahead_start <= ahead_end {
+        order.extend(ahead_start..=ahead_end);
+    }
+    let behind_start = current.saturating_sub(PREFETCH_BEHIND);
+    let behind_end = current.min(total);
+    if behind_start < behind_end {
+        order.extend(behind_start..behind_end);
+    }
+    order
+}
+
 /// Which cached pages to drop: everything outside the keep window, then (if still over `budget`)
 /// the pages furthest from `current`. The current page is never dropped.
 pub fn plan_eviction(entries: &[Entry], current: usize, budget: u64) -> Vec<usize> {
@@ -479,6 +545,9 @@ pub fn plan_eviction_with_keep(
     budget: u64,
     keep: &std::ops::RangeInclusive<usize>,
 ) -> Vec<usize> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
     let mut evict = Vec::new();
     let mut total: u64 = 0;
 
@@ -533,6 +602,17 @@ mod tests {
         assert_eq!(prefetch_order(98, 100), vec![98, 99, 97, 96, 95]);
         assert_eq!(prefetch_order(0, 1), vec![0]);
         assert_eq!(prefetch_order(0, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn prefetch_order_monotonic_avoids_interleaved_rewinds() {
+        assert_eq!(
+            prefetch_order_monotonic(10, 100),
+            vec![10, 11, 12, 13, 14, 15, 7, 8, 9]
+        );
+        assert_eq!(prefetch_order_monotonic(0, 100), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(prefetch_order_monotonic(99, 100), vec![99, 96, 97, 98]);
+        assert_eq!(prefetch_order_monotonic(0, 0), Vec::<usize>::new());
     }
 
     #[test]
@@ -671,6 +751,16 @@ mod tests {
         let b2 = system_memory_budget();
         assert_eq!(b1, b2);
         assert!((MIN_BUDGET_BYTES..=MAX_BUDGET_BYTES).contains(&b1));
+        let rb = reader_texture_budget();
+        assert!((MIN_READER_TEXTURE_BUDGET_BYTES..=MAX_READER_TEXTURE_BUDGET_BYTES).contains(&rb));
+        assert_eq!(reader_vram_budget(), rb);
+        // Covers (400x600) do not get mipmaps -> 1x bytes
+        assert_eq!(estimated_gpu_texture_bytes(400, 600, 960_000), 960_000);
+        // Standalone mipmapped page (1365x2048) -> ~4/3x bytes (+33.3% mip chain)
+        assert_eq!(
+            estimated_gpu_texture_bytes(1365, 2048, 12_000_000),
+            16_000_000
+        );
     }
 
     #[test]

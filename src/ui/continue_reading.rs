@@ -18,8 +18,8 @@ use gpui_kit::{
 use yomu::library::Book;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, button_radius, control_icon, genre_tag, render_empty_library_state,
-    with_alpha,
+    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag,
+    render_empty_library_state, with_alpha,
 };
 use super::theme::UiColors;
 
@@ -219,9 +219,17 @@ pub fn render_continue_reading_view(
                                                     .child(
                                                         Button::new("hero-continue-btn")
                                                             .primary()
+                                                            .with_size(Size::Size(
+                                                                CONTROL_HEIGHT_PRIMARY,
+                                                            ))
                                                             .icon(control_icon(IconName::Play))
                                                             .label("Continue Reading")
-                                                            .rounded(ButtonRounded::Medium)
+                                                            .rounded(ButtonRounded::Size(
+                                                                button_radius(
+                                                                    props.radius,
+                                                                    CONTROL_HEIGHT_PRIMARY,
+                                                                ),
+                                                            ))
                                                             .on_click(move |_, window, cx| {
                                                                 on_continue_hero(
                                                                     &hero_id, window, cx,

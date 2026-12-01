@@ -287,14 +287,6 @@ pub fn zoom_shortcut_str() -> &'static str {
     }
 }
 
-pub fn overlay_shade(colors: UiColors) -> gpui_kit::Hsla {
-    if colors.is_light() {
-        colors.foreground
-    } else {
-        colors.background
-    }
-}
-
 pub fn pill(row: Div, text: impl Into<SharedString>, _colors: UiColors, radius: Pixels) -> Div {
     row.flex()
         .justify_center()

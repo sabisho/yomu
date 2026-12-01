@@ -132,7 +132,73 @@ pub struct Decoded {
     pub orig: (u32, u32),
 }
 
-fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> {
+fn luma_to_bgra(luma: &[u8], w: u32, h: u32) -> Result<RgbaImage> {
+    let total = (w as usize).saturating_mul(h as usize);
+    let mut bgra = vec![0u8; total.saturating_mul(4)];
+    for (dst, &y) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(&luma[..total]) {
+        *dst = [y, y, y, 255];
+    }
+    RgbaImage::from_raw(w, h, bgra).context("expanded luma buffer has the wrong size")
+}
+
+fn rgb_to_bgra(rgb: &[u8], w: u32, h: u32) -> Result<RgbaImage> {
+    let total = (w as usize).saturating_mul(h as usize);
+    let mut bgra = vec![0u8; total.saturating_mul(4)];
+    for (dst, src) in bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&rgb.as_chunks::<3>().0[..total])
+    {
+        *dst = [src[2], src[1], src[0], 255];
+    }
+    RgbaImage::from_raw(w, h, bgra).context("expanded rgb buffer has the wrong size")
+}
+
+fn resize_luma(
+    luma: Vec<u8>,
+    w: u32,
+    h: u32,
+    nw: u32,
+    nh: u32,
+    filter: ResizeFilter,
+) -> Result<Vec<u8>> {
+    let src = FirImage::from_vec_u8(w, h, luma, PixelType::U8)?;
+    let mut dst = FirImage::new(nw, nh, PixelType::U8);
+    let resize_options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    RESIZER.with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &resize_options))?;
+    Ok(dst.into_vec())
+}
+
+/// Minimum scale factor at which reader decoding skips CPU `CatmullRom` resampling and lets
+/// the GPU's bilinear sampler handle the minor (<10%) downscale directly.
+pub const READER_NEAR_NATIVE_SCALE: f32 = 0.90;
+
+/// Conservative texture dimension ceiling (pixels) guaranteed to fit desktop GPU `max_texture_dimension_2d`.
+pub const MAX_READER_TEXTURE_DIM: u32 = 6144;
+
+fn should_resize(w: u32, h: u32, scale: f32, bypass_threshold: Option<f32>) -> Option<(u32, u32)> {
+    if scale >= 1.0 {
+        return None;
+    }
+    if let Some(min_scale) = bypass_threshold
+        && scale >= min_scale
+        && w <= MAX_READER_TEXTURE_DIM
+        && h <= MAX_READER_TEXTURE_DIM
+    {
+        return None;
+    }
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    ((nw, nh) != (w, h)).then_some((nw, nh))
+}
+
+fn decode_jpeg_fit_bgra(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    bypass_threshold: Option<f32>,
+) -> Result<Decoded> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
     decoder
@@ -148,57 +214,34 @@ fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded>
     }
 
     let is_luma = decoder.info().is_some_and(|info| info.components == 1);
+    if is_luma {
+        decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma));
+    }
     let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
-    let pixels = if is_luma {
-        let luma_options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
-        let mut luma_decoder = JpegDecoder::new_with_options(Cursor::new(bytes), luma_options);
-        luma_decoder
-            .decode()
-            .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?
-    } else {
-        decoder
-            .decode()
-            .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?
-    };
+    let target_dims = should_resize(w, h, scale, bypass_threshold);
+    let pixels = decoder
+        .decode()
+        .map_err(|e| anyhow::anyhow!("JPEG decode error: {e:?}"))?;
 
     let image = if is_luma {
-        let (tw, th, luma) = if scale < 1.0 {
-            let nw = ((w as f32 * scale).round() as u32).max(1);
-            let nh = ((h as f32 * scale).round() as u32).max(1);
-            if (nw, nh) == (w, h) {
-                (w, h, pixels)
-            } else {
-                let src = FirImage::from_vec_u8(w, h, pixels, PixelType::U8)?;
-                let mut dst = FirImage::new(nw, nh, PixelType::U8);
-                let resize_options = ResizeOptions::new()
-                    .resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom));
-                RESIZER
-                    .with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &resize_options))?;
-                (nw, nh, dst.into_vec())
-            }
+        let (tw, th, luma) = if let Some((nw, nh)) = target_dims {
+            (
+                nw,
+                nh,
+                resize_luma(pixels, w, h, nw, nh, ResizeFilter::CatmullRom)?,
+            )
         } else {
             (w, h, pixels)
         };
 
-        let mut bgra = Vec::with_capacity((tw as usize) * (th as usize) * 4);
-        for &y in &luma {
-            bgra.extend_from_slice(&[y, y, y, 255]);
-        }
-        RgbaImage::from_raw(tw, th, bgra).context("expanded luma buffer has the wrong size")?
-    } else if scale < 1.0 {
-        let nw = ((w as f32 * scale).round() as u32).max(1);
-        let nh = ((h as f32 * scale).round() as u32).max(1);
-        if (nw, nh) == (w, h) {
-            RgbaImage::from_raw(w, h, pixels).context("raw JPEG buffer has the wrong size")?
-        } else {
-            let src = FirImage::from_vec_u8(w, h, pixels, PixelType::U8x4)?;
-            let mut dst = FirImage::new(nw, nh, PixelType::U8x4);
-            let resize_options =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom));
-            RESIZER.with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &resize_options))?;
-            RgbaImage::from_raw(nw, nh, dst.into_vec())
-                .context("resized buffer has the wrong size")?
-        }
+        luma_to_bgra(&luma, tw, th)?
+    } else if let Some((nw, nh)) = target_dims {
+        let src = FirImage::from_vec_u8(w, h, pixels, PixelType::U8x4)?;
+        let mut dst = FirImage::new(nw, nh, PixelType::U8x4);
+        let resize_options =
+            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom));
+        RESIZER.with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &resize_options))?;
+        RgbaImage::from_raw(nw, nh, dst.into_vec()).context("resized buffer has the wrong size")?
     } else {
         RgbaImage::from_raw(w, h, pixels).context("raw JPEG buffer has the wrong size")?
     };
@@ -216,8 +259,23 @@ fn decode_jpeg_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded>
 ///
 /// The returned buffer is already **BGRA**, the channel order gpui expects.
 pub fn decode_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> {
+    decode_fit_bgra_with_policy(bytes, max_w, max_h, None)
+}
+
+/// Decode a reader page for `tier`, skipping CPU resampling when the image is already within
+/// 10% of `tier` (`scale >= 0.90`) and within `MAX_READER_TEXTURE_DIM`.
+pub fn decode_reader_fit_bgra(bytes: &[u8], tier: u32) -> Result<Decoded> {
+    decode_fit_bgra_with_policy(bytes, tier, tier, Some(READER_NEAR_NATIVE_SCALE))
+}
+
+fn decode_fit_bgra_with_policy(
+    bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+    bypass_threshold: Option<f32>,
+) -> Result<Decoded> {
     if bytes.starts_with(&[0xff, 0xd8]) {
-        match decode_jpeg_fit_bgra(bytes, max_w, max_h) {
+        match decode_jpeg_fit_bgra(bytes, max_w, max_h, bypass_threshold) {
             Ok(decoded) => return Ok(decoded),
             Err(e) => {
                 let msg = e.to_string();
@@ -235,21 +293,47 @@ pub fn decode_fit_bgra(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded> 
     }
     let alpha = img.color().has_alpha();
     let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+    let target_dims = should_resize(w, h, scale, bypass_threshold);
 
-    let mut rgba = img.into_rgba8();
-    if scale < 1.0 {
-        let nw = ((w as f32 * scale).round() as u32).max(1);
-        let nh = ((h as f32 * scale).round() as u32).max(1);
-        if (nw, nh) != (w, h) {
-            rgba = resize_rgba(rgba, nw, nh, ResizeFilter::CatmullRom, alpha)?;
+    let image = match img {
+        DynamicImage::ImageLuma8(luma_img) => {
+            let (tw, th, raw) = if let Some((nw, nh)) = target_dims {
+                (
+                    nw,
+                    nh,
+                    resize_luma(luma_img.into_raw(), w, h, nw, nh, ResizeFilter::CatmullRom)?,
+                )
+            } else {
+                (w, h, luma_img.into_raw())
+            };
+            luma_to_bgra(&raw, tw, th)?
         }
-    }
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
+        DynamicImage::ImageRgb8(rgb_img) => {
+            let (tw, th, resized) = if let Some((nw, nh)) = target_dims {
+                (
+                    nw,
+                    nh,
+                    resize_rgb(rgb_img, nw, nh, ResizeFilter::CatmullRom)?,
+                )
+            } else {
+                (w, h, rgb_img)
+            };
+            rgb_to_bgra(resized.as_raw(), tw, th)?
+        }
+        other => {
+            let mut rgba = other.into_rgba8();
+            if let Some((nw, nh)) = target_dims {
+                rgba = resize_rgba(rgba, nw, nh, ResizeFilter::CatmullRom, alpha)?;
+            }
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            rgba
+        }
+    };
 
     Ok(Decoded {
-        image: rgba,
+        image,
         orig: (w, h),
     })
 }
@@ -797,5 +881,53 @@ mod tests {
         assert_eq!(spx[0], spx[1]);
         assert_eq!(spx[1], spx[2]);
         assert_eq!(spx[3], 255);
+    }
+
+    #[test]
+    fn decode_reader_fit_bgra_bypasses_near_native_and_resizes_moderate_or_heavy() {
+        // 1. Near-1:1 PNG (1100x1600 at tier 1536 -> scale = 0.96 >= 0.90): bypasses CPU resize
+        let near_png = png(1100, 1600, Rgba([10, 20, 30, 255]));
+        let near_out = decode_reader_fit_bgra(&near_png, 1536).unwrap();
+        assert_eq!(near_out.orig, (1100, 1600));
+        assert_eq!(near_out.image.dimensions(), (1100, 1600));
+
+        // 2. Near-1:1 grayscale JPEG (1000x1100 at tier 1024 -> scale = 0.93 >= 0.90): bypasses CPU resize
+        let mut luma_bytes = Vec::new();
+        let raw_luma = vec![200u8; 1000 * 1100];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut luma_bytes, 90)
+            .encode(&raw_luma, 1000, 1100, ExtendedColorType::L8)
+            .unwrap();
+        let near_jpg = decode_reader_fit_bgra(&luma_bytes, 1024).unwrap();
+        assert_eq!(near_jpg.orig, (1000, 1100));
+        assert_eq!(near_jpg.image.dimensions(), (1000, 1100));
+
+        // 3. Moderate downscale (1200x1800 at tier 1024 -> scale = 0.569 < 0.90): resizes with CatmullRom
+        let mod_png = png(1200, 1800, Rgba([40, 80, 120, 255]));
+        let mod_out = decode_reader_fit_bgra(&mod_png, 1024).unwrap();
+        assert_eq!(mod_out.orig, (1200, 1800));
+        assert_eq!(mod_out.image.dimensions(), (683, 1024));
+
+        // 4. Upscaling never happens (600x900 at tier 2048 -> stays 600x900)
+        let small_png = png(600, 900, Rgba([1, 2, 3, 255]));
+        let small_out = decode_reader_fit_bgra(&small_png, 2048).unwrap();
+        assert_eq!(small_out.image.dimensions(), (600, 900));
+
+        // 5. Heavy downscale / 8K-like wide image (8000x400 at tier 2048 -> 2048x102)
+        let heavy_png = png(8000, 400, Rgba([5, 6, 7, 255]));
+        let heavy_out = decode_reader_fit_bgra(&heavy_png, 2048).unwrap();
+        assert_eq!(heavy_out.image.dimensions(), (2048, 102));
+
+        // 6. 4K, 8K, and 10K clamping respects MAX_READER_TEXTURE_DIM (6144px) at max tier
+        let uhd_4k = png(3840, 2160, Rgba([1, 2, 3, 255]));
+        let out_4k = decode_reader_fit_bgra(&uhd_4k, MAX_READER_TEXTURE_DIM).unwrap();
+        assert_eq!(out_4k.image.dimensions(), (3840, 2160));
+
+        let uhd_8k = png(7680, 4320, Rgba([1, 2, 3, 255]));
+        let out_8k = decode_reader_fit_bgra(&uhd_8k, MAX_READER_TEXTURE_DIM).unwrap();
+        assert_eq!(out_8k.image.dimensions(), (6144, 3456));
+
+        let uhd_10k = png(10000, 7000, Rgba([1, 2, 3, 255]));
+        let out_10k = decode_reader_fit_bgra(&uhd_10k, MAX_READER_TEXTURE_DIM).unwrap();
+        assert_eq!(out_10k.image.dimensions(), (6144, 4301));
     }
 }

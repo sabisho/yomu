@@ -208,9 +208,10 @@ fn overlay_kind(view: &Entity<Yomu>, cx: &mut VisualTestContext) -> &'static str
     view.read_with(cx, |this, _| match this.overlay {
         None => "none",
         Some(Overlay::Confirm(_)) => "confirm",
-        Some(Overlay::Properties(_)) => "properties",
+        Some(Overlay::Properties) => "properties",
         Some(Overlay::Series(_)) => "series",
         Some(Overlay::Settings) => "settings",
+        Some(Overlay::Help) => "help",
     })
 }
 
@@ -467,9 +468,11 @@ fn properties_dialog_lists_book_information(cx: &mut TestAppContext) {
     let id = fx.ids[0].clone();
     act(&view, cx, &id, BookAction::Properties);
     assert_eq!(overlay_kind(&view, cx), "properties");
-    let rows = view.read_with(cx, |this, _| match &this.overlay {
-        Some(Overlay::Properties(dialog)) => dialog.rows.clone(),
-        _ => Vec::new(),
+    let rows = view.read_with(cx, |this, _| {
+        this.library
+            .get(&id)
+            .map(yomu::menu::properties)
+            .unwrap_or_default()
     });
     let get = |name: &str| rows.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     assert_eq!(get("Pages").as_deref(), Some("5"));
@@ -1468,6 +1471,7 @@ fn test_reader(pages: usize, settings: &Settings) -> Reader {
         marks: Default::default(),
         spread_overrides: Default::default(),
         page_dimensions: Default::default(),
+        metadata: None,
     };
     let mut reader = Reader::new(&book, settings);
     reader.pages = Some(Arc::new((0..pages).map(|i| format!("{i}.png")).collect()));
@@ -3431,6 +3435,7 @@ fn dropdown_menu_interaction_and_selection(cx: &mut TestAppContext) {
     let btn = ui::settings_view::macos_dropdown_button(
         "test-dropdown",
         "Options",
+        px(8.),
         vec![
             ("Opt A".to_string(), "a".to_string(), true),
             ("Opt B".to_string(), "b".to_string(), false),
@@ -3767,8 +3772,9 @@ fn test_permanent_animation_policy(cx: &mut TestAppContext) {
 
     // 3. Settings UI renders cleanly without an animation disable switch
     view.update_in(cx, |this, window, cx| {
-        this.navigate_to(crate::ui::sidebar::MainView::Settings, cx);
+        this.open_settings(cx);
         let _settings_element = this.render_settings_content(window, cx);
+        this.close_overlay_window(window, cx);
     });
 
     // 4. Old configuration files containing `disable_animations` load safely with animations enabled
@@ -5909,6 +5915,7 @@ fn test_empty_archive_handling(cx: &mut TestAppContext) {
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Default::default(),
+        metadata: None,
     };
 
     view.update_in(cx, |this, window, cx| {
@@ -6306,9 +6313,11 @@ fn regression_properties_dialog_with_native_description_list(cx: &mut TestAppCon
     assert_eq!(overlay_kind(&view, cx), "properties");
 
     // 2. Verify all metadata rows are populated
-    let rows = view.read_with(cx, |this, _| match &this.overlay {
-        Some(Overlay::Properties(dialog)) => dialog.rows.clone(),
-        _ => Vec::new(),
+    let rows = view.read_with(cx, |this, _| {
+        this.library
+            .get(&id)
+            .map(yomu::menu::properties)
+            .unwrap_or_default()
     });
     let get = |name: &str| rows.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     assert_eq!(get("Pages").as_deref(), Some("5"));
@@ -7039,6 +7048,7 @@ fn sample_test_book(id: &str, title: &str) -> Book {
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     }
 }
 
@@ -7065,6 +7075,7 @@ fn batch_import_coalesces_saves_and_persists_on_finish(cx: &mut TestAppContext) 
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
     let book2 = Book {
         id: "batch_b2".into(),
@@ -7080,6 +7091,7 @@ fn batch_import_coalesces_saves_and_persists_on_finish(cx: &mut TestAppContext) 
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
     let book3 = Book {
         id: "batch_b3".into(),
@@ -7095,6 +7107,7 @@ fn batch_import_coalesces_saves_and_persists_on_finish(cx: &mut TestAppContext) 
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
 
     view.update(cx, |this, cx| {
@@ -7162,6 +7175,7 @@ fn batch_import_persists_on_cancellation(cx: &mut TestAppContext) {
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
 
     view.update(cx, |this, cx| {
@@ -7196,6 +7210,7 @@ fn test_batch_import_large_collection_durability_and_flush(cx: &mut TestAppConte
                 marks: BTreeMap::new(),
                 spread_overrides: BTreeMap::new(),
                 page_dimensions: Arc::default(),
+                metadata: None,
             };
             this.library.add(book);
             this.save_library_debounced(cx);
@@ -7348,6 +7363,7 @@ fn perf_stage3_continuous_reader_cache_benchmarks() {
                 marks: BTreeMap::new(),
                 spread_overrides: BTreeMap::new(),
                 page_dimensions: Arc::default(),
+                metadata: None,
             },
             &Settings {
                 continuous: true,
@@ -9145,7 +9161,7 @@ fn perf_stage6b_persistence_baseline() {
         let fx = fixture(&format!("perf-baseline-{count}"));
         let dirs = fx.dirs.clone();
 
-        let mut lib = Library::default();
+        let mut lib = Library::load_metadata(&dirs).unwrap();
         for i in 0..count {
             let mut b = sample_test_book(
                 &format!("book_{count}_{i}"),
@@ -9334,6 +9350,7 @@ fn test_reader_cbr_session_lifecycle_and_direct_book_switch(cx: &mut TestAppCont
         marks: Default::default(),
         spread_overrides: Default::default(),
         page_dimensions: Arc::new(Default::default()),
+        metadata: None,
     };
     let cbr_id = cbr_book.id.clone();
 
@@ -9433,6 +9450,7 @@ fn test_stage7_reader_page_counter_string_caching() {
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
     let settings = Settings::default();
     let mut reader = Reader::new(&book, &settings);
@@ -9473,6 +9491,7 @@ fn test_stage7_continuous_layout_in_place_buffer_reuse() {
         marks: BTreeMap::new(),
         spread_overrides: BTreeMap::new(),
         page_dimensions: Arc::default(),
+        metadata: None,
     };
     let settings = Settings {
         continuous: true,
@@ -9632,6 +9651,7 @@ fn perf_stage7_animation_scrolling_rendering_breakdown(cx: &mut TestAppContext) 
                 marks: BTreeMap::new(),
                 spread_overrides: BTreeMap::new(),
                 page_dimensions: Arc::default(),
+                metadata: None,
             },
             &Settings {
                 continuous: true,
@@ -10217,8 +10237,14 @@ fn test_manga_details_collapsible_synopsis_toggle_and_state_preservation(cx: &mu
     let (view, cx) = launch(&fx, cx);
     let id = fx.ids[0].clone();
 
-    // 1. Initial navigation to Details view
+    // 1. Attach authentic synopsis metadata and navigate to Details view
     view.update_in(cx, |this, _, cx| {
+        if let Some(book) = this.library.books_mut().iter_mut().find(|b| b.id == id) {
+            book.metadata = Some(Box::new(yomu::library::BookMetadata {
+                summary: Some("Authentic synopsis for collapsible toggle test.".into()),
+                ..Default::default()
+            }));
+        }
         this.navigate_to(ui::sidebar::MainView::Details(id.clone()), cx);
     });
     cx.run_until_parked();
@@ -11360,6 +11386,7 @@ fn test_sidebar_collections_large_list_and_independent_scroll(cx: &mut TestAppCo
                 marks: Default::default(),
                 spread_overrides: Default::default(),
                 page_dimensions: Default::default(),
+                metadata: None,
             });
         }
         cx.notify();
@@ -11396,4 +11423,1058 @@ fn test_sidebar_collections_large_list_and_independent_scroll(cx: &mut TestAppCo
         settings_before.origin.y, settings_after.origin.y,
         "scrolling collections must not move the anchored Settings footer"
     );
+}
+
+#[gpui_kit::test]
+fn phase1_settings_modal_and_collections_scroll_consistency(cx: &mut TestAppContext) {
+    let fx = fixture("phase1-scroll");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update_in(cx, |this, window, cx| {
+        this.open_settings_window(window, cx);
+        assert!(matches!(this.overlay, Some(Overlay::Settings)));
+        this.settings_scroll
+            .set_offset(gpui_kit::point(px(0.), px(-42.)));
+        assert_eq!(
+            this.current_scroll_handle().offset(),
+            gpui_kit::point(px(0.), px(-42.)),
+            "current_scroll_handle must target settings_scroll while Settings modal is open"
+        );
+
+        let wheel = gpui_kit::ScrollEvent {
+            position: gpui_kit::point(gpui_kit::px(400.), gpui_kit::px(300.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-48.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: Default::default(),
+        };
+        this.handle_ui_scroll(&wheel, false, cx);
+        if !ui::scroll::PlatformScrollController::has_native_momentum() {
+            assert!(
+                this.library_scroll_controller.is_awaiting_release(),
+                "Settings modal wheel events must feed library_scroll_controller"
+            );
+        }
+
+        this.close_overlay_window(window, cx);
+        assert!(this.overlay.is_none());
+        assert!(!this.library_scroll_controller.is_awaiting_release());
+
+        this.handle_ui_scroll(&wheel, true, cx);
+        if !ui::scroll::PlatformScrollController::has_native_momentum() {
+            assert!(
+                this.collections_scroll_controller.is_awaiting_release(),
+                "Sidebar collections wheel events must feed collections_scroll_controller"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn phase3_consolidation_helpers_and_async_reveal(cx: &mut TestAppContext) {
+    // 1. PageSpreadOverride::next() cycles deterministically
+    assert_eq!(
+        PageSpreadOverride::Auto.next(),
+        PageSpreadOverride::ForceSpread
+    );
+    assert_eq!(
+        PageSpreadOverride::ForceSpread.next(),
+        PageSpreadOverride::ForceSingle
+    );
+    assert_eq!(
+        PageSpreadOverride::ForceSingle.next(),
+        PageSpreadOverride::Auto
+    );
+
+    // 2. Folder subtitle formatting singularizes 1 volume in both card and list modes
+    assert_eq!(
+        ui::library_view::format_folder_card_subtitle(1),
+        "1 volume · Series"
+    );
+    assert_eq!(
+        ui::library_view::format_folder_list_subtitle(1),
+        "1 volume · Series folder"
+    );
+    assert_eq!(
+        ui::library_view::format_folder_list_subtitle(3),
+        "3 volumes · Series folder"
+    );
+
+    // 3. RevealFile checks missing files asynchronously and records missing_book_ids
+    let fx = fixture("phase3-reveal");
+    let (view, cx) = launch(&fx, cx);
+    let id = fx.ids[0].clone();
+    std::fs::remove_file(&fx.files[0]).unwrap();
+    act(&view, cx, &id, BookAction::RevealFile);
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        assert!(this.missing_book_ids.contains(&id));
+        assert!(
+            this.toast
+                .as_deref()
+                .is_some_and(|t| t.contains("missing from disk"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn narrow_window_sidebar_shows_exclusive_and_collapses_on_action(cx: &mut TestAppContext) {
+    let fx = fixture("narrow-sidebar");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Resize below the 720px breakpoint: sidebar auto-collapses, main content visible.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(600.), gpui_kit::px(800.)));
+    cx.run_until_parked();
+    view.read_with(cx, |this, _| {
+        assert!(this.narrow_window);
+        assert!(!this.narrow_sidebar_open);
+    });
+    assert!(cx.debug_bounds("main-view-content").is_some());
+    assert!(cx.debug_bounds("sidebar-narrow-close").is_none());
+
+    // 2. Clicking the sidebar toggle shows only the sidebar (exclusive) and hides main content.
+    let toggle = cx
+        .debug_bounds("toolbar-sidebar-toggle")
+        .expect("toolbar-sidebar-toggle must be visible in narrow mode");
+    click(cx, toggle.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(this.narrow_window);
+        assert!(this.narrow_sidebar_open);
+    });
+    assert!(cx.debug_bounds("sidebar-narrow-close").is_some());
+    assert!(cx.debug_bounds("main-view-content").is_none());
+
+    // 3. Clicking the narrow-mode close button collapses the sidebar and restores main content.
+    let close_btn = cx
+        .debug_bounds("sidebar-narrow-close")
+        .expect("sidebar-narrow-close must be visible when narrow sidebar is open");
+    click(cx, close_btn.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(!this.narrow_sidebar_open);
+    });
+    assert!(cx.debug_bounds("main-view-content").is_some());
+    assert!(cx.debug_bounds("sidebar-narrow-close").is_none());
+
+    // 4. Clicking a sidebar item (Settings) collapses the sidebar and performs the action.
+    let toggle = cx.debug_bounds("toolbar-sidebar-toggle").unwrap();
+    click(cx, toggle.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let settings_btn = cx
+        .debug_bounds("sidebar-settings-btn")
+        .expect("sidebar-settings-btn must be visible when narrow sidebar is open");
+    click(cx, settings_btn.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(!this.narrow_sidebar_open);
+        assert!(matches!(this.overlay, Some(Overlay::Settings)));
+    });
+    assert!(cx.debug_bounds("main-view-content").is_some());
+
+    // 5. Close settings, reopen narrow sidebar, and press Escape to collapse.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toolbar-sidebar-toggle").unwrap();
+    click(cx, toggle.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("main-view-content").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(!this.narrow_sidebar_open);
+    });
+    assert!(cx.debug_bounds("main-view-content").is_some());
+
+    // 6. Resizing back to wide mode clears narrow_window and narrow_sidebar_open.
+    let toggle = cx.debug_bounds("toolbar-sidebar-toggle").unwrap();
+    click(cx, toggle.center(), MouseButton::Left);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(800.)));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    view.read_with(cx, |this, _| {
+        assert!(!this.narrow_window);
+        assert!(!this.narrow_sidebar_open);
+    });
+    assert!(cx.debug_bounds("main-view-content").is_some());
+    assert!(cx.debug_bounds("sidebar-narrow-close").is_none());
+}
+
+#[gpui_kit::test]
+fn settings_dialog_adapts_layout_and_size_for_narrow_windows(cx: &mut TestAppContext) {
+    let fx = fixture("settings-adaptive");
+    let (view, cx) = launch(&fx, cx);
+
+    // 1. Wide window: Settings uses the left Sidebar and hides compact TabBar.
+    cx.simulate_keystrokes("ctrl-,");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("settings-sidebar").is_some());
+    assert!(cx.debug_bounds("settings-compact-tabs").is_none());
+    let wide_dialog = cx.debug_bounds("dialog-0").unwrap();
+    let wide_scroll_child = cx
+        .debug_bounds("settings-scroll-child")
+        .expect("settings-scroll-child must be visible in wide Settings");
+    assert!(wide_scroll_child.right() <= wide_dialog.right());
+
+    // 2. Resize to narrow and short window: Settings switches to compact TabBar and fits viewport.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(520.), gpui_kit::px(400.)));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("settings-compact-tabs").is_some());
+    assert!(cx.debug_bounds("settings-sidebar").is_none());
+
+    let dialog_bounds = cx
+        .debug_bounds("dialog-0")
+        .expect("Settings dialog-0 must remain painted after narrow resize");
+    let viewport = view.update_in(cx, |_, window, _| window.viewport_size());
+    assert!(
+        dialog_bounds.size.width <= viewport.width,
+        "Settings dialog width {:?} must fit within viewport width {:?}",
+        dialog_bounds.size.width,
+        viewport.width
+    );
+    assert!(
+        dialog_bounds.size.height <= viewport.height,
+        "Settings dialog height {:?} must fit within viewport height {:?}",
+        dialog_bounds.size.height,
+        viewport.height
+    );
+
+    let narrow_scroll_child = cx
+        .debug_bounds("settings-scroll-child")
+        .expect("settings-scroll-child must be visible in compact Settings");
+    assert!(
+        narrow_scroll_child.right() <= dialog_bounds.right(),
+        "settings-scroll-child right {:?} must not clip past dialog right {:?}",
+        narrow_scroll_child.right(),
+        dialog_bounds.right()
+    );
+
+    // 3. Verify Shortcuts and About tabs also stay within dialog bounds in compact mode.
+    for tab in [
+        ui::overlays::SettingsTab::Shortcuts,
+        ui::overlays::SettingsTab::About,
+    ] {
+        view.update(cx, |this, cx| {
+            this.settings_tab = tab;
+            cx.notify();
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let tab_child = cx
+            .debug_bounds("settings-scroll-child")
+            .expect("settings-scroll-child must be visible across compact tabs");
+        assert!(
+            tab_child.right() <= dialog_bounds.right(),
+            "Tab {tab:?} overflowed dialog right: {:?} > {:?}",
+            tab_child.right(),
+            dialog_bounds.right()
+        );
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "Phase C benchmark: measures RenderImage creation & atlas paint/drop across 2048, 4096, 6144"]
+fn perf_phase_c_upload_sizes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let fx = fixture("phase-c-upload");
+    let dirs = fx.dirs.clone();
+    let view = cx.add_window(|window, cx| Yomu::with_dirs(dirs, window, cx));
+
+    for dim in [2048u32, 4096u32, 6144u32] {
+        let mut raw = vec![0x7fu8; (dim as usize) * (dim as usize) * 4];
+        for px in raw.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let rgba = image::RgbaImage::from_raw(dim, dim, raw).unwrap();
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+        let bytes_mb = (dim as f64) * (dim as f64) * 4.0 / (1024.0 * 1024.0);
+
+        let mut paint_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = view.update(cx, |_, window, _| {
+                let _ = window.drop_image(img.clone());
+            });
+            paint_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        paint_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[Phase C RenderImage {dim}x{dim} ({bytes_mb:.1} MiB)] drop_image median: {:.3} ms",
+            paint_ms[2]
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn test_phase_d1_interactive_workflows_and_budget_pressure(cx: &mut TestAppContext) {
+    let fx = fixture("phase_d1_interactive");
+    let (view, cx) = launch(&fx, cx);
+    view.update_in(cx, |this, _, _| {
+        this.library.settings_mut().vim_mode = true;
+    });
+
+    for cycle in 0..3 {
+        open_book_by_index(&fx, &view, cx, cycle % fx.ids.len().max(1));
+        settle_animations(&view, cx);
+
+        // Single-page rapid navigation
+        cx.simulate_keystrokes("right right left");
+        settle_animations(&view, cx);
+
+        // Toggle double-page spread and navigate
+        cx.simulate_keystrokes("d right left d");
+        settle_animations(&view, cx);
+
+        // Toggle continuous mode, scroll/step, and toggle back
+        view.update_in(cx, |this, _, cx| {
+            this.set_continuous(Some(true), cx);
+        });
+        cx.simulate_keystrokes("down down up");
+        settle_animations(&view, cx);
+        view.update_in(cx, |this, _, cx| {
+            this.set_continuous(Some(false), cx);
+        });
+
+        // Rapid zoom-in / zoom-out, fit-mode cycle, and reset
+        cx.simulate_keystrokes("= = - f");
+        view.update_in(cx, |this, _, cx| {
+            this.reset_zoom(cx);
+        });
+        settle_animations(&view, cx);
+
+        with_reader(&view, cx, |r| {
+            let est_vram: u64 = r
+                .images
+                .values()
+                .map(|p| {
+                    let s = p.image.size(0);
+                    yomu::pagecache::estimated_gpu_texture_bytes(
+                        s.width.0.max(0) as u32,
+                        s.height.0.max(0) as u32,
+                        p.bytes,
+                    )
+                })
+                .sum();
+            assert!(
+                est_vram <= yomu::pagecache::reader_vram_budget() + 128 * 1024 * 1024,
+                "estimated GPU VRAM ({est_vram}) exceeded reader_vram_budget() + single spread slack"
+            );
+        });
+
+        view.update_in(cx, |this, window, cx| {
+            this.close_book(window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |this, window, _| {
+            assert!(this.reader.is_none());
+            this.drain_garbage(window);
+            assert!(this.garbage.is_empty());
+        });
+    }
+}
+
+#[test]
+#[ignore = "Phase F per-stage cold decode & filter benchmark"]
+fn perf_phase_f_cold_page_breakdown() {
+    use fast_image_resize::{
+        FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::Image as FirImage,
+    };
+    use image::{DynamicImage, ImageFormat, Luma, Rgb, RgbImage};
+    use std::io::Cursor;
+    use std::time::Instant;
+    use yomu::imaging::{decode_fit_bgra, decode_reader_fit_bgra};
+
+    let (w, h) = (2400u32, 3600u32);
+    // Build a realistic composite manga image (screentone + line art + gradient)
+    let mut rgb = RgbImage::new(w, h);
+    let mut luma = image::GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if y < h / 3 {
+                if (x + y) % 2 == 0 { 240 } else { 20 }
+            } else if y < 2 * h / 3 {
+                if (x as i32 - y as i32).rem_euclid(29) <= 1 {
+                    15
+                } else {
+                    248
+                }
+            } else {
+                ((x * 230) / w) as u8
+            };
+            luma.put_pixel(x, y, Luma([v]));
+            rgb.put_pixel(
+                x,
+                y,
+                Rgb([
+                    v,
+                    v.saturating_sub(((y * 20) / h) as u8),
+                    v.saturating_sub(((x * 15) / w) as u8),
+                ]),
+            );
+        }
+    }
+
+    let encode_fmt = |img: &DynamicImage, fmt: ImageFormat| -> Vec<u8> {
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), fmt).unwrap();
+        buf
+    };
+
+    let dyn_rgb = DynamicImage::ImageRgb8(rgb.clone());
+    let dyn_luma = DynamicImage::ImageLuma8(luma.clone());
+    let jpg_color = encode_fmt(&dyn_rgb, ImageFormat::Jpeg);
+    let jpg_luma = encode_fmt(&dyn_luma, ImageFormat::Jpeg);
+    let png_color = encode_fmt(&dyn_rgb, ImageFormat::Png);
+    let png_luma = encode_fmt(&dyn_luma, ImageFormat::Png);
+    let webp_color = encode_fmt(&dyn_rgb, ImageFormat::WebP);
+    let gif_color = encode_fmt(&dyn_rgb, ImageFormat::Gif);
+
+    println!("=== Phase F Cold Decode Breakdown (2400x3600 -> Tier 2048) ===");
+    for (name, bytes) in [
+        ("JPEG Color", &jpg_color),
+        ("JPEG Luma", &jpg_luma),
+        ("PNG Color", &png_color),
+        ("PNG Luma", &png_luma),
+        ("WebP Color", &webp_color),
+        ("GIF Color", &gif_color),
+    ] {
+        let mut samples = Vec::new();
+        let mut out_dims = (0, 0);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let dec = decode_reader_fit_bgra(bytes, 2048).unwrap();
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            out_dims = (dec.image.width(), dec.image.height());
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "{name:12} ({:6.1} KiB) -> {}x{}: median={:.2} ms (min={:.2}, max={:.2})",
+            bytes.len() as f64 / 1024.0,
+            out_dims.0,
+            out_dims.1,
+            samples[2],
+            samples[0],
+            samples[4]
+        );
+    }
+
+    // Compare CPU filters vs Full-Res decode (no CPU resize)
+    println!("\n=== Phase F JPEG Color Stage Isolation (2400x3600 -> 1365x2048) ===");
+    let t_full = Instant::now();
+    let full_dec = decode_fit_bgra(&jpg_color, 6144, 6144).unwrap();
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Full-res JPEG decode (no resize): {:.2} ms ({:.1} MiB BGRA)",
+        full_ms,
+        full_dec.image.as_raw().len() as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut raw = full_dec.image.as_raw().clone();
+    let mut resizer = Resizer::new();
+    for (fname, filter) in [
+        ("CatmullRom", FirFilter::CatmullRom),
+        ("Mitchell", FirFilter::Mitchell),
+        ("Bilinear", FirFilter::Bilinear),
+        ("Box", FirFilter::Box),
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let src = FirImage::from_slice_u8(w, h, &mut raw, PixelType::U8x4).unwrap();
+            let mut dst = FirImage::new(1365, 2048, PixelType::U8x4);
+            let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+            let t0 = Instant::now();
+            resizer.resize(&src, &mut dst, &opts).unwrap();
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!("{fname:12} resize only: median={:.2} ms", times[2]);
+    }
+}
+
+#[gpui_kit::test]
+fn test_phase_g1_details_toolbar_back_navigation(cx: &mut TestAppContext) {
+    let fx = fixture("phase_g1_details_back");
+    let (view, cx) = launch(&fx, cx);
+    let book_id = fx.ids[0].clone();
+
+    view.update_in(cx, |this, _, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(book_id), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("group-back").is_some(),
+        "toolbar group-back should be visible in Details view"
+    );
+
+    let back_bounds = cx.debug_bounds("group-back").unwrap();
+    cx.simulate_mouse_move(back_bounds.center(), None, Modifiers::none());
+    cx.simulate_click(back_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    view.update_in(cx, |this, _, _| {
+        assert!(
+            !matches!(this.active_view, ui::sidebar::MainView::Details(_)),
+            "clicking toolbar group-back should navigate out of Details view"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_phase_g2_library_keyboard_navigation_and_selection(cx: &mut TestAppContext) {
+    let fx = fixture("phase_g2_lib_nav");
+    let (view, cx) = launch(&fx, cx);
+
+    view.update_in(cx, |this, _, cx| {
+        this.library.settings_mut().vim_mode = true;
+        this.library.settings_mut().group_series = false;
+        this.navigate_to(ui::sidebar::MainView::AllManga, cx);
+    });
+    cx.run_until_parked();
+
+    // Arrow right moves focus to item 0 -> right moves to item 1; 'x' toggles item 1 (not item 0!).
+    cx.simulate_keystrokes("right right x");
+    cx.run_until_parked();
+    view.update_in(cx, |this, _, _| {
+        let order = this.current_view_order_shared();
+        assert!(order.len() >= 2);
+        assert!(
+            !this.selection.contains(&order[0]),
+            "x must not toggle order[0] when focus is on order[1]"
+        );
+        assert!(
+            this.selection.contains(&order[1]),
+            "x must toggle the currently focused book (order[1])"
+        );
+    });
+
+    // Vim 'h' moves back to item 0, 'l' moves to item 1, Enter opens item 1.
+    cx.simulate_keystrokes("h l enter");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, window, cx| {
+        let order = this.current_view_order_shared();
+        let reader = this
+            .reader
+            .as_ref()
+            .expect("Enter should open focused book");
+        assert_eq!(reader.book_id, order[1]);
+        this.close_book(window, cx);
+    });
+    cx.run_until_parked();
+
+    // Search-active input conflict check: 'j'/'k'/'x'/'enter' must not move focus or open while searching.
+    view.update_in(cx, |this, window, cx| {
+        this.selection.clear();
+        this.focused_library_item = None;
+        this.activate_search(window, cx);
+    });
+    cx.simulate_keystrokes("j x");
+    view.update_in(cx, |this, _, _| {
+        assert!(this.focused_library_item.is_none());
+        assert!(this.selection.is_empty());
+        assert!(this.reader.is_none());
+    });
+
+    // Empty filtered results must be handled safely.
+    view.update_in(cx, |this, window, cx| {
+        this.deactivate_search(window, cx);
+        this.search_query = "___no_such_manga_title___".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down right enter x");
+    view.update_in(cx, |this, _, _| {
+        assert!(this.focused_library_item.is_none());
+        assert!(this.selection.is_empty());
+        assert!(this.reader.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn test_phase_g2_reader_next_prev_volume_and_boundaries(cx: &mut TestAppContext) {
+    let fx = fixture("phase_g2_vol_nav");
+    let root = &fx.root;
+    let v1_path = root.join("alpha_v1.cbz");
+    let v2_path = root.join("alpha_v2.cbz");
+    let v10_path = root.join("alpha_v10.cbz");
+    let other_path = root.join("other_v1.cbz");
+
+    let write_cbz = |p: &std::path::Path, pages: usize| {
+        let f = std::fs::File::create(p).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 200, 200, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        for i in 0..pages {
+            zw.start_file(format!("{i:03}.png"), opts).unwrap();
+            std::io::Write::write_all(&mut zw, &png).unwrap();
+        }
+        zw.finish().unwrap();
+    };
+
+    write_cbz(&v1_path, 4);
+    write_cbz(&v2_path, 4);
+    write_cbz(&v10_path, 4);
+    write_cbz(&other_path, 4);
+
+    let (view, cx) = launch(&fx, cx);
+    let (v1_id, v2_id, v10_id) = view.update_in(cx, |this, _, _| {
+        // Insert out of order to verify natural-sort ordering (not map/insertion order).
+        let existing = std::collections::HashSet::new();
+        let report = yomu::library::import_paths(
+            &[
+                v10_path.clone(),
+                v1_path.clone(),
+                other_path.clone(),
+                v2_path.clone(),
+            ],
+            &this.dirs,
+            &existing,
+        );
+        assert_eq!(report.added.len(), 4);
+        for book in report.added {
+            this.library.add(book);
+        }
+        let id_for = |path: &std::path::Path| -> String {
+            this.library
+                .books()
+                .iter()
+                .find(|b| b.path == path)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let v1_id = id_for(&v1_path);
+        let v2_id = id_for(&v2_path);
+        let v10_id = id_for(&v10_path);
+        let other_id = id_for(&other_path);
+        this.library
+            .set_series(std::slice::from_ref(&v1_id), Some("Alpha".into()));
+        this.library
+            .set_series(std::slice::from_ref(&v2_id), Some("Alpha".into()));
+        this.library
+            .set_series(std::slice::from_ref(&v10_id), Some("Alpha".into()));
+        this.library
+            .set_series(std::slice::from_ref(&other_id), Some("Beta".into()));
+        (v1_id, v2_id, v10_id)
+    });
+
+    // Open Vol 1 and turn to page 2 so progress is preserved.
+    view.update_in(cx, |this, window, cx| {
+        this.open_book(&v1_id, window, cx);
+    });
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, cx| {
+        this.jump_to(2, cx);
+    });
+    settle_animations(&view, cx);
+
+    // Boundary at first volume: '[' stays on v1 with HUD.
+    cx.simulate_keystrokes("[");
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v1_id);
+        assert_eq!(this.hud.as_deref(), Some("Already at the first volume"));
+    });
+
+    // Step forward: v1 -> v2 -> v10 (natural order, not v1 -> v10 -> v2).
+    cx.simulate_keystrokes("]");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v2_id);
+        assert_eq!(this.library.get(&v1_id).unwrap().current_page, 2);
+    });
+
+    cx.simulate_keystrokes("]");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v10_id);
+    });
+
+    // Boundary at last volume: ']' must NOT jump into Beta Vol 1.
+    cx.simulate_keystrokes("]");
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v10_id);
+        assert_eq!(this.hud.as_deref(), Some("Already at the last volume"));
+    });
+
+    // Step backward: v10 -> v2 -> v1 (restoring v1's saved page 2).
+    cx.simulate_keystrokes("[");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v2_id);
+    });
+    cx.simulate_keystrokes("[");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, _| {
+        let r = this.reader.as_ref().unwrap();
+        assert_eq!(r.book_id, v1_id);
+        assert_eq!(r.page, 2);
+    });
+
+    // Missing file on next volume retains the current book/reader state and shows missing-from-disk toast.
+    std::fs::remove_file(&v2_path).unwrap();
+    cx.simulate_keystrokes("]");
+    cx.run_until_parked();
+    view.update_in(cx, |this, _, _| {
+        let r = this
+            .reader
+            .as_ref()
+            .expect("current reader must remain open");
+        assert_eq!(r.book_id, v1_id);
+        assert_eq!(r.page, 2);
+        assert!(
+            this.toast
+                .as_ref()
+                .is_some_and(|t| t.as_ref().contains("missing from disk"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_stage1_step_volume_mixed_case_missing_prev_and_texture_cleanup(cx: &mut TestAppContext) {
+    let fx = fixture("stage1_step_volume");
+    let root = &fx.root;
+    let v1_path = root.join("mixed_v1.cbz");
+    let v2_path = root.join("mixed_v2.cbz");
+    let other_path = root.join("other_series.cbz");
+
+    let write_cbz = |p: &std::path::Path, pages: usize| {
+        let f = std::fs::File::create(p).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([180, 180, 180, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        for i in 0..pages {
+            zw.start_file(format!("{i:03}.png"), opts).unwrap();
+            std::io::Write::write_all(&mut zw, &png).unwrap();
+        }
+        zw.finish().unwrap();
+    };
+
+    write_cbz(&v1_path, 4);
+    write_cbz(&v2_path, 4);
+    write_cbz(&other_path, 4);
+
+    let (view, cx) = launch(&fx, cx);
+    let (v1_id, v2_id) = view.update_in(cx, |this, _, _| {
+        let existing = std::collections::HashSet::new();
+        let report = yomu::library::import_paths(
+            &[v1_path.clone(), v2_path.clone(), other_path.clone()],
+            &this.dirs,
+            &existing,
+        );
+        assert_eq!(report.added.len(), 3);
+        for book in report.added {
+            this.library.add(book);
+        }
+        let id_for = |path: &std::path::Path| -> String {
+            this.library
+                .books()
+                .iter()
+                .find(|b| b.path == path)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let v1_id = id_for(&v1_path);
+        let v2_id = id_for(&v2_path);
+        let other_id = id_for(&other_path);
+        // Simulate mixed-case series metadata from legacy/manual edits.
+        this.library.get_mut(&v1_id).unwrap().series = Some("MixedSeries".into());
+        this.library.get_mut(&v2_id).unwrap().series = Some("mixedseries".into());
+        this.library.get_mut(&other_id).unwrap().series = Some("Unrelated".into());
+        (v1_id, v2_id)
+    });
+
+    // Open v1, advance to page 2, verify decoded texture is cached.
+    view.update_in(cx, |this, window, cx| {
+        this.open_book(&v1_id, window, cx);
+    });
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, cx| {
+        this.jump_to(2, cx);
+    });
+    settle_animations(&view, cx);
+
+    // Mixed-case series step forward: v1 -> v2 persists v1 progress and cleans up old textures.
+    cx.simulate_keystrokes("]");
+    settle_animations(&view, cx);
+    view.update_in(cx, |this, _, _| {
+        let r = this.reader.as_ref().unwrap();
+        assert_eq!(r.book_id, v2_id);
+        assert!(
+            this.garbage.is_empty(),
+            "old reader textures must be drained"
+        );
+        assert_eq!(this.library.get(&v1_id).unwrap().current_page, 2);
+        assert!(this.library.get(&v1_id).unwrap().opened);
+    });
+
+    // Boundary on last volume: ']' never falls back to Unrelated series.
+    cx.simulate_keystrokes("]");
+    view.update_in(cx, |this, _, _| {
+        assert_eq!(this.reader.as_ref().unwrap().book_id, v2_id);
+        assert_eq!(this.hud.as_deref(), Some("Already at the last volume"));
+    });
+
+    // Advance on v2 to page 1, remove v1 from disk, press '[': v2 reader, page, and textures stay intact.
+    view.update_in(cx, |this, _, cx| {
+        this.jump_to(1, cx);
+    });
+    settle_animations(&view, cx);
+    let v2_textures_before =
+        view.update_in(cx, |this, _, _| this.reader.as_ref().unwrap().images.len());
+    assert!(v2_textures_before > 0);
+
+    std::fs::remove_file(&v1_path).unwrap();
+    cx.simulate_keystrokes("[");
+    cx.run_until_parked();
+    view.update_in(cx, |this, _, _| {
+        let r = this
+            .reader
+            .as_ref()
+            .expect("missing previous volume must retain active reader");
+        assert_eq!(r.book_id, v2_id);
+        assert_eq!(r.page, 1);
+        assert_eq!(r.images.len(), v2_textures_before);
+        assert!(
+            this.toast
+                .as_ref()
+                .is_some_and(|t| t.as_ref().contains("missing from disk"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_phase_g3_comic_info_details_sparse_and_complete(cx: &mut TestAppContext) {
+    let fx = fixture("phase_g3_details");
+    let (view, cx) = launch(&fx, cx);
+    let sparse_id = fx.ids[0].clone();
+
+    // Sparse book (no ComicInfo metadata): must NOT show synthetic toggle-synopsis-btn.
+    view.update_in(cx, |this, _, cx| {
+        this.navigate_to(ui::sidebar::MainView::Details(sparse_id), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("toggle-synopsis-btn").is_none(),
+        "sparse book without summary must not render synthetic synopsis toggle"
+    );
+
+    // Complete book (with ComicInfo.xml): must render toggle-synopsis-btn and Info tab metadata.
+    let rich_cbz = fx.root.join("rich_comic.cbz");
+    {
+        let f = std::fs::File::create(&rich_cbz).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 180, 160, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        zw.start_file("001.png", opts).unwrap();
+        std::io::Write::write_all(&mut zw, &png).unwrap();
+        zw.start_file("ComicInfo.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut zw,
+            br#"<ComicInfo><Title>Rich Title</Title><Series>Rich Series</Series><Number>01</Number><Summary>Authentic synopsis text.</Summary><Writer>Test Writer</Writer><Genre>Sci-Fi</Genre><Year>2025</Year></ComicInfo>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let rich_id = view.update_in(cx, |this, _, cx| {
+        let report = yomu::library::import_paths(
+            std::slice::from_ref(&rich_cbz),
+            &this.dirs,
+            &std::collections::HashSet::new(),
+        );
+        let book = report.added.into_iter().next().unwrap();
+        let id = book.id.clone();
+        this.library.add(book);
+        this.navigate_to(ui::sidebar::MainView::Details(id.clone()), cx);
+        id
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("toggle-synopsis-btn").is_some(),
+        "book with ComicInfo summary must render synopsis toggle"
+    );
+    view.update_in(cx, |this, _, _| {
+        let book = this.library.get(&rich_id).unwrap();
+        assert_eq!(book.title, "Rich Title");
+        assert_eq!(book.series.as_deref(), Some("Rich Series"));
+        assert_eq!(book.metadata.as_ref().and_then(|m| m.year), Some(2025));
+    });
+}
+
+#[gpui_kit::test]
+fn test_stage2_library_row_cache_immediate_nav_after_mutations(cx: &mut TestAppContext) {
+    let fx = fixture("stage2_row_cache_nav");
+    let (view, cx) = launch(&fx, cx);
+    let ids = fx.ids.clone();
+
+    view.update_in(cx, |this, _, cx| {
+        this.library
+            .set_series(&ids[0..2], Some("SeriesOne".into()));
+        this.library
+            .set_series(&ids[2..3], Some("SeriesTwo".into()));
+        this.library.settings_mut().group_series = true;
+        this.navigate_to(ui::sidebar::MainView::AllManga, cx);
+    });
+    cx.run_until_parked();
+
+    // Immediately enter SeriesOne and navigate BEFORE any render refreshes LibraryRowCache.
+    view.update_in(cx, |this, window, cx| {
+        this.enter_group_named("SeriesOne".into(), "SeriesOne".into(), cx);
+        this.move_library_focus(1, 0, cx);
+        assert_eq!(
+            this.focused_library_item,
+            Some(crate::app::state::LibraryFocus::Book(ids[0].clone())),
+            "focus must reflect newly entered group without waiting for a render"
+        );
+        // Exit group and immediately move focus BEFORE render.
+        this.exit_group(cx);
+        this.focused_library_item = None;
+        this.move_library_focus(1, 0, cx);
+        assert!(
+            matches!(
+                this.focused_library_item,
+                Some(crate::app::state::LibraryFocus::Group(_))
+            ),
+            "focus after exiting group must reflect top-level groups immediately"
+        );
+
+        // Apply search filter and immediately navigate BEFORE render.
+        this.library.settings_mut().group_series = false;
+        this.library.get_mut(&ids[2]).unwrap().title = "UniqueStage2SearchTitle".into();
+        this.search_query = "UniqueStage2SearchTitle".into();
+        this.focused_library_item = None;
+        this.move_library_focus(1, 0, cx);
+        assert_eq!(
+            this.focused_library_item,
+            Some(crate::app::state::LibraryFocus::Book(ids[2].clone())),
+            "focus after search change must reflect filtered rows immediately"
+        );
+        this.toggle_focused_library_selection(cx);
+        assert!(this.selection.contains(&ids[2]));
+
+        // Clear search, remove focused book, and verify immediate navigation uses updated books.
+        this.search_query.clear();
+        this.remove_book(&ids[2], cx);
+        this.move_library_focus(1, 0, cx);
+        assert!(
+            this.focused_library_item
+                .as_ref()
+                .is_some_and(|f| f != &crate::app::state::LibraryFocus::Book(ids[2].clone()))
+        );
+        let _ = window;
+    });
+}
+
+#[gpui_kit::test]
+fn test_stage2_removal_relocates_or_clears_focus_and_prunes_nav_history(cx: &mut TestAppContext) {
+    let fx = fixture("stage2_removal_focus");
+    let (view, cx) = launch(&fx, cx);
+    let ids = fx.ids.clone();
+    assert!(ids.len() >= 3);
+
+    view.update_in(cx, |this, _, cx| {
+        this.library.settings_mut().group_series = false;
+        this.navigate_to(ui::sidebar::MainView::Details(ids[0].clone()), cx);
+        this.navigate_to(ui::sidebar::MainView::AllManga, cx);
+    });
+    cx.run_until_parked();
+
+    // 1. Focus ids[1], remove unrelated ids[2]: focus on ids[1] is preserved.
+    view.update_in(cx, |this, _, cx| {
+        this.focused_library_item = Some(crate::app::state::LibraryFocus::Book(ids[1].clone()));
+        this.remove_book(&ids[2], cx);
+        assert_eq!(
+            this.focused_library_item,
+            Some(crate::app::state::LibraryFocus::Book(ids[1].clone())),
+            "removing an unrelated book must preserve valid focus"
+        );
+    });
+
+    // 2. Remove focused ids[1]: focus relocates to remaining book ids[0].
+    view.update_in(cx, |this, _, cx| {
+        this.remove_book(&ids[1], cx);
+        assert_eq!(
+            this.focused_library_item,
+            Some(crate::app::state::LibraryFocus::Book(ids[0].clone())),
+            "removing the focused book must relocate focus to remaining item"
+        );
+    });
+
+    // 3. Remove last remaining book ids[0]: focus clears to None and Details(ids[0]) is pruned from nav_history.
+    view.update_in(cx, |this, _, cx| {
+        this.remove_book(&ids[0], cx);
+        assert_eq!(this.focused_library_item, None);
+        assert!(
+            !this.nav_history.iter().any(
+                |d| matches!(d, crate::app::state::NavDestination::Details(id) if id == &ids[0])
+            ),
+            "removed book Details destination must be pruned from nav_history"
+        );
+        assert!(this.nav_history_idx < this.nav_history.len());
+    });
 }

@@ -73,10 +73,28 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(838.)).h(px(518.)).overflow_hidden().child(
-            self.yomu
-                .update(cx, |this, cx| this.render_settings_content(window, cx)),
-        )
+        let yomu_scroll = self.yomu.clone();
+        let yomu_down = self.yomu.clone();
+        let modal_h = px(518.).min((window.viewport_size().height - px(50.)).max(px(278.)));
+        div()
+            .id("settings-modal-root")
+            .w_full()
+            .h(modal_h)
+            .overflow_hidden()
+            .on_scroll(move |event: &ScrollEvent, _, cx| {
+                yomu_scroll.update(cx, |this, cx| {
+                    this.handle_ui_scroll(event, false, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                yomu_down.update(cx, |this, _| {
+                    this.library_scroll_controller.cancel_inertia();
+                });
+            })
+            .child(
+                self.yomu
+                    .update(cx, |this, cx| this.render_settings_content(window, cx)),
+            )
     }
 }
 
@@ -152,31 +170,80 @@ impl Yomu {
 
     /// Schedule a single coalesced stillness-timeout check for Linux/Windows trackpad inertia
     /// so we never spin `request_animation_frame()` while fingers are resting on the touchpad.
-    pub(crate) fn schedule_library_stillness_check(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_stillness_check(
+        &mut self,
+        is_collections: bool,
+        cx: &mut Context<Self>,
+    ) {
         if ui::scroll::PlatformScrollController::has_native_momentum() {
             return;
         }
-        self.library_stillness_seq = self.library_stillness_seq.wrapping_add(1);
-        let seq = self.library_stillness_seq;
+        let seq = if is_collections {
+            self.collections_stillness_seq = self.collections_stillness_seq.wrapping_add(1);
+            self.collections_stillness_seq
+        } else {
+            self.library_stillness_seq = self.library_stillness_seq.wrapping_add(1);
+            self.library_stillness_seq
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(yomu::motion::INERTIA_STILLNESS_THRESHOLD)
                 .await;
             let _ = this
                 .update(cx, |this, cx| {
-                    if this.is_quitting || this.library_stillness_seq != seq {
+                    if this.is_quitting {
                         return;
                     }
-                    if this
-                        .library_scroll_controller
-                        .check_stillness_timeout(Instant::now())
-                    {
+                    let (current_seq, controller) = if is_collections {
+                        (
+                            this.collections_stillness_seq,
+                            &mut this.collections_scroll_controller,
+                        )
+                    } else {
+                        (
+                            this.library_stillness_seq,
+                            &mut this.library_scroll_controller,
+                        )
+                    };
+                    if current_seq != seq {
+                        return;
+                    }
+                    if controller.check_stillness_timeout(Instant::now()) {
                         cx.notify();
                     }
                 })
                 .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn handle_ui_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        is_collections: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_handle = if is_collections {
+            self.collections_scroll.base_handle().clone()
+        } else {
+            self.current_scroll_handle()
+        };
+        let (animating, awaiting) = {
+            let controller = if is_collections {
+                &mut self.collections_scroll_controller
+            } else {
+                &mut self.library_scroll_controller
+            };
+            (
+                controller.handle_wheel(event, &scroll_handle),
+                controller.is_awaiting_release(),
+            )
+        };
+        if animating {
+            cx.notify();
+        } else if awaiting {
+            self.schedule_stillness_check(is_collections, cx);
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -263,6 +330,7 @@ impl Yomu {
             );
         self.confirm_return_to_settings = false;
         self.dismiss();
+        self.library_scroll_controller.reset();
         window.close_dialog(cx);
         if back_to_settings {
             self.overlay = Some(Overlay::Settings);
@@ -311,12 +379,15 @@ impl Yomu {
                 window.focus(&focus, cx);
             }
             let yomu_close = yomu.clone();
+            let viewport = window.viewport_size();
+            let dialog_h = px(520.).min((viewport.height - px(48.)).max(px(280.)));
             dialog
                 .p_0()
+                .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
                 .close_button(true)
                 .centered()
                 .w(px(840.))
-                .h(px(520.))
+                .h(dialog_h)
                 .max_w(px(960.))
                 .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
@@ -338,15 +409,14 @@ impl Yomu {
         if matches!(self.overlay, Some(Overlay::Settings)) {
             window.close_dialog(cx);
             self.dismiss();
+            self.library_scroll_controller.reset();
             cx.notify();
             return;
         }
         if self.overlay.is_some() {
             return;
         }
-        if self.overlay.is_some() {
-            return;
-        }
+        self.library_scroll_controller.reset();
         self.overlay = Some(Overlay::Settings);
         self.refresh_cover_cache_size(cx);
         cx.notify();
@@ -385,6 +455,47 @@ impl Yomu {
         self.current_view_order_shared().to_vec()
     }
 
+    pub(crate) fn filtered_books_in_current_view(
+        &self,
+        query: &str,
+    ) -> (Vec<&yomu::library::Book>, usize) {
+        let sorted = self.get_sorted_books();
+        let pq = yomu::search::PreparedQuery::new(query);
+        let mut group_count = sorted.len();
+
+        let books = if let Some(open_key) = self.open_group.as_deref() {
+            let group_exists = sorted
+                .iter()
+                .any(|book| ui::library_view::book_belongs_to_group(book, open_key));
+            if group_exists {
+                group_count = 0;
+                let mut group_books = Vec::new();
+                for book in sorted {
+                    if ui::library_view::book_belongs_to_group(book, open_key) {
+                        group_count += 1;
+                        if pq.matches(&book.title, &book.path, book.series.as_deref()) {
+                            group_books.push(book);
+                        }
+                    }
+                }
+                group_books
+            } else {
+                group_count = 0;
+                sorted
+                    .into_iter()
+                    .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
+                    .collect()
+            }
+        } else {
+            sorted
+                .into_iter()
+                .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
+                .collect()
+        };
+
+        (books, group_count)
+    }
+
     pub(crate) fn current_view_order_shared(&self) -> Rc<[String]> {
         let mutation_seq = self.library.mutation_seq();
         let books_len = self.library.books().len();
@@ -416,43 +527,12 @@ impl Yomu {
             return Rc::clone(&cached.ids);
         }
 
-        let sorted = self.get_sorted_books();
-        let mut ids = Vec::with_capacity(sorted.len());
-        let mut group_count = sorted.len();
-        let pq = yomu::search::PreparedQuery::new(query);
-        if let Some(open_key) = open_group {
-            let group_exists = sorted
-                .iter()
-                .any(|book| ui::library_view::book_belongs_to_group(book, open_key));
-            if group_exists {
-                group_count = 0;
-                for book in sorted {
-                    if ui::library_view::book_belongs_to_group(book, open_key) {
-                        group_count += 1;
-                        if pq.matches(&book.title, &book.path, book.series.as_deref()) {
-                            ids.push(book.id.clone());
-                        }
-                    }
-                }
-            } else {
-                group_count = 0;
-                ids.extend(
-                    sorted
-                        .into_iter()
-                        .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
-                        .map(|book| book.id.clone()),
-                );
-            }
-        } else {
-            ids.extend(
-                sorted
-                    .into_iter()
-                    .filter(|book| pq.matches(&book.title, &book.path, book.series.as_deref()))
-                    .map(|book| book.id.clone()),
-            );
-        }
-
-        let ids: Rc<[String]> = ids.into();
+        let (books, group_count) = self.filtered_books_in_current_view(query);
+        let ids: Rc<[String]> = books
+            .into_iter()
+            .map(|book| book.id.clone())
+            .collect::<Vec<_>>()
+            .into();
         *cache = Some(app::state::CurrentViewOrderCache {
             mutation_seq,
             progress_seq: effective_progress_seq,
@@ -670,12 +750,11 @@ impl Yomu {
             reader,
             colors: self.colors,
             radius: px(self.radius_px()),
-            border_px: self.border_px(),
-            radius_xl_px: self.radius_xl_px(),
             book_title: reader.book_title.clone(),
             hud: self.hud.clone(),
             scroll_handle: reader_scroll_handle.as_ref(),
             header_menu_open: self.reader_header_menu_mask != 0,
+            vim_mode: self.is_vim_enabled(),
         };
 
         let yomu_back = yomu.clone();
@@ -842,16 +921,28 @@ impl Render for Yomu {
         let now = Instant::now();
         let dt = self.frame_delta(now);
         let reader_animating = self.sync_reader(window, cx, dt);
-        let (scroll_animating, view_swipe_animating) = if self.reader.is_none() {
-            let scroll_handle = self.current_scroll_handle();
-            self.library_scroll_controller.check_stillness_timeout(now);
-            let s = self.library_scroll_controller.step(dt, &scroll_handle);
-            let v = self.view_back_swipe.step_settle(dt);
-            (s, v)
-        } else {
-            (false, false)
-        };
-        let animating = reader_animating || scroll_animating || view_swipe_animating;
+        let (scroll_animating, collections_animating, view_swipe_animating) =
+            if self.reader.is_none() {
+                let scroll_handle = self.current_scroll_handle();
+                if self.library_scroll_controller.is_awaiting_release() {
+                    self.library_scroll_controller.check_stillness_timeout(now);
+                }
+                let s = self.library_scroll_controller.step(dt, &scroll_handle);
+                let collections_handle = self.collections_scroll.base_handle().clone();
+                if self.collections_scroll_controller.is_awaiting_release() {
+                    self.collections_scroll_controller
+                        .check_stillness_timeout(now);
+                }
+                let c = self
+                    .collections_scroll_controller
+                    .step(dt, &collections_handle);
+                let v = self.view_back_swipe.step_settle(dt);
+                (s, c, v)
+            } else {
+                (false, false, false)
+            };
+        let animating =
+            reader_animating || scroll_animating || collections_animating || view_swipe_animating;
         if animating {
             self.last_frame = Some(now);
             window.request_animation_frame();

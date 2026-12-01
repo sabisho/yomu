@@ -12,6 +12,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, Side, Sizable, Size, h_flex};
@@ -21,9 +22,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, Styled, Window, div, img, px,
 };
 
-use super::components::{
-    CONTROL_HEIGHT_TOOLBAR, open_shortcut_str, settings_shortcut_str, with_alpha, zoom_shortcut_str,
-};
+use super::components::{CONTROL_HEIGHT_TOOLBAR, button_radius, with_alpha};
 use super::overlays::SettingsTab;
 use super::theme::{UiColors, is_standalone_scheme};
 use crate::library::{
@@ -41,6 +40,7 @@ pub struct SettingsViewProps<'a> {
     pub colors: UiColors,
     pub radius: Pixels,
     pub logo: std::sync::Arc<gpui_kit::RenderImage>,
+    pub compact: bool,
 }
 
 pub fn render_settings_view(
@@ -84,121 +84,199 @@ pub fn render_settings_view(
         (SettingsTab::About, IconName::Info),
     ];
 
-    div()
-        .size_full()
-        .rounded(props.radius)
-        .overflow_hidden()
-        .flex()
-        .flex_row()
-        .items_stretch()
-        .bg(colors.background)
-        // Left Native Settings Navigation Sidebar
-        .child(
-            Sidebar::new("settings-sidebar")
-                .rounded_l(props.radius)
-                .border_l_1()
-                .border_t_1()
-                .border_b_1()
-                .border_color(colors.border)
-                .side(Side::Left)
-                .w(px(200.))
-                .h_full()
-                .collapsible(false)
-                .collapsed(false)
-                .header(
-                    h_flex().w_full().h(px(28.)).items_center().px_1().child(
+    let compact = props.compact;
+
+    let navigation = if compact {
+        let on_select_tab = on_select_tab.clone();
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .pr_10()
+                    .items_center()
+                    .child(
                         Label::new("Preferences")
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.foreground),
                     ),
-                )
-                .child(SidebarMenu::new().children(tabs.iter().map(|&(tab, icon)| {
-                    let on_select_tab = on_select_tab.clone();
-                    let is_active = props.current_tab == tab;
-                    SidebarMenuItem::new(tab.label())
-                        .icon(Icon::new(icon).size(px(16.)))
-                        .active(is_active)
-                        .on_click(move |_, window, cx| on_select_tab(tab, window, cx))
-                }))),
-        )
-        // Right Settings Content Pane
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .debug_selector(|| "settings-compact-tabs".into())
+                    .child(
+                        TabBar::new("settings-compact-tabs")
+                            .underline()
+                            .menu(true)
+                            .selected_index(props.current_tab.to_index())
+                            .children(tabs.iter().map(|&(tab, _)| Tab::new().label(tab.label())))
+                            .on_click(move |ix, window, cx| {
+                                if let Some(&(tab, _)) = tabs.get(*ix) {
+                                    on_select_tab(tab, window, cx);
+                                }
+                            }),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .h_full()
+            .debug_selector(|| "settings-sidebar".into())
+            .child(
+                Sidebar::new("settings-sidebar")
+                    .rounded_l(props.radius)
+                    .border_l_1()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .side(Side::Left)
+                    .w(px(200.))
+                    .h_full()
+                    .collapsible(false)
+                    .collapsed(false)
+                    .header(
+                        h_flex().w_full().h(px(28.)).items_center().px_1().child(
+                            Label::new("Preferences")
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground),
+                        ),
+                    )
+                    .child(SidebarMenu::new().children(tabs.iter().map(|&(tab, icon)| {
+                        let on_select_tab = on_select_tab.clone();
+                        let is_active = props.current_tab == tab;
+                        SidebarMenuItem::new(tab.label())
+                            .icon(Icon::new(icon).size(px(16.)))
+                            .active(is_active)
+                            .on_click(move |_, window, cx| on_select_tab(tab, window, cx))
+                    }))),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .size_full()
+        .rounded(props.radius)
+        .overflow_hidden()
+        .flex()
+        .when(compact, |d| d.flex_col())
+        .when(!compact, |d| d.flex_row())
+        .items_stretch()
+        .bg(colors.background)
+        // Adaptive Settings Navigation (Left Sidebar on wide, top TabBar on narrow)
+        .child(navigation)
+        // Settings Content Pane
         .child(
             div()
-                .id("settings-content-scroll")
+                .debug_selector(|| "settings-content-area".into())
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .track_scroll(props.scroll_handle)
-                .scroll_bounce(true)
-                .scroll_wheel(false)
-                .pl_6()
-                .pr_10()
-                .pt_4()
-                .pb_6()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .child({
-                    let tab_content = match props.current_tab {
-                        SettingsTab::General => render_tab_general(
-                            props.settings,
-                            colors,
-                            on_toggle_continuous,
-                            on_toggle_group_series,
-                            on_set_thumbnail_size,
-                            on_toggle_status_bar,
-                        ),
-                        SettingsTab::Appearance => render_tab_appearance(
-                            props.settings,
-                            &props.available_schemes,
-                            colors,
-                            on_set_theme_mode.clone(),
-                            on_set_color_scheme,
-                            on_set_corner_rounding,
-                            on_set_border_size,
-                        ),
-                        SettingsTab::Reader => render_tab_reader(
-                            props.settings,
-                            colors,
-                            on_set_page_layout,
-                            on_set_reading_direction,
-                            on_toggle_first_page_is_cover,
-                            on_set_spread_ratio_threshold,
-                            on_toggle_continuous,
-                            on_toggle_webcomics,
-                            on_toggle_remember_zoom,
-                            on_toggle_vim_mode,
-                        ),
-                        SettingsTab::Shortcuts => render_tab_shortcuts(colors, props.vim_mode),
-                        SettingsTab::Advanced => render_tab_advanced(
-                            &props.cache_size_str,
-                            colors,
-                            on_clear_cache,
-                            on_reset_settings,
-                            on_reset_all_data,
-                        ),
-                        SettingsTab::About => render_tab_about(colors, props.logo),
-                    };
+                .child(
+                    div()
+                        .id("settings-content-scroll")
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .track_scroll(props.scroll_handle)
+                        .scroll_bounce(true)
+                        .scroll_wheel(false)
+                        .when(compact, |d| d.px_4().pt_3().pb_5())
+                        .when(!compact, |d| d.pl_6().pr_10().pt_4().pb_6())
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child({
+                            let tab_content = match props.current_tab {
+                                SettingsTab::General => render_tab_general(
+                                    props.settings,
+                                    colors,
+                                    props.radius,
+                                    on_toggle_continuous,
+                                    on_toggle_group_series,
+                                    on_set_thumbnail_size,
+                                    on_toggle_status_bar,
+                                ),
+                                SettingsTab::Appearance => render_tab_appearance(
+                                    props.settings,
+                                    &props.available_schemes,
+                                    colors,
+                                    props.radius,
+                                    on_set_theme_mode.clone(),
+                                    on_set_color_scheme,
+                                    on_set_corner_rounding,
+                                    on_set_border_size,
+                                ),
+                                SettingsTab::Reader => render_tab_reader(
+                                    props.settings,
+                                    colors,
+                                    props.radius,
+                                    on_set_page_layout,
+                                    on_set_reading_direction,
+                                    on_toggle_first_page_is_cover,
+                                    on_set_spread_ratio_threshold,
+                                    on_toggle_continuous,
+                                    on_toggle_webcomics,
+                                    on_toggle_remember_zoom,
+                                    on_toggle_vim_mode,
+                                ),
+                                SettingsTab::Shortcuts => render_tab_shortcuts(
+                                    colors,
+                                    props.radius,
+                                    props.vim_mode,
+                                    compact,
+                                ),
+                                SettingsTab::Advanced => render_tab_advanced(
+                                    &props.cache_size_str,
+                                    colors,
+                                    props.radius,
+                                    on_clear_cache,
+                                    on_reset_settings,
+                                    on_reset_all_data,
+                                ),
+                                SettingsTab::About => {
+                                    render_tab_about(colors, props.radius, props.logo, compact)
+                                }
+                            };
 
-                    let duration = std::time::Duration::from_millis(140);
-                    gpui_kit::base::animation::EffectTransition::new(duration)
-                        .ease(gpui_kit::base::animation::ease_out_cubic)
-                        .fade(0.85, 1.0)
-                        .apply(
-                            tab_content,
-                            ("settings-tab-fade", props.current_tab.to_index()),
-                        )
-                }),
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .debug_selector(|| "settings-scroll-child".into())
+                                .child({
+                                    let duration = std::time::Duration::from_millis(140);
+                                    gpui_kit::base::animation::EffectTransition::new(duration)
+                                        .ease(gpui_kit::base::animation::ease_out_cubic)
+                                        .fade(0.85, 1.0)
+                                        .apply(
+                                            tab_content.w_full().min_w_0(),
+                                            ("settings-tab-fade", props.current_tab.to_index()),
+                                        )
+                                })
+                        }),
+                ),
         )
         .into_any_element()
 }
 
-fn settings_card(colors: UiColors) -> GroupBox {
+fn settings_card(colors: UiColors, radius: Pixels) -> GroupBox {
     GroupBox::new()
+        .w_full()
+        .min_w_0()
         .outline()
-        .rounded(px(8.))
+        .rounded(radius)
         .bg(with_alpha(colors.surface, 0.65))
         .border_color(colors.border)
 }
@@ -214,42 +292,52 @@ fn settings_row(
 ) -> Div {
     div()
         .w_full()
+        .min_w_0()
         .min_h(px(40.))
         .px_4()
         .py_2p5()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(160.))
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     Label::new(title)
+                        .w_full()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors.foreground),
                 )
-                .child(Label::new(description).text_xs().text_color(colors.muted)),
+                .child(
+                    Label::new(description)
+                        .w_full()
+                        .text_xs()
+                        .text_color(colors.muted),
+                ),
         )
 }
 
 pub fn macos_dropdown_button<T: Clone + PartialEq + 'static>(
     id: impl Into<ElementId>,
     label: &str,
+    radius: Pixels,
     options: Vec<(String, T, bool)>,
     on_select: std::rc::Rc<dyn Fn(T, &mut Window, &mut App)>,
 ) -> AnyElement {
+    let btn_r = button_radius(radius, CONTROL_HEIGHT_TOOLBAR);
     Button::new(id)
         .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
         .outline()
         .dropdown_caret(true)
-        .rounded(ButtonRounded::Size(px(6.)))
+        .rounded(ButtonRounded::Size(btn_r))
         .label(label.to_string())
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             menu = menu
@@ -274,13 +362,18 @@ pub fn macos_dropdown_button<T: Clone + PartialEq + 'static>(
 fn render_tab_general(
     settings: &Settings,
     colors: UiColors,
+    radius: Pixels,
     on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_group_series: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_set_thumbnail_size: std::rc::Rc<dyn Fn(ThumbnailSize, &mut Window, &mut App)>,
     on_toggle_status_bar: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> Div {
-    div().flex().flex_col().gap_4().child(
-        settings_card(colors)
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+        settings_card(colors, radius)
             .child(
                 settings_row(
                     "Default Reading Layout",
@@ -341,6 +434,7 @@ fn render_tab_general(
                 .child(macos_dropdown_button(
                     "cycle-thumb-btn-lib",
                     settings.thumbnail_size.label(),
+                    radius,
                     ThumbnailSize::ALL
                         .into_iter()
                         .map(|s| (s.label().to_string(), s, s == settings.thumbnail_size))
@@ -355,6 +449,7 @@ fn render_tab_appearance(
     settings: &Settings,
     available_schemes: &[String],
     colors: UiColors,
+    radius: Pixels,
     on_set_theme_mode: std::rc::Rc<dyn Fn(ThemeModePreference, &mut Window, &mut App)>,
     on_set_color_scheme: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     on_set_corner_rounding: std::rc::Rc<dyn Fn(CornerRounding, &mut Window, &mut App)>,
@@ -399,7 +494,7 @@ fn render_tab_appearance(
         .gap_4()
         // Consolidated Theme Section: Appearance Mode + Color Scheme
         .child(
-            settings_card(colors)
+            settings_card(colors, radius)
                 .child(
                     settings_row(
                         "Appearance Mode",
@@ -409,6 +504,7 @@ fn render_tab_appearance(
                     .child(macos_dropdown_button(
                         "theme-mode-dropdown",
                         theme_mode_label,
+                        radius,
                         vec![
                             (
                                 "System".to_string(),
@@ -439,6 +535,7 @@ fn render_tab_appearance(
                     .child(macos_dropdown_button(
                         "color-scheme-dropdown",
                         settings.color_scheme.as_str(),
+                        radius,
                         available_schemes
                             .iter()
                             .map(|s| (s.clone(), s.clone(), s == &settings.color_scheme))
@@ -450,7 +547,7 @@ fn render_tab_appearance(
         )
         // Section: Display Geometry
         .child(
-            settings_card(colors)
+            settings_card(colors, radius)
                 .child(
                     settings_row(
                         "Corner Rounding",
@@ -460,6 +557,7 @@ fn render_tab_appearance(
                     .child(macos_dropdown_button(
                         "rounding-dropdown",
                         settings.corner_rounding.label(),
+                        radius,
                         [
                             CornerRounding::None,
                             CornerRounding::Standard,
@@ -481,6 +579,7 @@ fn render_tab_appearance(
                     .child(macos_dropdown_button(
                         "border-dropdown",
                         settings.border_size.label(),
+                        radius,
                         [BorderSize::None, BorderSize::Thin, BorderSize::Thick]
                             .into_iter()
                             .map(|b| (b.label().to_string(), b, b == settings.border_size))
@@ -494,6 +593,7 @@ fn render_tab_appearance(
 fn render_tab_reader(
     settings: &Settings,
     colors: UiColors,
+    radius: Pixels,
     on_set_page_layout: std::rc::Rc<dyn Fn(PageLayout, &mut Window, &mut App)>,
     on_set_reading_direction: std::rc::Rc<dyn Fn(ReadingDirection, &mut Window, &mut App)>,
     on_toggle_first_page_is_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
@@ -504,8 +604,12 @@ fn render_tab_reader(
     on_toggle_vim_mode: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> Div {
     let on_set_spread_ratio = std::rc::Rc::new(on_set_spread_ratio_threshold);
-    div().flex().flex_col().gap_4().child(
-        settings_card(colors)
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+        settings_card(colors, radius)
             .child(
                 settings_row(
                     "Reading Layout",
@@ -515,6 +619,7 @@ fn render_tab_reader(
                 .child(macos_dropdown_button(
                     "layout-dropdown-settings",
                     settings.page_layout.label(),
+                    radius,
                     PageLayout::ALL
                         .into_iter()
                         .map(|l| (l.label().to_string(), l, l == settings.page_layout))
@@ -532,6 +637,7 @@ fn render_tab_reader(
                 .child(macos_dropdown_button(
                     "direction-dropdown-settings",
                     settings.reading_direction.label(),
+                    radius,
                     ReadingDirection::ALL
                         .into_iter()
                         .map(|d| (d.label().to_string(), d, d == settings.reading_direction))
@@ -572,6 +678,7 @@ fn render_tab_reader(
                     macos_dropdown_button(
                         "spread-ratio-dropdown-settings",
                         &ratio_label,
+                        radius,
                         [1.15f32, 1.20f32, 1.25f32, 1.30f32, 1.40f32]
                             .into_iter()
                             .map(|r| {
@@ -592,7 +699,7 @@ fn render_tab_reader(
             ),
     )
     .child(
-        settings_card(colors)
+        settings_card(colors, radius)
             .child(
                 settings_row(
                     "Continuous Vertical Reading",
@@ -659,77 +766,54 @@ fn render_tab_reader(
     )
 }
 
-fn render_tab_shortcuts(colors: UiColors, vim_mode: bool) -> Div {
-    let search_sc = if cfg!(target_os = "macos") {
-        if vim_mode {
-            "⌘K or / or ⌘F"
-        } else {
-            "⌘K or ⌘F"
+fn shortcut_chips(shortcut: &str) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1()
+        .children(
+            shortcut
+                .split(" or ")
+                .map(|part| Tag::secondary().small().child(part.to_string())),
+        )
+}
+
+fn render_tab_shortcuts(colors: UiColors, radius: Pixels, vim_mode: bool, compact: bool) -> Div {
+    let shortcuts = super::overlays::app_shortcuts(vim_mode);
+
+    if compact {
+        let mut card = settings_card(colors, radius);
+        for (ix, (action, shortcut)) in shortcuts.into_iter().enumerate() {
+            if ix > 0 {
+                card = card.child(settings_divider(colors));
+            }
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        Label::new(action)
+                            .w_full()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.foreground),
+                    )
+                    .child(shortcut_chips(&shortcut)),
+            );
         }
-    } else if vim_mode {
-        "Ctrl+K or / or Ctrl+F"
-    } else {
-        "Ctrl+K or Ctrl+F"
-    };
-    let zoom_sc = zoom_shortcut_str();
-    let settings_sc = settings_shortcut_str();
-    let open_sc = open_shortcut_str();
-
-    let mut shortcuts: Vec<(&'static str, String)> = vec![
-        ("Continue / Open Manga", "Enter or Left Click".to_string()),
-        ("Import Manga Files / Folder", open_sc.to_string()),
-        ("Search Library", search_sc.to_string()),
-        ("Toggle Fullscreen", "F or F11".to_string()),
-    ];
-    if vim_mode {
-        shortcuts.push((
-            "Next Page / Scroll Down",
-            "j or J or Space or Down or Right or PageDown".to_string(),
-        ));
-        shortcuts.push((
-            "Previous Page / Scroll Up",
-            "k or K or Shift+Space or Up or Left or PageUp".to_string(),
-        ));
-        shortcuts.push(("First Page / Cover", "gg or Home".to_string()));
-        shortcuts.push(("Last Page", "G or End".to_string()));
-        shortcuts.push(("Jump to Page", "{count}G".to_string()));
-        shortcuts.push(("Set / Jump to Mark", "m{a-z} / '{a-z}".to_string()));
-    } else {
-        shortcuts.push((
-            "Next Page / Scroll Down",
-            "Space or Down or Right or PageDown".to_string(),
-        ));
-        shortcuts.push((
-            "Previous Page / Scroll Up",
-            "Shift+Space or Up or Left or PageUp".to_string(),
-        ));
-        shortcuts.push(("First Page / Cover", "Home".to_string()));
-        shortcuts.push(("Last Page", "End".to_string()));
-    }
-    shortcuts.push(("Cycle Fit Mode", "Tab".to_string()));
-    shortcuts.push(("Toggle Continuous Vertical", "v".to_string()));
-    shortcuts.push(("Toggle Webcomics Mode", "w".to_string()));
-    shortcuts.push(("Toggle Double Page", "d".to_string()));
-    shortcuts.push((
-        "Cycle Spread Override",
-        if vim_mode { "zs" } else { "s" }.to_string(),
-    ));
-    if vim_mode {
-        shortcuts.push(("Zoom In / Out", format!("{zoom_sc} or zi / zo")));
-        shortcuts.push(("Reset Zoom", "0 or z0".to_string()));
-    } else {
-        shortcuts.push(("Zoom In / Out", zoom_sc.to_string()));
-        shortcuts.push(("Reset Zoom", "0".to_string()));
-    }
-    shortcuts.push(("Settings", settings_sc.to_string()));
-    if vim_mode {
-        shortcuts.push(("Close / Back to Library", "Esc or q".to_string()));
-    } else {
-        shortcuts.push(("Close / Back to Library", "Esc".to_string()));
+        return div().w_full().min_w_0().child(card);
     }
 
-    div().w_full().child(
-        settings_card(colors).child(
+    div().w_full().min_w_0().child(
+        settings_card(colors, radius).child(
             Table::new()
                 .child(
                     TableHeader::new().child(
@@ -747,7 +831,7 @@ fn render_tab_shortcuts(colors: UiColors, vim_mode: bool) -> Div {
                                     .text_xs()
                                     .font_weight(FontWeight::NORMAL),
                             )
-                            .child(TableCell::new().child(Tag::secondary().child(shortcut)))
+                            .child(TableCell::new().child(shortcut_chips(&shortcut)))
                     },
                 ))),
         ),
@@ -757,16 +841,18 @@ fn render_tab_shortcuts(colors: UiColors, vim_mode: bool) -> Div {
 fn render_tab_advanced(
     cache_size: &str,
     colors: UiColors,
+    radius: Pixels,
     on_clear_cache: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_reset_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_reset_all_data: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let small_btn_r = button_radius(radius, px(24.));
     div()
         .flex()
         .flex_col()
         .gap_4()
         .child(
-            settings_card(colors).child(
+            settings_card(colors, radius).child(
                 settings_row(
                     "Cover Image Cache",
                     format!("Currently using {cache_size} of local disk storage."),
@@ -777,14 +863,14 @@ fn render_tab_advanced(
                         .secondary()
                         .outline()
                         .label("Clear Cache")
-                        .rounded(ButtonRounded::Size(px(6.)))
+                        .rounded(ButtonRounded::Size(small_btn_r))
                         .small()
                         .on_click(on_clear_cache),
                 ),
             ),
         )
         .child(
-            settings_card(colors)
+            settings_card(colors, radius)
                 .child(
                     settings_row(
                         "Reset Application Settings",
@@ -796,7 +882,7 @@ fn render_tab_advanced(
                             .secondary()
                             .outline()
                             .label("Reset Settings")
-                            .rounded(ButtonRounded::Size(px(6.)))
+                            .rounded(ButtonRounded::Size(small_btn_r))
                             .small()
                             .on_click(on_reset_settings),
                     ),
@@ -813,7 +899,7 @@ fn render_tab_advanced(
                             .danger()
                             .outline()
                             .label("Reset All Data")
-                            .rounded(ButtonRounded::Size(px(6.)))
+                            .rounded(ButtonRounded::Size(small_btn_r))
                             .small()
                             .on_click(on_reset_all_data),
                     ),
@@ -847,14 +933,16 @@ fn tech_col(label: &'static str, value: impl Into<SharedString>, colors: UiColor
 fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiColors) -> Div {
     div()
         .w_full()
+        .min_w_0()
         .min_h(px(32.))
         .px_4()
         .py_1()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_2()
         .child(
             Label::new(label)
                 .text_xs()
@@ -864,7 +952,82 @@ fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiCol
         .child(action)
 }
 
-fn render_tab_about(colors: UiColors, logo: std::sync::Arc<gpui_kit::RenderImage>) -> Div {
+fn about_spec_value(value: &'static str, colors: UiColors) -> Label {
+    Label::new(value)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.foreground)
+}
+
+fn render_tab_about(
+    colors: UiColors,
+    radius: Pixels,
+    logo: std::sync::Arc<gpui_kit::RenderImage>,
+    compact: bool,
+) -> Div {
+    let mut info_card = settings_card(colors, radius);
+    if compact {
+        info_card = info_card
+            .child(about_action_row(
+                "Programming Language",
+                about_spec_value("Rust", colors),
+                colors,
+            ))
+            .child(settings_divider(colors))
+            .child(about_action_row(
+                "UI Framework",
+                about_spec_value("GPUI", colors),
+                colors,
+            ))
+            .child(settings_divider(colors))
+            .child(about_action_row(
+                "Component Toolkit",
+                about_spec_value("GPUI Kit", colors),
+                colors,
+            ))
+            .child(settings_divider(colors))
+            .child(about_action_row(
+                "Application Type",
+                about_spec_value("Native Desktop Application", colors),
+                colors,
+            ));
+    } else {
+        info_card = info_card
+            .child(
+                div()
+                    .w_full()
+                    .min_h(px(28.))
+                    .px_4()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(tech_col("Programming Language", "Rust", colors))
+                    .child(Separator::vertical().color(colors.border))
+                    .child(tech_col("UI Framework", "GPUI", colors)),
+            )
+            .child(settings_divider(colors))
+            .child(
+                div()
+                    .w_full()
+                    .min_h(px(28.))
+                    .px_4()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(tech_col("Component Toolkit", "GPUI Kit", colors))
+                    .child(Separator::vertical().color(colors.border))
+                    .child(tech_col(
+                        "Application Type",
+                        "Native Desktop Application",
+                        colors,
+                    )),
+            );
+    }
+
     div()
         .flex()
         .flex_col()
@@ -879,15 +1042,11 @@ fn render_tab_about(colors: UiColors, logo: std::sync::Arc<gpui_kit::RenderImage
                 .justify_center()
                 .gap_1()
                 .child(
-                    div()
-                        .size(px(48.))
-                        .rounded(px(10.))
-                        .overflow_hidden()
-                        .child(
-                            img(logo)
-                                .size_full()
-                                .object_fit(gpui_kit::ObjectFit::Contain),
-                        ),
+                    div().size(px(48.)).rounded(radius).overflow_hidden().child(
+                        img(logo)
+                            .size_full()
+                            .object_fit(gpui_kit::ObjectFit::Contain),
+                    ),
                 )
                 .child(
                     div()
@@ -912,40 +1071,7 @@ fn render_tab_about(colors: UiColors, logo: std::sync::Arc<gpui_kit::RenderImage
         .child(settings_divider(colors))
         // 3, 4 & 5. Compact Technology Information, Developer Links & License
         .child(
-            settings_card(colors)
-                .child(
-                    div()
-                        .w_full()
-                        .min_h(px(28.))
-                        .px_4()
-                        .py_1()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_4()
-                        .child(tech_col("Programming Language", "Rust", colors))
-                        .child(Separator::vertical().color(colors.border))
-                        .child(tech_col("UI Framework", "GPUI", colors)),
-                )
-                .child(settings_divider(colors))
-                .child(
-                    div()
-                        .w_full()
-                        .min_h(px(28.))
-                        .px_4()
-                        .py_1()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_4()
-                        .child(tech_col("Component Toolkit", "GPUI Kit", colors))
-                        .child(Separator::vertical().color(colors.border))
-                        .child(tech_col(
-                            "Application Type",
-                            "Native Desktop Application",
-                            colors,
-                        )),
-                )
+            info_card
                 .child(settings_divider(colors))
                 .child(about_action_row(
                     "Developer",

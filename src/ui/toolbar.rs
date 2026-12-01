@@ -3,7 +3,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants, Toggle};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
@@ -89,13 +89,16 @@ pub fn render_main_toolbar(
                 .min_w_0()
                 .items_center()
                 .gap(SPACE_SM)
-                .child(toolbar_icon_button(
-                    "toolbar-sidebar-toggle",
-                    IconName::PanelLeft,
-                    "Toggle sidebar",
-                    props.radius,
-                    on_toggle_sidebar,
-                ))
+                .child(
+                    toolbar_icon_button(
+                        "toolbar-sidebar-toggle",
+                        IconName::PanelLeft,
+                        "Toggle sidebar",
+                        props.radius,
+                        on_toggle_sidebar,
+                    )
+                    .debug_selector(|| "toolbar-sidebar-toggle".into()),
+                )
                 .when(props.can_go_back, |this| {
                     this.child(
                         toolbar_icon_button(
@@ -246,22 +249,16 @@ pub fn render_main_toolbar(
                             };
 
                             this.content(
-                                div()
-                                    .debug_selector(|| "grouping-mode-toggle".into())
-                                    .child(
-                                        Toggle::new("grouping-mode-toggle")
-                                            .checked(props.is_group_series)
-                                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                            .tooltip(tooltip)
-                                            .child(control_icon(icon))
-                                            .on_click(move |&_checked, window, cx| {
-                                                on_toggle_group_series(
-                                                    next_is_group_series,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
+                                toolbar_icon_button(
+                                    "grouping-mode-toggle",
+                                    icon,
+                                    tooltip,
+                                    props.radius,
+                                    move |_, window, cx| {
+                                        on_toggle_group_series(next_is_group_series, window, cx);
+                                    },
+                                )
+                                .debug_selector(|| "grouping-mode-toggle".into()),
                             )
                         })
                         // 2. Contextual view toggle: switches between Grid and List view
@@ -274,16 +271,16 @@ pub fn render_main_toolbar(
                             let on_toggle_grid = on_toggle_grid.clone();
 
                             this.content(
-                                div().debug_selector(|| "view-mode-toggle".into()).child(
-                                    Toggle::new("view-mode-toggle")
-                                        .checked(props.is_grid_mode)
-                                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                                        .tooltip(tooltip)
-                                        .child(control_icon(icon))
-                                        .on_click(move |&_checked, window, cx| {
-                                            on_toggle_grid(next_is_grid, window, cx);
-                                        }),
-                                ),
+                                toolbar_icon_button(
+                                    "view-mode-toggle",
+                                    icon,
+                                    tooltip,
+                                    props.radius,
+                                    move |_, window, cx| {
+                                        on_toggle_grid(next_is_grid, window, cx);
+                                    },
+                                )
+                                .debug_selector(|| "view-mode-toggle".into()),
                             )
                         })
                         // 3. Sort Dropdown (neutral appearance when idle)

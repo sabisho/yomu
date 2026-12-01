@@ -28,10 +28,6 @@ impl Yomu {
         self.library.settings().corner_rounding.radius_lg_pixels()
     }
 
-    pub(crate) fn radius_xl_px(&self) -> f32 {
-        self.library.settings().corner_rounding.radius_xl_pixels()
-    }
-
     pub(crate) fn set_border_size(&mut self, size: BorderSize, cx: &mut Context<Self>) {
         if self.is_quitting || self.library.settings().border_size == size {
             return;
@@ -173,7 +169,7 @@ impl Yomu {
         {
             Ok(themes) => themes,
             Err(error) => {
-                self.theme_status = Some(format!("Custom theme file error: {error:#}"));
+                eprintln!("yomu: custom theme file error: {error:#}");
                 cx.notify();
                 return false;
             }
@@ -182,11 +178,6 @@ impl Yomu {
         let selected = self.library.settings().theme_name.clone();
         let was_custom = self.custom_themes.contains_key(&selected);
         self.custom_themes = themes;
-        self.theme_status = Some(format!(
-            "Loaded {} custom theme(s) from {}",
-            self.custom_themes.len(),
-            self.custom_theme_path.display()
-        ));
 
         if let Some(config) = self.custom_themes.get(&selected).cloned() {
             KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));

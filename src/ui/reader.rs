@@ -26,7 +26,7 @@ use yomu::{
 
 use super::components::{
     CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_LARGE, SPACE_MD, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
-    control_icon, pill, with_alpha,
+    control_icon, pill, toolbar_icon_button, with_alpha,
 };
 use super::theme::UiColors;
 
@@ -239,6 +239,17 @@ fn reader_page_error(
         .into_any_element()
 }
 
+/// Returns the `(left_tooltip, right_tooltip)` pair for page-turn buttons in
+/// `reader_header` and `lateral_turners`, respecting RTL direction and `vim_mode`.
+pub fn page_turn_tooltips(is_rtl: bool, vim_mode: bool) -> (&'static str, &'static str) {
+    match (is_rtl, vim_mode) {
+        (true, true) => ("Next page (Left or J)", "Previous page (Right or K)"),
+        (false, true) => ("Previous page (Left or K)", "Next page (Right or J)"),
+        (true, false) => ("Next page (Left)", "Previous page (Right)"),
+        (false, false) => ("Previous page (Left)", "Next page (Right)"),
+    }
+}
+
 /// Autohiding top navigation and header overlay for the reader canvas.
 #[allow(clippy::too_many_arguments)]
 pub fn reader_header(
@@ -250,6 +261,7 @@ pub fn reader_header(
     first_page_is_cover: bool,
     current_spread_override: PageSpreadOverride,
     header_menu_open: bool,
+    vim_mode: bool,
     colors: UiColors,
     radius: Pixels,
     on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -308,6 +320,7 @@ pub fn reader_header(
                                 .child(
                                     Button::new("reader-back-btn")
                                         .ghost()
+                                        .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
                                         .icon(control_icon(IconName::ArrowLeft))
                                         .rounded(ButtonRounded::Size(btn_radius))
                                         .label("Library")
@@ -326,48 +339,36 @@ pub fn reader_header(
                                         .max_w(px(280.)),
                                 ),
                         )
-                        .content(
+                        .content({
+                            let (prev_tooltip, next_tooltip) =
+                                page_turn_tooltips(reading_direction.is_rtl(), vim_mode);
                             ToolbarGroup::new("reader-page-group")
                                 .label("Page Navigation")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
                                 .items_center()
                                 .gap(SPACE_SM)
-                                .child({
-                                    let prev_tooltip = if reading_direction.is_rtl() {
-                                        "Next page (Left or J)"
-                                    } else {
-                                        "Previous page (Left or K)"
-                                    };
-                                    Button::new("reader-header-prev-btn")
-                                        .ghost()
-                                        .icon(control_icon(IconName::ChevronLeft))
-                                        .rounded(ButtonRounded::Size(btn_radius))
-                                        .tooltip(prev_tooltip)
-                                        .accessibility_label(prev_tooltip)
-                                        .on_click(move |event, window, cx| {
-                                            on_turn_prev(event, window, cx);
-                                        })
-                                })
+                                .child(toolbar_icon_button(
+                                    "reader-header-prev-btn",
+                                    IconName::ChevronLeft,
+                                    prev_tooltip,
+                                    radius,
+                                    move |event, window, cx| {
+                                        on_turn_prev(event, window, cx);
+                                    },
+                                ))
                                 .content(
                                     Tag::secondary().rounded(btn_radius).child(current_page_str),
                                 )
-                                .child({
-                                    let next_tooltip = if reading_direction.is_rtl() {
-                                        "Previous page (Right or K)"
-                                    } else {
-                                        "Next page (Right or J)"
-                                    };
-                                    Button::new("reader-header-next-btn")
-                                        .ghost()
-                                        .icon(control_icon(IconName::ChevronRight))
-                                        .rounded(ButtonRounded::Size(btn_radius))
-                                        .tooltip(next_tooltip)
-                                        .accessibility_label(next_tooltip)
-                                        .on_click(move |event, window, cx| {
-                                            on_turn_next(event, window, cx);
-                                        })
-                                }),
-                        )
+                                .child(toolbar_icon_button(
+                                    "reader-header-next-btn",
+                                    IconName::ChevronRight,
+                                    next_tooltip,
+                                    radius,
+                                    move |event, window, cx| {
+                                        on_turn_next(event, window, cx);
+                                    },
+                                ))
+                        })
                         .content(
                             ToolbarGroup::new("reader-view-group")
                                 .label("View Controls")
@@ -504,15 +505,13 @@ pub fn reader_header(
                                             }
                                         }),
                                 )
-                                .child(
-                                    Button::new("reader-fullscreen-toggle")
-                                        .ghost()
-                                        .icon(control_icon(IconName::Maximize))
-                                        .rounded(ButtonRounded::Size(btn_radius))
-                                        .tooltip("Toggle fullscreen (F11)")
-                                        .accessibility_label("Toggle fullscreen (F11)")
-                                        .on_click(move |_, window, _| window.toggle_fullscreen()),
-                                ),
+                                .child(toolbar_icon_button(
+                                    "reader-fullscreen-toggle",
+                                    IconName::Maximize,
+                                    "Toggle fullscreen (F or F11)",
+                                    radius,
+                                    move |_, window, _| window.toggle_fullscreen(),
+                                )),
                         ),
                 ),
         )
@@ -523,24 +522,17 @@ pub fn lateral_turners(
     _colors: UiColors,
     radius: Pixels,
     is_rtl: bool,
+    vim_mode: bool,
     on_left: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_right: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> (Stateful<Div>, Stateful<Div>) {
-    let left_tooltip = if is_rtl {
-        "Next page (Left or J)"
-    } else {
-        "Previous page (Left or K)"
-    };
-    let right_tooltip = if is_rtl {
-        "Previous page (Right or K)"
-    } else {
-        "Next page (Right or J)"
-    };
+    let (left_tooltip, right_tooltip) = page_turn_tooltips(is_rtl, vim_mode);
 
+    let turner_radius = button_radius(radius, px(40.));
     let left_btn = Button::new("reader-prev-chevron")
         .icon(Icon::new(IconName::ChevronLeft).size(ICON_SIZE_LARGE))
         .with_size(ComponentSize::Size(px(40.)))
-        .rounded(ButtonRounded::Size(radius))
+        .rounded(ButtonRounded::Size(turner_radius))
         .secondary()
         .outline()
         .tooltip(left_tooltip)
@@ -552,7 +544,7 @@ pub fn lateral_turners(
     let right_btn = Button::new("reader-next-chevron")
         .icon(Icon::new(IconName::ChevronRight).size(ICON_SIZE_LARGE))
         .with_size(ComponentSize::Size(px(40.)))
-        .rounded(ButtonRounded::Size(radius))
+        .rounded(ButtonRounded::Size(turner_radius))
         .secondary()
         .outline()
         .tooltip(right_tooltip)
@@ -606,12 +598,11 @@ pub struct ReaderProps<'a> {
     pub reader: &'a Reader,
     pub colors: UiColors,
     pub radius: Pixels,
-    pub border_px: f32,
-    pub radius_xl_px: f32,
     pub book_title: SharedString,
     pub hud: Option<SharedString>,
     pub scroll_handle: Option<&'a ReaderScrollHandle>,
     pub header_menu_open: bool,
+    pub vim_mode: bool,
 }
 
 /// Renders the complete reader view: pages canvas, progress indicator, HUD pills,
@@ -981,6 +972,7 @@ pub fn render_reader(
         reader.first_page_is_cover,
         reader.current_spread_override(),
         props.header_menu_open,
+        props.vim_mode,
         props.colors,
         props.radius,
         on_back,
@@ -1007,6 +999,7 @@ pub fn render_reader(
             props.colors,
             props.radius,
             is_rtl,
+            props.vim_mode,
             move |e, w, cx| l(e, w, cx),
             move |e, w, cx| r(e, w, cx),
         )
@@ -1040,9 +1033,6 @@ pub fn render_reader(
         .when(!reader.continuous, |this| {
             this.child(left_chevron).child(right_chevron)
         })
-        .children(reader.show_help.then(|| {
-            super::overlays::help_overlay(props.colors, props.border_px, props.radius_xl_px)
-        }))
         .when_some(props.scroll_handle, |this, handle| {
             this.vertical_scrollbar(handle)
         })
@@ -1076,6 +1066,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         };
         let settings = Settings {
             continuous: true,
@@ -1099,6 +1090,26 @@ mod tests {
         assert_eq!(
             continuous_canvas_state(&reader),
             ContinuousCanvasState::Pages
+        );
+    }
+
+    #[test]
+    fn page_turn_tooltips_respect_rtl_and_vim_mode() {
+        assert_eq!(
+            page_turn_tooltips(false, false),
+            ("Previous page (Left)", "Next page (Right)")
+        );
+        assert_eq!(
+            page_turn_tooltips(true, false),
+            ("Next page (Left)", "Previous page (Right)")
+        );
+        assert_eq!(
+            page_turn_tooltips(false, true),
+            ("Previous page (Left or K)", "Next page (Right or J)")
+        );
+        assert_eq!(
+            page_turn_tooltips(true, true),
+            ("Next page (Left or J)", "Previous page (Right or K)")
         );
     }
 }

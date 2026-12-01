@@ -175,8 +175,11 @@ fn checkin_archive(
             modified,
             archive,
         };
-        if let Some(idx) = pool.iter().position(|c| c.path == entry.path) {
-            pool[idx] = entry;
+        let same_path_count = pool.iter().filter(|c| c.path == entry.path).count();
+        if same_path_count >= 4 {
+            if let Some(idx) = pool.iter().position(|c| c.path == entry.path) {
+                pool[idx] = entry;
+            }
             return;
         }
         if pool.len() >= 8 {
@@ -238,23 +241,26 @@ fn list_rar_pages(path: &Path) -> Result<Vec<String>> {
     Ok(pages)
 }
 
-/// Names of every page in reading order.
-pub fn list_pages(path: &Path, kind: SourceKind) -> Result<Vec<String>> {
-    let mut pages = match kind {
+/// Names of every page in reading order, along with the detected archive format (when `kind` is `Archive`).
+pub fn list_pages_with_format(
+    path: &Path,
+    kind: SourceKind,
+) -> Result<(Vec<String>, Option<ArchiveFormat>)> {
+    let (mut pages, format) = match kind {
         SourceKind::Archive => {
-            let format = detect_archive_format(path);
-            match format {
+            let detected = detect_archive_format(path);
+            match detected {
                 ArchiveFormat::Zip => match list_zip_pages(path) {
-                    Ok(pages) => pages,
+                    Ok(pages) => (pages, Some(ArchiveFormat::Zip)),
                     Err(primary_err) => match list_rar_pages(path) {
-                        Ok(pages) => pages,
+                        Ok(pages) => (pages, Some(ArchiveFormat::Rar)),
                         Err(_) => return Err(primary_err),
                     },
                 },
                 ArchiveFormat::Rar => match list_rar_pages(path) {
-                    Ok(pages) => pages,
+                    Ok(pages) => (pages, Some(ArchiveFormat::Rar)),
                     Err(primary_err) => match list_zip_pages(path) {
-                        Ok(pages) => pages,
+                        Ok(pages) => (pages, Some(ArchiveFormat::Zip)),
                         Err(_) => return Err(primary_err),
                     },
                 },
@@ -264,11 +270,16 @@ pub fn list_pages(path: &Path, kind: SourceKind) -> Result<Vec<String>> {
             let mut out = Vec::new();
             walk_folder(path, path, 0, &mut out)
                 .with_context(|| format!("reading folder {}", path.display()))?;
-            out
+            (out, None)
         }
     };
     pages.sort_by(|a, b| natural_cmp(a, b));
-    Ok(pages)
+    Ok((pages, format))
+}
+
+/// Names of every page in reading order.
+pub fn list_pages(path: &Path, kind: SourceKind) -> Result<Vec<String>> {
+    list_pages_with_format(path, kind).map(|(pages, _)| pages)
 }
 
 fn walk_folder(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> io::Result<()> {
@@ -757,9 +768,108 @@ pub fn read_page_with_session(
     }
 }
 
+/// Maximum size for optional `ComicInfo.xml` metadata (512 KiB).
+pub const MAX_COMIC_INFO_BYTES: u64 = 512 * 1024;
+
 /// Raw (still encoded) bytes of one page.
 pub fn read_page(path: &Path, kind: SourceKind, name: &str) -> Result<Vec<u8>> {
     read_page_with_session(path, kind, name, None, None)
+}
+
+/// Reads optional `ComicInfo.xml` from a CBZ/ZIP archive or folder without extracting to disk.
+/// Missing, oversized (`> MAX_COMIC_INFO_BYTES`), unsafe, or unreadable entries return `None`.
+pub fn read_comic_info(path: &Path, kind: SourceKind) -> Option<Vec<u8>> {
+    match kind {
+        SourceKind::Folder => {
+            let entries = fs::read_dir(path).ok()?;
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.eq_ignore_ascii_case("comicinfo.xml") {
+                    continue;
+                }
+                let Ok(safe) = resolve_safe_folder_entry(path, name_str) else {
+                    continue;
+                };
+                let Ok(file) = File::open(safe) else {
+                    continue;
+                };
+                if file
+                    .metadata()
+                    .is_ok_and(|m| m.len() > MAX_COMIC_INFO_BYTES)
+                {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if file
+                    .take(MAX_COMIC_INFO_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_err()
+                {
+                    return None;
+                }
+                if buf.len() as u64 > MAX_COMIC_INFO_BYTES {
+                    return None;
+                }
+                return Some(buf);
+            }
+            None
+        }
+        SourceKind::Archive => {
+            if detect_archive_format(path) != ArchiveFormat::Zip {
+                return None;
+            }
+            let (mut archive, len, modified) = checkout_archive(path).ok()?;
+            let result = (|| -> Option<Vec<u8>> {
+                let mut root_match: Option<usize> = None;
+                let mut nested_match: Option<usize> = None;
+                for i in 0..archive.len() {
+                    let Ok(entry) = archive.by_index_raw(i) else {
+                        continue;
+                    };
+                    let Ok(name) = entry.name() else {
+                        continue;
+                    };
+                    if !is_safe_archive_entry_name(&name) || entry.is_dir() {
+                        continue;
+                    }
+                    let base = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+                    if base.eq_ignore_ascii_case("comicinfo.xml") {
+                        if !name.contains('/') && !name.contains('\\') {
+                            root_match = Some(i);
+                            break;
+                        } else if nested_match.is_none() {
+                            nested_match = Some(i);
+                        }
+                    }
+                }
+                let idx = root_match.or(nested_match)?;
+                let entry = archive.by_index(idx).ok()?;
+                if entry.size() > MAX_COMIC_INFO_BYTES {
+                    return None;
+                }
+                let mut buf = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
+                entry
+                    .take(MAX_COMIC_INFO_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .ok()?;
+                if buf.len() as u64 > MAX_COMIC_INFO_BYTES {
+                    return None;
+                }
+                Some(buf)
+            })();
+            checkin_archive(path.to_path_buf(), archive, len, modified);
+            result
+        }
+    }
 }
 
 /// Inspects the header of a single page in an archive or folder to extract (width, height)

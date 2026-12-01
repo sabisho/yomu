@@ -1,8 +1,7 @@
 //! Settings dialog view presentation adapter and preferences wiring.
 
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Window, div};
+use gpui_kit::{AnyElement, Context, Window, div, px};
 
 use crate::app::state::Yomu;
 use crate::ui;
@@ -11,7 +10,7 @@ use yomu::util::format_size;
 impl Yomu {
     pub(crate) fn render_settings_content(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cache_size_str = if self.cover_size.error {
@@ -31,8 +30,9 @@ impl Yomu {
             cache_size_str,
             vim_mode: self.is_vim_enabled(),
             colors: self.colors,
-            radius: cx.theme().radius_lg,
+            radius: px(self.radius_px()),
             logo: crate::app::desktop::app_logo_image(),
+            compact: window.viewport_size().width < px(720.),
         };
 
         let view = ui::settings_view::render_settings_view(

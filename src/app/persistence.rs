@@ -118,23 +118,41 @@ impl Yomu {
     /// enforcing `AUTOSAVE_MAX_DELAY` as an upper bound before flushing.
     ///
     /// Modifies only `progress.json`; `library.json` is never touched on page turns.
+    /// Shared debounce state-machine step: increments `seq` and returns `Some(seq)` if a
+    /// trailing timer should be scheduled, or `None` if `AUTOSAVE_MAX_DELAY` has elapsed and
+    /// an immediate flush is required.
+    fn advance_debounce(
+        seq: &mut u64,
+        pending: &mut bool,
+        pending_since: &mut Option<Instant>,
+    ) -> Option<u64> {
+        *seq += 1;
+        let scheduled_seq = *seq;
+        let now = Instant::now();
+        let since = *pending_since.get_or_insert(now);
+        if now.duration_since(since) >= AUTOSAVE_MAX_DELAY {
+            *pending = false;
+            *pending_since = None;
+            None
+        } else {
+            *pending = true;
+            Some(scheduled_seq)
+        }
+    }
+
     pub(crate) fn save_progress_debounced(&mut self, cx: &mut Context<Self>) {
         if self.is_quitting {
             return;
         }
-        self.progress_seq += 1;
-        let scheduled_seq = self.progress_seq;
-        let now = Instant::now();
-        let pending_since = *self.progress_save_pending_since.get_or_insert(now);
-
-        if now.duration_since(pending_since) >= AUTOSAVE_MAX_DELAY {
-            self.progress_save_pending = false;
-            self.progress_save_pending_since = None;
+        let Some(scheduled_seq) = Self::advance_debounce(
+            &mut self.progress_seq,
+            &mut self.progress_save_pending,
+            &mut self.progress_save_pending_since,
+        ) else {
             self.flush_progress_background(cx);
             return;
-        }
+        };
 
-        self.progress_save_pending = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
             let _ = this
@@ -210,19 +228,15 @@ impl Yomu {
             self.save_progress_debounced(cx);
         }
 
-        self.save_seq += 1;
-        let scheduled_seq = self.save_seq;
-        let now = Instant::now();
-        let pending_since = *self.save_pending_since.get_or_insert(now);
-
-        if now.duration_since(pending_since) >= AUTOSAVE_MAX_DELAY {
-            self.save_pending = false;
-            self.save_pending_since = None;
+        let Some(scheduled_seq) = Self::advance_debounce(
+            &mut self.save_seq,
+            &mut self.save_pending,
+            &mut self.save_pending_since,
+        ) else {
             self.flush_save_background(cx);
             return;
-        }
+        };
 
-        self.save_pending = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;
             let _ = this
@@ -503,6 +517,7 @@ mod tests {
                 marks: std::collections::BTreeMap::new(),
                 spread_overrides: std::collections::BTreeMap::new(),
                 page_dimensions: Default::default(),
+                metadata: None,
             };
             this.library.add(book);
         });
@@ -753,6 +768,7 @@ mod tests {
                 marks: std::collections::BTreeMap::new(),
                 spread_overrides: std::collections::BTreeMap::new(),
                 page_dimensions: Default::default(),
+                metadata: None,
             };
             this.library.add(book);
         });
@@ -781,6 +797,7 @@ mod tests {
             marks: std::collections::BTreeMap::new(),
             spread_overrides: std::collections::BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         });
 
         {
@@ -1033,6 +1050,7 @@ mod tests {
                 marks: std::collections::BTreeMap::new(),
                 spread_overrides: std::collections::BTreeMap::new(),
                 page_dimensions: Default::default(),
+                metadata: None,
             };
             this.library.add(book);
             this.save_library_debounced(cx);
@@ -1074,6 +1092,7 @@ mod tests {
                     marks: std::collections::BTreeMap::new(),
                     spread_overrides: std::collections::BTreeMap::new(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 this.library.add(book);
                 this.save_library_debounced(cx);
@@ -1345,7 +1364,6 @@ mod tests {
 
         view.update(cx, |this, _| {
             this.importing = true;
-            this.importing_title = Some("New Comic".to_string());
             this.import_cancel = Some(Arc::clone(&cancel_new));
 
             // Simulate completion path of the older import task:
@@ -1358,14 +1376,12 @@ mod tests {
             if was_active {
                 this.import_cancel = None;
                 this.importing = false;
-                this.importing_title = None;
             }
 
             assert!(
                 this.importing,
                 "newer import must still be marked importing"
             );
-            assert_eq!(this.importing_title.as_deref(), Some("New Comic"));
             assert!(
                 Arc::ptr_eq(this.import_cancel.as_ref().unwrap(), &cancel_new),
                 "newer token must remain active"
@@ -1380,12 +1396,10 @@ mod tests {
             if was_active_new {
                 this.import_cancel = None;
                 this.importing = false;
-                this.importing_title = None;
             }
 
             assert!(!this.importing);
             assert!(this.import_cancel.is_none());
-            assert!(this.importing_title.is_none());
         });
     }
 

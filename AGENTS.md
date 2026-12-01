@@ -10,14 +10,14 @@ Read [GEMINI.md](GEMINI.md) for agent discovery context, [docs/architecture.md](
 
 Yomu is a minimal, keyboard-first, high-performance desktop manga and comic reader built in safe Rust 2024 on **GPUI Kit 0.11.0** (`gpui-fast = 0.1.19` runtime, feature `"gpui-fast"`) under `#![forbid(unsafe_code)]`. It imports CBZ, CBR, ZIP, and RAR archives as well as image directories, decodes and scales pages on background executors, and persists metadata and progress locally.
 
-- **Primary Target:** Linux (Wayland-native with X11 fallback; Nix/devenv runtime).
+- **Primary Target:** Linux (Wayland-native by default with optional `x11` Cargo feature; Nix/devenv runtime).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstractions.
 - **UI Architecture:** Modern macOS HIG two-pane design (persistent 240px sidebar, context-aware 52px toolbar, responsive content views, edge-to-edge immersive reader).
 - **Three-Tier Architectural Boundary:**
   1. *Core Domain Layer (`src/lib.rs` and `src/*.rs`):* GUI-independent Rust combining pure algorithms (layout geometry, animation physics, Vim token parsing, search filtering, selection state machines) with filesystem and persistence operations (archive unpacking, SIMD image decoding, JSON storage). See [src/AGENTS.md](src/AGENTS.md).
   2. *UI Presentation Layer (`src/ui/`):* Reusable GPUI Kit views, components, dialogs, and overlays. See [src/ui/AGENTS.md](src/ui/AGENTS.md).
   3. *Application Orchestration (`src/app/` and `src/main.rs`):* Window lifecycle, state routing, async background scheduling, input dispatch, and persistence coordination. See [src/app/AGENTS.md](src/app/AGENTS.md).
-- **Test Baseline:** **391 active tests** passing (171 core library unit tests in `src/lib.rs`, 220 binary-target UI tests in `src/main.rs`, plus 16 opt-in performance benchmarks; 407 total).
+- **Test Baseline:** **524 active tests** passing (226 core library unit tests in `src/lib.rs`, 298 binary-target UI tests in `src/main.rs`, plus 20 opt-in performance benchmarks/ignored tests; 544 total).
 - **User-Owned Files:** `problems.md` is user-owned. **Never edit, modify, or delete it.**
 
 ---
@@ -153,13 +153,13 @@ Every agent must follow this exact sequence:
 ## 4. Project-Specific Technical Constraints
 
 - **Language & Edition:** Rust 2024 edition (`rust-version = "1.92"`).
-- **Core Frameworks:** GPUI Kit 0.9.0 (`gpui-kit = "=0.9.0"`, `gpui-fast = 0.1.13` runtime via feature `gpui-fast`).
+- **Core Frameworks:** GPUI Kit 0.11.0 (`gpui-kit = "=0.11.0"`, `gpui-fast = "0.1.19"` runtime via feature `gpui-fast`).
 - **Development Environment:** NixOS / `devenv` development shell (`devenv.nix`, `flake.nix`).
 - **Archive Decoders:** Pure Rust for ZIP/CBZ (`zip`) and image decompression (`image`, `zune-jpeg`, `zune-core`, `fast_image_resize`). C++ library linked for RAR/CBR (`unrar`).
 - **Persistence Model:** `$XDG_DATA_HOME/yomu/library.json` (format version 3). Lenient Serde parsing with fallback defaults and automatic timestamped `.corrupt` backups.
 - **Safety Invariant:** Deleting books, folders, or collections from the UI **never** deletes comic files from user storage.
 - **Reading Order Invariant:** Archive entry indices are strictly zero-based and ordered physically. Reading direction (LTR vs RTL) alters only visual motion and navigation mapping, never archive indexing or caching logic.
-- **Global Allocator Policy:** Linux GNU targets use `tikv-jemallocator = "0.6.1"` (`cfg(all(target_os = "linux", target_env = "gnu"))`) to eliminate multi-threaded glibc arena memory retention and actively purge unused pages via `madvise(MADV_DONTNEED)`. Windows and macOS deliberately retain their platform-native system allocators. The global allocator is declared strictly once in `src/main.rs`. Never remove, duplicate, or unconditionally enable jemalloc on non-Linux platforms without explicit justification.
+- **Global Allocator Policy:** Linux GNU targets use `tikv-jemallocator = "0.7.0"` (`cfg(all(target_os = "linux", target_env = "gnu"))`) to eliminate multi-threaded glibc arena memory retention and actively purge unused pages via `madvise(MADV_DONTNEED)`. Windows and macOS deliberately retain their platform-native system allocators. The global allocator is declared strictly once in `src/main.rs`. Never remove, duplicate, or unconditionally enable jemalloc on non-Linux platforms without explicit justification.
 
 ---
 
@@ -177,8 +177,11 @@ devenv shell cargo check --all-targets
 # 3. Strict Clippy lint check with warnings as errors
 devenv shell cargo clippy --all-targets --all-features -- -D warnings
 
-# 4. Full test suite across all targets (391 active tests)
+# 4. Full test suite across all targets (524 active tests)
 devenv shell cargo test --all-targets
+
+# 5. Optional vendor crate check (note: `gpui-fast-wgpu` tests currently fail to compile without upstream `gpui/src/fast/rounded_clip_fixtures.rs`)
+devenv shell cargo test -p gpui-fast-wgpu
 ```
 
 **Validation Rules:**

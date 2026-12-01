@@ -339,6 +339,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         };
         match status {
             ReadStatus::Unread => {}

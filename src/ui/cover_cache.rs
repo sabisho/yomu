@@ -12,11 +12,15 @@ use gpui_kit::{
     Window, hash,
 };
 
-/// Default capacity for the bounded cover cache (256 entries $\approx 138$ MB at 300x450 BGRA8).
-pub const DEFAULT_COVER_CACHE_CAPACITY: usize = 256;
+/// Default capacity for the bounded cover cache (128 entries or 96 MiB, ~3.6x visible grid).
+pub const DEFAULT_COVER_CACHE_CAPACITY: usize = 128;
+
+/// Maximum decoded pixel memory retained by [`BoundedCoverCache`] before LRU eviction (96 MiB).
+pub const DEFAULT_COVER_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
 
 struct CacheEntry {
     item: ImageCacheItem,
+    bytes: u64,
     prev: Option<u64>,
     next: Option<u64>,
 }
@@ -27,6 +31,8 @@ pub struct BoundedCoverCache {
     head: Option<u64>,
     tail: Option<u64>,
     capacity: usize,
+    max_bytes: u64,
+    total_bytes: u64,
 }
 
 impl BoundedCoverCache {
@@ -38,6 +44,8 @@ impl BoundedCoverCache {
             head: None,
             tail: None,
             capacity,
+            max_bytes: DEFAULT_COVER_CACHE_MAX_BYTES,
+            total_bytes: 0,
         });
 
         cx.observe_release(&cache, |this, cx| {
@@ -101,6 +109,18 @@ impl BoundedCoverCache {
         self.push_back(key);
     }
 
+    fn image_bytes(result: &Option<Result<Arc<RenderImage>, ImageCacheError>>) -> u64 {
+        match result {
+            Some(Ok(img)) => {
+                let sz = img.size(0);
+                u64::from(sz.width.0.max(0) as u32)
+                    .saturating_mul(u64::from(sz.height.0.max(0) as u32))
+                    .saturating_mul(4)
+            }
+            _ => 0,
+        }
+    }
+
     /// Load an image using O(1) LRU tracking and bounded eviction.
     pub fn load(
         &mut self,
@@ -113,17 +133,35 @@ impl BoundedCoverCache {
         // Cache hit: O(1) bump key to the tail (most recently used)
         if self.items.contains_key(&key) {
             self.touch(key);
-            return self.items.get(&key).and_then(|e| e.item.use_image(window));
+            let result = self.items.get(&key).and_then(|e| e.item.use_image(window));
+            let new_bytes = Self::image_bytes(&result);
+            if new_bytes > 0
+                && let Some(entry) = self.items.get_mut(&key)
+                && entry.bytes != new_bytes
+            {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(entry.bytes)
+                    .saturating_add(new_bytes);
+                entry.bytes = new_bytes;
+            }
+            if self.total_bytes > self.max_bytes {
+                self.make_room(Some(window), cx);
+            }
+            return result;
         }
 
         self.make_room(Some(window), cx);
 
         let new_item = ImageCacheItem::new(source, cx);
         let result = new_item.use_image(window);
+        let bytes = Self::image_bytes(&result);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.items.insert(
             key,
             CacheEntry {
                 item: new_item,
+                bytes,
                 prev: None,
                 next: None,
             },
@@ -142,6 +180,7 @@ impl BoundedCoverCache {
             key,
             CacheEntry {
                 item,
+                bytes: 0,
                 prev: None,
                 next: None,
             },
@@ -151,12 +190,15 @@ impl BoundedCoverCache {
 
     fn make_room(&mut self, window: Option<&mut Window>, cx: &mut App) {
         let mut window = window;
-        while self.items.len() >= self.capacity {
+        while self.items.len() >= self.capacity
+            || (self.total_bytes > self.max_bytes && self.items.len() > 16)
+        {
             let Some(oldest_key) = self.head else {
                 break;
             };
             self.unlink(oldest_key);
             if let Some(entry) = self.items.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
                 Self::drop_item(entry.item, window.as_deref_mut(), cx);
             }
         }
@@ -166,6 +208,7 @@ impl BoundedCoverCache {
     fn remove_key(&mut self, key: u64, window: Option<&mut Window>, cx: &mut App) {
         self.unlink(key);
         if let Some(entry) = self.items.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             Self::drop_item(entry.item, window, cx);
         }
     }
@@ -181,6 +224,7 @@ impl BoundedCoverCache {
         for (_, entry) in self.items.drain() {
             Self::drop_item(entry.item, window.as_deref_mut(), cx);
         }
+        self.total_bytes = 0;
         self.head = None;
         self.tail = None;
     }
@@ -201,6 +245,30 @@ impl BoundedCoverCache {
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Trim the cache to at most `max_entries` and `max_bytes` when entering the reader,
+    /// releasing LRU covers from both CPU RAM and GPU atlas VRAM while keeping the most
+    /// recently viewed library covers hot for instant return.
+    pub fn trim_for_reader(
+        &mut self,
+        max_entries: usize,
+        max_bytes: u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        while self.items.len() > max_entries
+            || (self.total_bytes > max_bytes && !self.items.is_empty())
+        {
+            let Some(oldest_key) = self.head else {
+                break;
+            };
+            self.unlink(oldest_key);
+            if let Some(entry) = self.items.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                Self::drop_item(entry.item, Some(window), cx);
+            }
+        }
     }
 
     /// Clear all cached items and release their textures without a current window.

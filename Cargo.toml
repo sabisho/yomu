@@ -90,5 +90,6 @@ opt-level = 2
 
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
+gpui-fast-wgpu = { path = "vendor/gpui-fast-wgpu" }
 unrar = { path = "vendor/unrar" }
 

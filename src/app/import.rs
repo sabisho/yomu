@@ -93,44 +93,16 @@ impl Yomu {
                 kind: b.kind,
             })
             .collect();
-        let dirs = Arc::clone(&self.dirs);
         self.details_cover_checked = None;
         self.invalidate_cover_cache_size();
-        self.cover_size.scanning = true;
-        let seq = self.cover_size.seq;
         if let Some(id) = self.selected_book_id.clone() {
             self.check_details_cover(&id, cx);
         }
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let _ = dirs.clear_covers();
-                    library::ensure_covers_for_jobs_cancellable(&jobs, &dirs, size, Some(&cancel));
-                    dirs.try_cache_size_bytes()
-                })
-                .await;
-            let _ = this
-                .update(cx, |this, cx| {
-                    if this.cover_size.seq == seq && !this.is_quitting {
-                        this.cover_size.scanning = false;
-                        match result {
-                            Ok(bytes) => {
-                                this.cover_size.cached_bytes = Some(bytes);
-                                this.cover_size.error = false;
-                            }
-                            Err(err) => {
-                                eprintln!("yomu: failed to calculate cover cache size: {err:#}");
-                                this.cover_size.cached_bytes = None;
-                                this.cover_size.error = true;
-                            }
-                        }
-                        cx.notify();
-                    }
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_cover_size_task(cx, move |dirs| {
+            let _ = dirs.clear_covers();
+            library::ensure_covers_for_jobs_cancellable(&jobs, dirs, size, Some(&cancel));
+            dirs.try_cache_size_bytes()
+        });
         self.show_toast("Thumbnail cache cleared", cx);
         cx.notify();
     }
@@ -157,6 +129,7 @@ impl Yomu {
             cache.clear_without_window(cx);
         });
         self.selection.clear();
+        self.missing_book_ids.clear();
         self.open_group = None;
         self.group_scroll.set_offset(Point::default());
         self.library.clear_all_data();
@@ -190,40 +163,12 @@ impl Yomu {
         self.details_cover_available = false;
         self.details_cover_seq += 1;
         self.invalidate_cover_cache_size();
-        self.cover_size.scanning = true;
         self.cover_size.cached_bytes = None;
-        let seq = self.cover_size.seq;
-        let dirs = Arc::clone(&self.dirs);
         yomu::archive::clear_archive_pool();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    dirs.clear_covers()?;
-                    dirs.try_cache_size_bytes()
-                })
-                .await;
-            let _ = this
-                .update(cx, |this, cx| {
-                    if this.cover_size.seq == seq && !this.is_quitting {
-                        this.cover_size.scanning = false;
-                        match result {
-                            Ok(bytes) => {
-                                this.cover_size.cached_bytes = Some(bytes);
-                                this.cover_size.error = false;
-                            }
-                            Err(err) => {
-                                eprintln!("yomu: failed to clear cover cache: {err:#}");
-                                this.cover_size.cached_bytes = None;
-                                this.cover_size.error = true;
-                            }
-                        }
-                        cx.notify();
-                    }
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_cover_size_task(cx, |dirs| {
+            dirs.clear_covers()?;
+            dirs.try_cache_size_bytes()
+        });
         self.save_progress(cx);
         self.save_library(cx);
         self.show_toast("Application data reset to defaults", cx);
@@ -273,7 +218,6 @@ impl Yomu {
         }
         self.importing = true;
         self.imported_count = 0;
-        self.importing_title = None;
         let cancel_token = Arc::new(AtomicBool::new(false));
         self.import_cancel = Some(Arc::clone(&cancel_token));
         cx.notify();
@@ -299,6 +243,7 @@ impl Yomu {
 
         let cancel_ui = Arc::clone(&cancel_token);
         cx.spawn(async move |this, cx| {
+            let mut empty_wait_ms = 4u64;
             loop {
                 let should_stop = this
                     .read_with(cx, |this, _| {
@@ -314,7 +259,6 @@ impl Yomu {
                         if was_active {
                             this.import_cancel = None;
                             this.importing = false;
-                            this.importing_title = None;
                             if this.imported_count > 0 && !this.is_quitting {
                                 this.save_library(cx);
                             }
@@ -347,6 +291,7 @@ impl Yomu {
 
                 let mut finished = false;
                 if !batch.is_empty() {
+                    empty_wait_ms = 4;
                     let _ = this
                         .update(cx, |this, cx| {
                             let mut added_any = false;
@@ -356,12 +301,11 @@ impl Yomu {
                                         if this.is_quitting || cancel_ui.load(Ordering::Relaxed) {
                                             continue;
                                         }
-                                        let title = book.title.clone();
+                                        this.missing_book_ids.remove(&book.id);
                                         if this.library.add(book) {
                                             this.imported_count += 1;
                                             added_any = true;
                                         }
-                                        this.importing_title = Some(title);
                                     }
                                     ImportEvent::Finished(report) => {
                                         finished = true;
@@ -372,7 +316,6 @@ impl Yomu {
                                         if was_active {
                                             this.import_cancel = None;
                                             this.importing = false;
-                                            this.importing_title = None;
                                             if this.imported_count > 0 && !this.is_quitting {
                                                 if report.added.iter().any(|b| b.series.is_some()) {
                                                     this.library.settings_mut().group_series = true;
@@ -415,7 +358,6 @@ impl Yomu {
                             if was_active {
                                 this.import_cancel = None;
                                 this.importing = false;
-                                this.importing_title = None;
                                 if this.imported_count > 0 && !this.is_quitting {
                                     this.save_library(cx);
                                 }
@@ -426,8 +368,9 @@ impl Yomu {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(empty_wait_ms))
                     .await;
+                empty_wait_ms = (empty_wait_ms * 2).min(50);
             }
         })
         .detach();

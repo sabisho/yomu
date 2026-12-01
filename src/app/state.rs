@@ -4,7 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     rc::Rc,
@@ -142,6 +142,12 @@ pub enum NavDestination {
 
 pub use crate::ui::reader::ReaderScrollHandle;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryFocus {
+    Book(String),
+    Group(String),
+}
+
 pub struct Yomu {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) dirs: Arc<DataDirs>,
@@ -150,8 +156,6 @@ pub struct Yomu {
     pub(crate) custom_themes: HashMap<String, Rc<ThemeConfig>>,
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) custom_theme_path: PathBuf,
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) theme_status: Option<String>,
     pub(crate) reader: Option<Reader>,
     /// Images that are no longer shown. Their GPU textures are freed on the next render,
     /// because that is where we have access to the `Window`.
@@ -163,10 +167,10 @@ pub struct Yomu {
     pub(crate) hud: Option<SharedString>,
     pub(crate) hud_seq: u64,
     pub(crate) importing: bool,
-    pub(crate) importing_title: Option<String>,
     pub(crate) imported_count: usize,
     pub(crate) import_cancel: Option<Arc<AtomicBool>>,
     pub(crate) cover_gen_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) missing_book_ids: HashSet<String>,
     pub(crate) system_dark: bool,
     /// When the previous animated frame was drawn; `None` while nothing is animating.
     pub(crate) last_frame: Option<Instant>,
@@ -175,12 +179,18 @@ pub struct Yomu {
     /// Tests drive the animation clock by hand instead of using real time.
     #[cfg(test)]
     pub frame_dt: Option<f32>,
+    /// Mirrors GPUI Kit's active `Dialog` / `AlertDialog` stack so `Yomu::on_key` /
+    /// `on_overlay_key` can synchronously intercept and route modal shortcuts (`Esc`, `Enter`,
+    /// `y`/`n`/`q`, `?`, `1`–`6`), track nested Settings return (`confirm_return_to_settings`),
+    /// and dispatch `confirm_accept` / `save_series_dialog` without async dialog queries.
     pub(crate) overlay: Option<Overlay>,
     pub(crate) confirm_return_to_settings: bool,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) overlay_closed_at: Option<Instant>,
     /// Books picked for bulk actions in the library.
     pub(crate) selection: Selection,
+    /// Keyboard-focused item (book or group) in the active library view.
+    pub(crate) focused_library_item: Option<LibraryFocus>,
     /// Transient library filter; it is not part of persisted reader settings.
     pub(crate) search_query: String,
     pub(crate) search_active: bool,
@@ -198,6 +208,8 @@ pub struct Yomu {
     pub(crate) reader_scroll_sync: Rc<Cell<Option<f32>>>,
     pub(crate) library_scroll_controller: ui::scroll::PlatformScrollController,
     pub(crate) library_stillness_seq: u64,
+    pub(crate) collections_scroll_controller: ui::scroll::PlatformScrollController,
+    pub(crate) collections_stillness_seq: u64,
     pub(crate) reader_stillness_timer_active: bool,
     pub(crate) reader_swipe_timer_active: bool,
     pub(crate) reader_header_menu_mask: u8,
@@ -231,6 +243,8 @@ pub struct Yomu {
     pub(crate) nav_history_idx: usize,
     pub(crate) view_mode_grid: bool,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) narrow_window: bool,
+    pub(crate) narrow_sidebar_open: bool,
     pub vim_cli_override: bool,
     pub(crate) details_cover_checked: Option<String>,
     pub(crate) details_cover_available: bool,
@@ -332,7 +346,6 @@ impl Yomu {
                 .unwrap_or(std::path::Path::new("."))
                 .join("themes.toml")
         });
-        let mut theme_status = None;
         let mut custom_themes = HashMap::new();
         match ensure_custom_theme_file(&custom_theme_path).and_then(|()| {
             let contents = fs::read_to_string(&custom_theme_path)?;
@@ -340,7 +353,7 @@ impl Yomu {
             parse_custom_themes(&contents, &built_in_names)
         }) {
             Ok(themes) => custom_themes = themes,
-            Err(error) => theme_status = Some(format!("Custom theme file: {error:#}")),
+            Err(error) => eprintln!("yomu: custom theme file error: {error:#}"),
         }
         let system_dark = true;
         let scheme = library.settings().color_scheme.clone();
@@ -357,9 +370,6 @@ impl Yomu {
             && let Some(config) = built_in_theme(DEFAULT_THEME_NAME)
         {
             KitTheme::update(cx, |theme| ui::theme::apply_theme_config(theme, &config));
-            theme_status.get_or_insert_with(|| {
-                format!("Theme “{selected_theme}” was unavailable; using {DEFAULT_THEME_NAME}")
-            });
         }
         Self::apply_corner_rounding(library.settings().corner_rounding, cx);
         let mut colors = UiColors::from_app(cx);
@@ -399,7 +409,6 @@ impl Yomu {
             colors,
             custom_themes,
             custom_theme_path,
-            theme_status,
             reader: None,
             decode_admission: Arc::new(yomu::pagecache::DecodeAdmissionController::for_system()),
             garbage: Vec::new(),
@@ -413,10 +422,10 @@ impl Yomu {
             hud: None,
             hud_seq: 0,
             importing: false,
-            importing_title: None,
             imported_count: 0,
             import_cancel: None,
             cover_gen_cancel: None,
+            missing_book_ids: HashSet::new(),
             system_dark,
             last_frame: None,
             dt_smoothed: None,
@@ -427,6 +436,7 @@ impl Yomu {
             settings_tab: SettingsTab::Appearance,
             overlay_closed_at: None,
             selection: Selection::new(),
+            focused_library_item: None,
             search_query: String::new(),
             search_active: false,
             search_input: Some(search_input),
@@ -441,6 +451,8 @@ impl Yomu {
             reader_scroll_sync: Rc::new(Cell::new(None)),
             library_scroll_controller: ui::scroll::PlatformScrollController::new(),
             library_stillness_seq: 0,
+            collections_scroll_controller: ui::scroll::PlatformScrollController::new(),
+            collections_stillness_seq: 0,
             reader_stillness_timer_active: false,
             reader_swipe_timer_active: false,
             reader_header_menu_mask: 0,
@@ -475,6 +487,8 @@ impl Yomu {
             nav_history_idx: 0,
             view_mode_grid,
             sidebar_collapsed: false,
+            narrow_window: false,
+            narrow_sidebar_open: false,
             vim_cli_override: false,
             details_cover_checked: None,
             details_cover_available: true,
@@ -643,12 +657,6 @@ impl Yomu {
                 NavDestination::Section(ui::sidebar::SidebarSection::AllManga)
             }
             ui::sidebar::MainView::Details(id) => NavDestination::Details(id),
-            ui::sidebar::MainView::Settings => {
-                self.library_scroll_controller.reset();
-                self.active_view = ui::sidebar::MainView::Settings;
-                cx.notify();
-                return;
-            }
         };
         self.navigate_to_dest(dest, cx);
     }
@@ -695,8 +703,16 @@ impl Yomu {
         cx.notify();
     }
 
+    pub fn is_narrow_window(window: &Window) -> bool {
+        window.viewport_size().width < px(720.)
+    }
+
     pub fn is_sidebar_collapsed(&self, window: &Window) -> bool {
-        self.sidebar_collapsed || window.viewport_size().width < px(720.)
+        if Self::is_narrow_window(window) {
+            !self.narrow_sidebar_open
+        } else {
+            self.sidebar_collapsed
+        }
     }
 
     pub fn set_collection_sort(
@@ -747,6 +763,9 @@ impl Yomu {
     }
 
     pub fn current_scroll_handle(&self) -> ScrollHandle {
+        if matches!(self.overlay, Some(Overlay::Settings)) {
+            return self.settings_scroll.clone();
+        }
         if self.open_group.is_some() {
             self.group_scroll.base_handle().clone()
         } else {
@@ -754,7 +773,6 @@ impl Yomu {
                 ui::sidebar::MainView::ContinueReading => self.continue_reading_scroll.clone(),
                 ui::sidebar::MainView::AllManga => self.library_scroll.base_handle().clone(),
                 ui::sidebar::MainView::Details(_) => self.details_scroll.clone(),
-                ui::sidebar::MainView::Settings => self.settings_scroll.clone(),
             }
         }
     }
@@ -767,7 +785,11 @@ impl Yomu {
         if self.is_quitting || self.overlay.is_some() || self.reader.is_some() {
             return;
         }
-        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if self.narrow_window {
+            self.narrow_sidebar_open = !self.narrow_sidebar_open;
+        } else {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
         cx.notify();
     }
 
@@ -805,7 +827,7 @@ impl Yomu {
                     break;
                 };
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1500))
+                    .timer(std::time::Duration::from_millis(5000))
                     .await;
                 if is_quitting {
                     continue;
@@ -872,10 +894,10 @@ impl Yomu {
         self.cover_size.error = false;
     }
 
-    pub(crate) fn refresh_cover_cache_size(&mut self, cx: &mut Context<Self>) {
-        if self.is_quitting || self.cover_size.scanning {
-            return;
-        }
+    pub(crate) fn spawn_cover_size_task<F>(&mut self, cx: &mut Context<Self>, work: F)
+    where
+        F: FnOnce(&DataDirs) -> anyhow::Result<u64> + Send + 'static,
+    {
         self.cover_size.seq = self.cover_size.seq.wrapping_add(1);
         self.cover_size.scanning = true;
         self.cover_size.error = false;
@@ -884,7 +906,7 @@ impl Yomu {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { dirs.try_cache_size_bytes() })
+                .spawn(async move { work(&dirs) })
                 .await;
             let _ = this
                 .update(cx, |this, cx| {
@@ -907,5 +929,12 @@ impl Yomu {
                 .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn refresh_cover_cache_size(&mut self, cx: &mut Context<Self>) {
+        if self.is_quitting || self.cover_size.scanning {
+            return;
+        }
+        self.spawn_cover_size_task(cx, |dirs| dirs.try_cache_size_bytes());
     }
 }

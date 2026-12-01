@@ -121,7 +121,6 @@ pub struct Reader {
     /// Where `''` jumps back to.
     pub back_page: Option<usize>,
     pub show_info: bool,
-    pub show_help: bool,
     pub last_sync_key: Option<ReaderSyncKey>,
 }
 
@@ -206,7 +205,6 @@ impl Reader {
             swipe: HorizontalSwipe::new(),
             back_page: None,
             show_info: false,
-            show_help: false,
             last_sync_key: None,
         };
         reader.rebuild_spread_plan();
@@ -974,6 +972,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         };
         let settings = Settings {
             continuous: true,
@@ -1017,6 +1016,7 @@ mod tests {
                 marks: BTreeMap::new(),
                 spread_overrides: BTreeMap::new(),
                 page_dimensions: Arc::default(),
+                metadata: None,
             },
             &Settings {
                 continuous: true,
@@ -1147,6 +1147,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         };
         let settings = Settings::default();
         let reader = Reader::new(&book, &settings);
@@ -1170,6 +1171,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         };
         let settings = Settings {
             continuous: true,
@@ -1219,6 +1221,7 @@ mod tests {
             marks: BTreeMap::new(),
             spread_overrides: BTreeMap::new(),
             page_dimensions: Default::default(),
+            metadata: None,
         }
     }
 

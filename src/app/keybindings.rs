@@ -23,6 +23,11 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        if self.narrow_window && self.narrow_sidebar_open && token == "escape" {
+            self.narrow_sidebar_open = false;
+            cx.notify();
+            return;
+        }
         match self.overlay.as_mut() {
             Some(Overlay::Confirm(_)) => match token {
                 "enter" | "y" => {
@@ -39,7 +44,7 @@ impl Yomu {
                 "escape" | "n" | "q" => self.close_overlay_window(window, cx),
                 _ => {}
             },
-            Some(Overlay::Properties(_)) => {
+            Some(Overlay::Properties) => {
                 if matches!(token, "escape" | "enter" | "space" | "q") {
                     self.close_overlay_window(window, cx);
                 }
@@ -65,6 +70,11 @@ impl Yomu {
                 }
                 _ => {}
             },
+            Some(Overlay::Help) => {
+                if matches!(token, "escape" | "?" | "q") {
+                    self.close_overlay_window(window, cx);
+                }
+            }
             Some(Overlay::Series(_)) | None => {}
         }
     }
@@ -81,6 +91,11 @@ impl Yomu {
         if self.is_quitting {
             return;
         }
+        if self.narrow_window && self.narrow_sidebar_open && token == "escape" {
+            self.narrow_sidebar_open = false;
+            cx.notify();
+            return;
+        }
         let is_library_view = matches!(self.active_view, crate::ui::sidebar::MainView::AllManga);
         if !is_library_view {
             if self.search_active {
@@ -92,20 +107,12 @@ impl Yomu {
                     if !self.selection.is_empty() {
                         self.selection.clear();
                         cx.notify();
-                    } else if matches!(
-                        self.active_view,
-                        crate::ui::sidebar::MainView::Details(_)
-                            | crate::ui::sidebar::MainView::Settings
-                    ) {
+                    } else if matches!(self.active_view, crate::ui::sidebar::MainView::Details(_)) {
                         self.navigate_back(cx);
                     }
                 }
                 "backspace" => {
-                    if matches!(
-                        self.active_view,
-                        crate::ui::sidebar::MainView::Details(_)
-                            | crate::ui::sidebar::MainView::Settings
-                    ) {
+                    if matches!(self.active_view, crate::ui::sidebar::MainView::Details(_)) {
                         self.navigate_back(cx);
                     }
                 }
@@ -142,22 +149,31 @@ impl Yomu {
             }
             return;
         }
+        let vim_enabled = self.is_vim_enabled();
         match token {
             "C-a" => {
                 let order = self.current_view_order_shared();
                 self.selection.select_all(&order);
                 cx.notify();
             }
-            "x" => {
-                let order = self.current_view_order_shared();
-                if let Some(first) = order.first() {
-                    self.selection.toggle(first);
-                    cx.notify();
-                }
-            }
+            "up" => self.move_library_focus(0, -1, cx),
+            "down" => self.move_library_focus(0, 1, cx),
+            "left" => self.move_library_focus(-1, 0, cx),
+            "right" => self.move_library_focus(1, 0, cx),
+            "k" if vim_enabled => self.move_library_focus(0, -1, cx),
+            "j" if vim_enabled => self.move_library_focus(0, 1, cx),
+            "h" if vim_enabled => self.move_library_focus(-1, 0, cx),
+            "l" if vim_enabled => self.move_library_focus(1, 0, cx),
+            "home" => self.focus_library_edge(false, cx),
+            "end" => self.focus_library_edge(true, cx),
+            "enter" => self.activate_focused_library_item(window, cx),
+            "x" => self.toggle_focused_library_selection(cx),
             "escape" | "backspace" => {
                 if !self.selection.is_empty() {
                     self.selection.clear();
+                    cx.notify();
+                } else if self.focused_library_item.is_some() {
+                    self.focused_library_item = None;
                     cx.notify();
                 } else if self.open_group.is_some() {
                     self.exit_group(cx);
@@ -208,6 +224,11 @@ impl Yomu {
 
         let vim_enabled = self.is_vim_enabled();
         let Some(reader) = self.reader.as_mut() else {
+            if self.narrow_window && self.narrow_sidebar_open && token == "escape" {
+                self.narrow_sidebar_open = false;
+                cx.notify();
+                return;
+            }
             self.on_library_key(
                 &token,
                 keystroke.key_char.as_deref(),
@@ -219,15 +240,16 @@ impl Yomu {
             return;
         };
 
-        if reader.show_help {
-            if token != "C-q" {
-                cx.stop_propagation();
+        match token.as_str() {
+            "]" => {
+                self.step_volume(true, window, cx);
+                return;
             }
-            if matches!(token.as_str(), "escape" | "?" | "q") {
-                reader.show_help = false;
-                cx.notify();
+            "[" => {
+                self.step_volume(false, window, cx);
+                return;
             }
-            return;
+            _ => {}
         }
 
         let vp = viewport_of(window);
@@ -249,8 +271,7 @@ impl Yomu {
                     self.close_book(window, cx);
                 }
                 "?" => {
-                    reader.show_help = true;
-                    cx.notify();
+                    self.open_help_dialog(window, cx);
                 }
                 "space" => {
                     self.scroll(Dir::Down, Amount::Page, 1, vp, cx);
@@ -274,18 +295,7 @@ impl Yomu {
                 }
                 "s" => {
                     if let Some(reader) = self.reader.as_ref() {
-                        let cur = reader.current_spread_override();
-                        let next = match cur {
-                            yomu::library::PageSpreadOverride::Auto => {
-                                yomu::library::PageSpreadOverride::ForceSpread
-                            }
-                            yomu::library::PageSpreadOverride::ForceSpread => {
-                                yomu::library::PageSpreadOverride::ForceSingle
-                            }
-                            yomu::library::PageSpreadOverride::ForceSingle => {
-                                yomu::library::PageSpreadOverride::Auto
-                            }
-                        };
+                        let next = reader.current_spread_override().next();
                         self.set_page_spread_override(next, cx);
                     }
                 }
@@ -439,18 +449,7 @@ impl Yomu {
             }
             Action::CycleSpreadOverride => {
                 if let Some(reader) = self.reader.as_ref() {
-                    let cur = reader.current_spread_override();
-                    let next = match cur {
-                        yomu::library::PageSpreadOverride::Auto => {
-                            yomu::library::PageSpreadOverride::ForceSpread
-                        }
-                        yomu::library::PageSpreadOverride::ForceSpread => {
-                            yomu::library::PageSpreadOverride::ForceSingle
-                        }
-                        yomu::library::PageSpreadOverride::ForceSingle => {
-                            yomu::library::PageSpreadOverride::Auto
-                        }
-                    };
+                    let next = reader.current_spread_override().next();
                     self.set_page_spread_override(next, cx);
                 }
             }
@@ -461,9 +460,8 @@ impl Yomu {
                 }
             }
             Action::ToggleHelp => {
-                if let Some(reader) = self.reader.as_mut() {
-                    reader.show_help = !reader.show_help;
-                    cx.notify();
+                if self.reader.is_some() {
+                    self.open_help_dialog(window, cx);
                 } else {
                     self.settings_tab = SettingsTab::Shortcuts;
                     self.open_settings_window(window, cx);
@@ -548,7 +546,6 @@ mod tests {
                 for view_mode in [
                     crate::ui::sidebar::MainView::ContinueReading,
                     crate::ui::sidebar::MainView::Details("dummy".into()),
-                    crate::ui::sidebar::MainView::Settings,
                 ] {
                     this.active_view = view_mode.clone();
                     this.on_library_key("C-f", None, true, false, window, cx);
@@ -610,13 +607,25 @@ mod tests {
 
     #[gpui_kit::test]
     fn test_reader_help_overlay_blocks_underlying_reader_actions(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext;
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         let (root, dirs) = test_dirs("help-modal");
         let comic_dir = root.join("comic");
         std::fs::create_dir_all(&comic_dir).unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+        let host: Rc<RefCell<Option<gpui_kit::Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
 
         cx.update(|window, cx| {
             view.update(cx, |this, cx| {
@@ -634,15 +643,16 @@ mod tests {
                     marks: Default::default(),
                     spread_overrides: Default::default(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
                 reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
                 reader.orig_sizes = vec![Some((800, 1200)); 5];
-                reader.show_help = true;
                 let orig_layout = reader.page_layout;
                 let orig_zoom = reader.zoom;
                 let orig_page = reader.page;
                 this.reader = Some(reader);
+                this.open_help_dialog(window, cx);
 
                 // While help is open, reader keys must not leak through.
                 for key in ["space", "right", "d", "+"] {
@@ -654,7 +664,7 @@ mod tests {
                     this.on_key(&ev, window, cx);
                 }
                 let r = this.reader.as_ref().unwrap();
-                assert!(r.show_help);
+                assert!(matches!(this.overlay, Some(Overlay::Help)));
                 assert_eq!(r.page, orig_page);
                 assert_eq!(r.page_layout, orig_layout);
                 assert!((r.zoom - orig_zoom).abs() < f32::EPSILON);
@@ -666,7 +676,7 @@ mod tests {
                     prefer_character_input: false,
                 };
                 this.on_key(&q_ev, window, cx);
-                assert!(!this.reader.as_ref().unwrap().show_help);
+                assert!(this.overlay.is_none());
 
                 let d_ev = gpui_kit::KeyDownEvent {
                     keystroke: gpui_kit::Keystroke::parse("d").unwrap(),
@@ -709,6 +719,7 @@ mod tests {
                     marks: Default::default(),
                     spread_overrides: Default::default(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
                 reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
@@ -756,6 +767,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn test_help_overlay_blocks_pointer_and_scroll_events_on_reader(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext;
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         let (root, dirs) = test_dirs("help-overlay-occlusion");
         let comic_dir = root.join("comic");
         std::fs::create_dir_all(&comic_dir).unwrap();
@@ -763,10 +779,17 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+        let host: Rc<RefCell<Option<gpui_kit::Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
 
-        cx.update(|_window, cx| {
-            view.update(cx, |this, _cx| {
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
                 let book = Book {
                     id: "ho1".into(),
                     title: "Occlusion".into(),
@@ -781,12 +804,13 @@ mod tests {
                     marks: Default::default(),
                     spread_overrides: Default::default(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
                 reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
                 reader.orig_sizes = vec![Some((800, 1200)); 5];
-                reader.show_help = true;
                 this.reader = Some(reader);
+                this.open_help_dialog(window, cx);
             });
         });
 
@@ -819,7 +843,7 @@ mod tests {
         cx.update(|_window, cx| {
             view.update(cx, |this, _cx| {
                 let r = this.reader.as_ref().unwrap();
-                assert!(r.show_help);
+                assert!(matches!(this.overlay, Some(Overlay::Help)));
                 assert_eq!(
                     r.page, 2,
                     "help overlay must block clicks and wheel from turning pages"
@@ -869,6 +893,7 @@ mod tests {
                     marks: Default::default(),
                     spread_overrides: Default::default(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 this.library.add(book);
                 this.open_series_dialog(vec!["df1".into()], window, cx);
@@ -884,7 +909,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn test_reader_header_toolbar_and_help_overlay_roundtrip(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext;
+        use gpui_kit::component::Root;
         use gpui_kit::test::TestWindowExt;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         let (root, dirs) = test_dirs("reader-header-help-roundtrip");
         let comic_dir = root.join("comic");
         std::fs::create_dir_all(&comic_dir).unwrap();
@@ -892,7 +922,14 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
         });
-        let (view, cx) = cx.add_window_view(|window, cx| Yomu::with_dirs(dirs, window, cx));
+        let host: Rc<RefCell<Option<gpui_kit::Entity<Yomu>>>> = Rc::new(RefCell::new(None));
+        let host_clone = host.clone();
+        let (_root_view, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Yomu::with_dirs(dirs, window, cx));
+            *host_clone.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = host.borrow().clone().unwrap();
 
         cx.update(|_window, cx| {
             view.update(cx, |this, cx| {
@@ -910,6 +947,7 @@ mod tests {
                     marks: Default::default(),
                     spread_overrides: Default::default(),
                     page_dimensions: Default::default(),
+                    metadata: None,
                 };
                 let mut reader = crate::ui::reader::Reader::new(&book, this.library.settings());
                 reader.pages = Some(Arc::new((0..5).map(|i| format!("{i}.png")).collect()));
@@ -942,7 +980,7 @@ mod tests {
                     prefer_character_input: false,
                 };
                 this.on_key(&ev, window, cx);
-                assert!(this.reader.as_ref().unwrap().show_help);
+                assert!(matches!(this.overlay, Some(Overlay::Help)));
             });
         });
         cx.update(|window, cx| window.render_frame(cx));
@@ -955,7 +993,7 @@ mod tests {
                 };
                 this.on_key(&ev, window, cx);
                 assert!(this.reader.is_some());
-                assert!(!this.reader.as_ref().unwrap().show_help);
+                assert!(this.overlay.is_none());
             });
         });
 

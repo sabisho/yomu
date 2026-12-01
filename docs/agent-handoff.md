@@ -11,7 +11,8 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 - **Primary Target:** Linux (Wayland-first by default with optional `x11` Cargo feature; Nix/devenv native packaging).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstraction layers.
 - **UI Architecture:** Modern macOS HIG two-pane design (persistent 240px sidebar, context-aware 52px toolbar, responsive content views, edge-to-edge immersive reader with native `ScrollbarMode::Scrolling` auto-hide scrollbars and boundary scroll bounce).
-- **Test Baseline:** **497 active tests** passing (220 core library unit tests in `src/lib.rs`, 277 binary-target UI/CLI tests in `src/main.rs`, plus 18 opt-in benchmarks/ignored tests; 515 total).
+- **Test Baseline:** **524 active tests** passing (226 core library unit tests in `src/lib.rs`, 298 binary-target UI/CLI tests in `src/main.rs`, plus 20 opt-in benchmarks/ignored tests; 544 total).
+- **Recent Milestones (Phases A–G.3 & Audit Stages 1–2, 2026-12-01):** Completed GPU upload optimization (`vendor/gpui-fast-wgpu` single-copy BGRA8/R8 + standalone mipmapped page textures + `trilinear_sampler`), `pagecache::reader_vram_budget()` / `estimated_gpu_texture_bytes()`, mode-aware `?` Help overlay, library keyboard navigation (`Arrows`, `h/j/k/l`, `Enter`, `x`), safe reader volume navigation (`]` / `[`), hardened bounded `ComicInfo.xml` metadata parsing, `LibraryRowCache` nav freshness, and removal focus/history reconciliation.
 - **Clean Toolchain:** Zero compiler errors, zero warnings under `devenv shell cargo check --all-targets` and `devenv shell cargo clippy --all-targets --all-features -- -D warnings`, fully formatted under `devenv shell cargo fmt --all -- --check`.
 
 ---
@@ -295,11 +296,12 @@ devenv shell cargo check --all-targets
 devenv shell cargo clippy --all-targets --all-features -- -D warnings
 devenv shell cargo test --all-targets
 devenv shell cargo audit
+# Note: `devenv shell cargo test -p gpui-fast-wgpu` requires upstream `gpui/src/fast/rounded_clip_fixtures.rs`
 ```
 
 ### Reporting Standards
 When completing a task, provide a concise, factual report:
 1. Exact files modified, created, or deleted.
 2. Architectural responsibilities changed.
-3. Exact command exit codes and test counts (391 active tests).
+3. Exact command exit codes and test counts (524 active tests).
 4. Status of manual visual checks (explicitly report Wayland appearance as UNVERIFIED if tested headlessly).
