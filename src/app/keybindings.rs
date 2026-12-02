@@ -53,16 +53,21 @@ impl Yomu {
                 "escape" | "q" | "C-," => self.close_overlay_window(window, cx),
                 "up" | "k" => {
                     let idx = self.settings_tab.to_index();
-                    let next = if idx == 0 { 5 } else { idx - 1 };
+                    let next = if idx == 0 {
+                        crate::ui::overlays::SettingsTab::COUNT - 1
+                    } else {
+                        idx - 1
+                    };
                     self.settings_tab = crate::ui::overlays::SettingsTab::from_index(next);
                     cx.notify();
                 }
                 "down" | "j" => {
-                    let next = (self.settings_tab.to_index() + 1) % 6;
+                    let next = (self.settings_tab.to_index() + 1)
+                        % crate::ui::overlays::SettingsTab::COUNT;
                     self.settings_tab = crate::ui::overlays::SettingsTab::from_index(next);
                     cx.notify();
                 }
-                "1" | "2" | "3" | "4" | "5" | "6" => {
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" => {
                     if let Ok(n) = token.parse::<usize>() {
                         self.settings_tab = crate::ui::overlays::SettingsTab::from_index(n - 1);
                         cx.notify();

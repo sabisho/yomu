@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use super::components::{
     CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
-    control_icon, toolbar_icon_button,
+    control_icon, toolbar_icon_button, with_alpha,
 };
 use super::theme::UiColors;
 use yomu::library::{SortBy, SortDirection};
@@ -124,22 +124,32 @@ pub fn render_main_toolbar(
                 .justify_center()
                 .when(props.show_search && props.selection_count == 0, |this| {
                     if let Some(input) = props.search_input {
+                        let search_radius = super::components::button_radius(props.radius, px(30.));
                         this.child(
                             div()
                                 .debug_selector(|| "main-search-input-box".into())
                                 .w_full()
-                                .max_w(px(400.))
+                                .max_w(px(560.))
                                 .min_w_0()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Input::new(input)
                                         .id("main-search-input")
                                         .small()
-                                        .h(CONTROL_HEIGHT_TOOLBAR)
+                                        .h(px(30.))
+                                        .px_2p5()
+                                        .gap_2()
+                                        .rounded(search_radius)
+                                        .bg(with_alpha(colors.surface, 0.72))
+                                        .border_color(with_alpha(colors.border, 0.75))
                                         .cleanable(true)
                                         .bordered(true)
                                         .focus_bordered(true)
-                                        .prefix(Icon::new(IconName::Search).size(ICON_SIZE_COMPACT))
+                                        .prefix(
+                                            Icon::new(IconName::Search)
+                                                .size(ICON_SIZE_COMPACT)
+                                                .text_color(colors.muted),
+                                        )
                                         .suffix(Kbd::new(
                                             Keystroke::parse(if cfg!(target_os = "macos") {
                                                 "cmd-k"

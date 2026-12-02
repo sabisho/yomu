@@ -18,8 +18,8 @@ use gpui_kit::{
 use yomu::library::Book;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag,
-    render_empty_library_state, with_alpha,
+    CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag, render_empty_library_state,
+    with_alpha,
 };
 use super::theme::UiColors;
 
@@ -42,6 +42,7 @@ pub struct ContinueReadingProps<'a> {
     pub colors: UiColors,
     pub radius: Pixels,
     pub border_px: f32,
+    pub hero_cover_w: Pixels,
 }
 
 pub fn render_continue_reading_view(
@@ -123,7 +124,7 @@ pub fn render_continue_reading_view(
                                     .flex_row()
                                     .child(
                                         div()
-                                            .w(px(140.))
+                                            .w(props.hero_cover_w)
                                             .flex_none()
                                             .h_full()
                                             .rounded_l(inner_radius)
@@ -173,8 +174,8 @@ pub fn render_continue_reading_view(
                                                             .gap_3()
                                                             .child(
                                                                 div()
-                                                                    .w_full()
-                                                                    .max_w(px(220.))
+                                                                    .flex_1()
+                                                                    .max_w(px(320.))
                                                                     .child(
                                                                         Progress::new(
                                                                             "hero-progress",
@@ -236,19 +237,19 @@ pub fn render_continue_reading_view(
                                                         Button::new("hero-more-btn")
                                                             .ghost()
                                                             .with_size(Size::Size(
-                                                                CONTROL_HEIGHT_ACTION,
+                                                                CONTROL_HEIGHT_PRIMARY,
                                                             ))
                                                             .rounded(ButtonRounded::Size(
                                                                 button_radius(
                                                                     props.radius,
-                                                                    CONTROL_HEIGHT_ACTION,
+                                                                    CONTROL_HEIGHT_PRIMARY,
                                                                 ),
                                                             ))
                                                             .tooltip("More options")
                                                             .accessibility_label("More options")
                                                             .icon(control_icon(IconName::Ellipsis))
                                                             .dropdown_menu_with_anchor(
-                                                                Anchor::TopRight,
+                                                                Anchor::TopLeft,
                                                                 move |menu, window, cx| {
                                                                     on_book_menu_hero(
                                                                         &hero_id_clone,
@@ -269,8 +270,9 @@ pub fn render_continue_reading_view(
                             .when(!props.queue.is_empty(), |row| {
                                 row.child(
                                     div()
-                                        .w(px(280.))
-                                        .flex_none()
+                                        .flex_1()
+                                        .min_w(px(220.))
+                                        .max_w(px(380.))
                                         .flex()
                                         .flex_col()
                                         .gap_2()

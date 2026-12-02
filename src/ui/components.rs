@@ -109,7 +109,7 @@ pub fn render_empty_library_state(
     on_import_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let btn_r = button_radius(radius, CONTROL_HEIGHT_PRIMARY);
-    Empty::new()
+    let empty = Empty::new()
         .header(
             EmptyHeader::new()
                 .media(
@@ -157,7 +157,12 @@ pub fn render_empty_library_state(
                         ),
                 ),
             )
-        })
+        });
+
+    gpui_kit::base::animation::EffectTransition::new(std::time::Duration::from_millis(140))
+        .ease(gpui_kit::base::animation::ease_out_cubic)
+        .fade(0.85, 1.0)
+        .apply(empty, "empty-library-state-fade")
         .into_any_element()
 }
 

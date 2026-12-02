@@ -3808,6 +3808,7 @@ fn test_shortcuts_tab_adapts_to_vim_mode(cx: &mut TestAppContext) {
 fn settings_reader_and_shortcuts_tabs_scroll_inside_the_dialog(cx: &mut TestAppContext) {
     let fx = fixture("settings-scroll-bounds");
     let (view, cx) = launch(&fx, cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(520.)));
     cx.simulate_keystrokes("ctrl-,");
 
     let dialog_bounds = cx
@@ -6409,6 +6410,7 @@ fn regression_phase5_settings_native_sidebar_navigation_and_tabs(cx: &mut TestAp
 
     // 3. Switch through each SettingsTab and verify rendering and state
     let tabs = [
+        ui::overlays::SettingsTab::Library,
         ui::overlays::SettingsTab::Appearance,
         ui::overlays::SettingsTab::Reader,
         ui::overlays::SettingsTab::Shortcuts,
@@ -6444,9 +6446,9 @@ fn test_settings_about_tab_metadata_and_rendering(cx: &mut TestAppContext) {
 
     // 1. Verify tab metadata invariants
     assert_eq!(ui::overlays::SettingsTab::About.label(), "About");
-    assert_eq!(ui::overlays::SettingsTab::About.to_index(), 5);
+    assert_eq!(ui::overlays::SettingsTab::About.to_index(), 6);
     assert_eq!(
-        ui::overlays::SettingsTab::from_index(5),
+        ui::overlays::SettingsTab::from_index(6),
         ui::overlays::SettingsTab::About
     );
 
@@ -6509,6 +6511,7 @@ fn regression_phase6_cards_lists_and_empty_states(cx: &mut TestAppContext) {
             colors: this.colors,
             radius: gpui_kit::px(6.0),
             border_px: 1.0,
+            hero_cover_w: gpui_kit::px(140.0),
         };
         let empty_continue = ui::continue_reading::render_continue_reading_view(
             props,
@@ -10793,12 +10796,12 @@ fn phase8_settings_keyboard_tab_navigation_and_more_button_accessibility(cx: &mu
     cx.simulate_keystrokes("down");
     assert_eq!(
         view.read_with(cx, |this, _| this.settings_tab.to_index()),
-        (start_tab.to_index() + 1) % 6
+        (start_tab.to_index() + 1) % ui::overlays::SettingsTab::COUNT
     );
     cx.simulate_keystrokes("up");
     assert_eq!(view.read_with(cx, |this, _| this.settings_tab), start_tab);
 
-    cx.simulate_keystrokes("6");
+    cx.simulate_keystrokes("7");
     assert_eq!(
         view.read_with(cx, |this, _| this.settings_tab),
         ui::overlays::SettingsTab::About

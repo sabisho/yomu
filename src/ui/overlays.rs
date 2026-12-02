@@ -62,6 +62,7 @@ pub enum Overlay {
 pub enum SettingsTab {
     #[default]
     General,
+    Library,
     Appearance,
     Reader,
     Shortcuts,
@@ -70,14 +71,17 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
+    pub const COUNT: usize = 7;
+
     pub fn from_index(idx: usize) -> Self {
         match idx {
             0 => Self::General,
-            1 => Self::Appearance,
-            2 => Self::Reader,
-            3 => Self::Shortcuts,
-            4 => Self::Advanced,
-            5 => Self::About,
+            1 => Self::Library,
+            2 => Self::Appearance,
+            3 => Self::Reader,
+            4 => Self::Shortcuts,
+            5 => Self::Advanced,
+            6 => Self::About,
             _ => Self::General,
         }
     }
@@ -85,21 +89,23 @@ impl SettingsTab {
     pub fn to_index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::Appearance => 1,
-            Self::Reader => 2,
-            Self::Shortcuts => 3,
-            Self::Advanced => 4,
-            Self::About => 5,
+            Self::Library => 1,
+            Self::Appearance => 2,
+            Self::Reader => 3,
+            Self::Shortcuts => 4,
+            Self::Advanced => 5,
+            Self::About => 6,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Library => "Library",
             Self::Appearance => "Appearance",
             Self::Reader => "Reader",
-            Self::Shortcuts => "Shortcuts",
-            Self::Advanced => "Advanced",
+            Self::Shortcuts => "Controls",
+            Self::Advanced => "Data & Storage",
             Self::About => "About",
         }
     }

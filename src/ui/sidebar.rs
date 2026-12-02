@@ -11,14 +11,15 @@ use gpui_kit::component::{Collapsible, Icon, Side, Sizable, Size, h_flex, v_flex
 use gpui_kit::gpui::Anchor;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, FontWeight, Pixels, Styled, Window, div, px,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, ObjectFit, Pixels, RenderImage, Styled,
+    Window, div, img, px,
 };
 use yomu::library::CollectionSort;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_LARGE, ICON_SIZE_STANDARD, SPACE_SM,
-    TOOLBAR_HEIGHT, button_radius, control_icon, open_shortcut_str, settings_shortcut_str,
-    stat_badge, toolbar_icon_button,
+    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_STANDARD, SPACE_SM, TOOLBAR_HEIGHT,
+    button_radius, control_icon, open_shortcut_str, settings_shortcut_str, stat_badge,
+    toolbar_icon_button,
 };
 use super::theme::UiColors;
 
@@ -48,6 +49,7 @@ pub struct SidebarProps {
     pub collections_max_h: f32,
     pub colors: UiColors,
     pub radius: Pixels,
+    pub logo: std::sync::Arc<RenderImage>,
 }
 
 #[derive(Clone)]
@@ -182,9 +184,16 @@ pub fn render_sidebar(
                             .gap_2()
                             .items_center()
                             .child(
-                                Icon::new(IconName::BookOpen)
-                                    .size(ICON_SIZE_LARGE)
-                                    .text_color(colors.accent),
+                                div()
+                                    .size(px(24.))
+                                    .rounded(button_radius(props.radius, px(24.)))
+                                    .overflow_hidden()
+                                    .flex_none()
+                                    .child(
+                                        img(props.logo.clone())
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
                             )
                             .child(
                                 div()
@@ -218,9 +227,11 @@ pub fn render_sidebar(
                 })
                 .when(props.collapsed, |this| {
                     this.justify_center().child(
-                        Icon::new(IconName::BookOpen)
-                            .size(ICON_SIZE_LARGE)
-                            .text_color(colors.accent),
+                        div()
+                            .size(px(24.))
+                            .rounded(button_radius(props.radius, px(24.)))
+                            .overflow_hidden()
+                            .child(img(props.logo).size_full().object_fit(ObjectFit::Contain)),
                     )
                 }),
         )
@@ -293,7 +304,7 @@ pub fn render_sidebar(
                                     .tooltip(sort_tooltip.clone())
                                     .accessibility_label(sort_tooltip.clone())
                                     .dropdown_menu_with_anchor(
-                                        Anchor::BottomLeft,
+                                        Anchor::TopRight,
                                         move |mut menu, _, _| {
                                             menu = menu.check_side(Side::Left).min_w(px(170.));
                                             for sort_opt in CollectionSort::ALL {

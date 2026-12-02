@@ -257,6 +257,9 @@ impl Yomu {
             }
         }
 
+        let hero_cover_w = (window.viewport_size().width * 0.11)
+            .max(px(130.))
+            .min(px(190.));
         let props = ui::continue_reading::ContinueReadingProps {
             scroll_handle: &self.continue_reading_scroll,
             hero,
@@ -267,6 +270,7 @@ impl Yomu {
             colors,
             radius,
             border_px: self.border_px(),
+            hero_cover_w,
         };
 
         ui::continue_reading::render_continue_reading_view(

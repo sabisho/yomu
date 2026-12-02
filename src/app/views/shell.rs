@@ -43,7 +43,9 @@ impl Yomu {
         let sidebar_width = if narrow_sidebar_exclusive {
             window.viewport_size().width
         } else {
-            px(240.)
+            (window.viewport_size().width * 0.20)
+                .max(px(210.))
+                .min(px(290.))
         };
 
         // 1. Sidebar Props & Virtualized Collections List
@@ -183,6 +185,7 @@ impl Yomu {
             collections_max_h,
             colors,
             radius,
+            logo: crate::app::desktop::app_logo_image(),
         };
 
         let sidebar = ui::sidebar::render_sidebar(

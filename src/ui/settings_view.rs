@@ -6,7 +6,6 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{
     Button, ButtonRounded, ButtonVariants, Toggle, ToggleGroup, ToggleVariants,
 };
-use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
@@ -33,9 +32,12 @@ use super::components::{
 };
 use super::overlays::SettingsTab;
 use super::theme::{UiColors, is_standalone_scheme};
-use crate::library::{
-    BorderSize, CornerRounding, PageLayout, ReadingDirection, Settings, ThemeModePreference,
-    ThumbnailSize,
+use std::rc::Rc;
+
+use yomu::layout::FitMode;
+use yomu::library::{
+    BorderSize, CollectionSort, CornerRounding, PageLayout, ReadingDirection, Settings, SortBy,
+    SortDirection, ThemeModePreference, ThumbnailSize,
 };
 
 pub struct SettingsViewProps<'a> {
@@ -50,39 +52,43 @@ pub struct SettingsViewProps<'a> {
     pub radius: Pixels,
     pub logo: std::sync::Arc<gpui_kit::RenderImage>,
     pub compact: bool,
+    pub sidebar_width: Pixels,
+    pub book_count: usize,
+    pub data_dir: String,
 }
 
-pub fn render_settings_view(
-    props: SettingsViewProps,
-    on_select_tab: impl Fn(SettingsTab, &mut Window, &mut App) + 'static,
-    on_set_page_layout: impl Fn(PageLayout, &mut Window, &mut App) + 'static,
-    on_set_reading_direction: impl Fn(ReadingDirection, &mut Window, &mut App) + 'static,
-    on_toggle_first_page_is_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_webcomics: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_group_series: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_remember_zoom: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_vim_mode: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_status_bar: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_set_theme_mode: impl Fn(ThemeModePreference, &mut Window, &mut App) + 'static,
-    on_set_thumbnail_size: impl Fn(ThumbnailSize, &mut Window, &mut App) + 'static,
-    on_set_corner_rounding: impl Fn(CornerRounding, &mut Window, &mut App) + 'static,
-    on_set_border_size: impl Fn(BorderSize, &mut Window, &mut App) + 'static,
-    on_clear_cache: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_reset_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_reset_all_data: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let on_select_tab = std::rc::Rc::new(on_select_tab);
-    let on_set_page_layout = std::rc::Rc::new(on_set_page_layout);
-    let on_set_reading_direction = std::rc::Rc::new(on_set_reading_direction);
-    let on_set_theme_mode = std::rc::Rc::new(on_set_theme_mode);
-    let on_set_thumbnail_size = std::rc::Rc::new(on_set_thumbnail_size);
-    let on_set_corner_rounding = std::rc::Rc::new(on_set_corner_rounding);
-    let on_set_border_size = std::rc::Rc::new(on_set_border_size);
+pub struct SettingsCallbacks {
+    pub on_select_tab: Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>,
+    pub on_toggle_status_bar: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_install_desktop: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub on_set_view_mode_grid: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_toggle_group_series: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_set_thumbnail_size: Rc<dyn Fn(ThumbnailSize, &mut Window, &mut App)>,
+    pub on_set_sort: Rc<dyn Fn(SortBy, SortDirection, &mut Window, &mut App)>,
+    pub on_set_collection_sort: Rc<dyn Fn(CollectionSort, &mut Window, &mut App)>,
+    pub on_set_theme_mode: Rc<dyn Fn(ThemeModePreference, &mut Window, &mut App)>,
+    pub on_reload_themes: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub on_set_corner_rounding: Rc<dyn Fn(CornerRounding, &mut Window, &mut App)>,
+    pub on_set_border_size: Rc<dyn Fn(BorderSize, &mut Window, &mut App)>,
+    pub on_set_fit_mode: Rc<dyn Fn(FitMode, &mut Window, &mut App)>,
+    pub on_set_page_layout: Rc<dyn Fn(PageLayout, &mut Window, &mut App)>,
+    pub on_set_reading_direction: Rc<dyn Fn(ReadingDirection, &mut Window, &mut App)>,
+    pub on_toggle_first_page_is_cover: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_toggle_continuous: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_toggle_webcomics: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_toggle_remember_zoom: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_toggle_vim_mode: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub on_clear_cache: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub on_reset_settings: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub on_reset_all_data: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+pub fn render_settings_view(props: SettingsViewProps, cb: SettingsCallbacks) -> AnyElement {
     let colors = props.colors;
 
     let tabs = [
         (SettingsTab::General, IconName::Settings),
+        (SettingsTab::Library, IconName::LayoutGrid),
         (SettingsTab::Appearance, IconName::Palette),
         (SettingsTab::Reader, IconName::BookOpen),
         (SettingsTab::Shortcuts, IconName::Keyboard),
@@ -93,7 +99,7 @@ pub fn render_settings_view(
     let compact = props.compact;
 
     let navigation = if compact {
-        let on_select_tab = on_select_tab.clone();
+        let on_select_tab = cb.on_select_tab.clone();
         div()
             .w_full()
             .flex_shrink_0()
@@ -139,13 +145,8 @@ pub fn render_settings_view(
             .debug_selector(|| "settings-sidebar".into())
             .child(
                 Sidebar::new("settings-sidebar")
-                    .rounded_l(props.radius)
-                    .border_l_1()
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(colors.border)
                     .side(Side::Left)
-                    .w(px(200.))
+                    .w(props.sidebar_width)
                     .h_full()
                     .collapsible(false)
                     .collapsed(false)
@@ -158,7 +159,7 @@ pub fn render_settings_view(
                         ),
                     )
                     .child(SidebarMenu::new().children(tabs.iter().map(|&(tab, icon)| {
-                        let on_select_tab = on_select_tab.clone();
+                        let on_select_tab = cb.on_select_tab.clone();
                         let is_active = props.current_tab == tab;
                         SidebarMenuItem::new(tab.label())
                             .icon(Icon::new(icon).size(ICON_SIZE_STANDARD))
@@ -206,54 +207,47 @@ pub fn render_settings_view(
                         .gap_4()
                         .child({
                             let tab_content = match props.current_tab {
-                                SettingsTab::General => render_tab_general(
-                                    props.settings,
-                                    colors,
-                                    props.radius,
-                                    on_toggle_continuous,
-                                    on_toggle_group_series,
-                                    on_set_thumbnail_size,
-                                    on_toggle_status_bar,
-                                ),
+                                SettingsTab::General => {
+                                    render_tab_general(props.settings, colors, props.radius, &cb)
+                                }
+                                SettingsTab::Library => {
+                                    render_tab_library(props.settings, colors, props.radius, &cb)
+                                }
                                 SettingsTab::Appearance => render_tab_appearance(
                                     props.settings,
                                     props.scheme_select,
                                     colors,
                                     props.radius,
-                                    on_set_theme_mode.clone(),
-                                    on_set_corner_rounding,
-                                    on_set_border_size,
+                                    &cb,
                                 ),
                                 SettingsTab::Reader => render_tab_reader(
                                     props.settings,
                                     props.spread_ratio_slider,
                                     colors,
                                     props.radius,
-                                    on_set_page_layout,
-                                    on_set_reading_direction,
-                                    on_toggle_first_page_is_cover,
-                                    on_toggle_continuous,
-                                    on_toggle_webcomics,
-                                    on_toggle_remember_zoom,
-                                    on_toggle_vim_mode,
+                                    &cb,
                                 ),
                                 SettingsTab::Shortcuts => render_tab_shortcuts(
+                                    props.settings,
                                     colors,
                                     props.radius,
                                     props.vim_mode,
                                     compact,
+                                    &cb,
                                 ),
                                 SettingsTab::Advanced => render_tab_advanced(
                                     &props.cache_size_str,
                                     colors,
                                     props.radius,
-                                    on_clear_cache,
-                                    on_reset_settings,
-                                    on_reset_all_data,
+                                    &cb,
                                 ),
-                                SettingsTab::About => {
-                                    render_tab_about(colors, props.radius, props.logo, compact)
-                                }
+                                SettingsTab::About => render_tab_about(
+                                    colors,
+                                    props.radius,
+                                    props.logo,
+                                    props.book_count,
+                                    &props.data_dir,
+                                ),
                             };
 
                             div()
@@ -303,14 +297,13 @@ fn settings_row(
         .py_2p5()
         .flex()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_3()
         .child(
             div()
                 .flex_1()
-                .min_w(px(160.))
+                .min_w(px(120.))
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -364,90 +357,211 @@ pub fn macos_dropdown_button<T: Clone + PartialEq + 'static>(
         .into_any_element()
 }
 
+fn segmented_toggle<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    current: T,
+    options: Vec<(&'static str, &'static str, T)>,
+    on_select: Rc<dyn Fn(T, &mut Window, &mut App)>,
+) -> ToggleGroup {
+    let values: Vec<T> = options.iter().map(|&(_, _, val)| val).collect();
+    let mut group = ToggleGroup::new(id)
+        .segmented()
+        .single()
+        .outline()
+        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR));
+    for (opt_id, label, val) in options {
+        group = group.child(Toggle::new(opt_id).label(label).checked(val == current));
+    }
+    group.on_click(move |checks, window, cx| {
+        if let Some(ix) = checks.iter().position(|&c| c)
+            && let Some(&next) = values.get(ix)
+            && next != current
+        {
+            on_select(next, window, cx);
+        }
+    })
+}
+
 fn render_tab_general(
     settings: &Settings,
     colors: UiColors,
     radius: Pixels,
-    on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_group_series: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_set_thumbnail_size: std::rc::Rc<dyn Fn(ThumbnailSize, &mut Window, &mut App)>,
-    on_toggle_status_bar: impl Fn(bool, &mut Window, &mut App) + 'static,
+    cb: &SettingsCallbacks,
 ) -> Div {
+    let on_toggle_status_bar = cb.on_toggle_status_bar.clone();
+    let on_install_desktop = cb.on_install_desktop.clone();
+    let small_btn_r = button_radius(radius, px(24.));
+
+    let mut card = settings_card(colors, radius).child(
+        settings_row(
+            "Status Bar",
+            "Show item counts and selection status at the bottom.",
+            colors,
+        )
+        .child(
+            div().debug_selector(|| "status-bar-switch".into()).child(
+                Switch::new("status-bar-switch-control")
+                    .accessibility_label("Show status bar")
+                    .small()
+                    .checked(settings.show_status_bar)
+                    .on_change(move |val, window, cx| on_toggle_status_bar(*val, window, cx)),
+            ),
+        ),
+    );
+
+    if cfg!(target_os = "linux") {
+        card = card.child(settings_divider(colors)).child(
+            settings_row(
+                "Desktop Integration",
+                "Install application launcher entry and icon.",
+                colors,
+            )
+            .child(
+                Button::new("install-desktop-btn")
+                    .secondary()
+                    .outline()
+                    .label("Install Entry")
+                    .rounded(ButtonRounded::Size(small_btn_r))
+                    .small()
+                    .on_click(move |e, window, cx| on_install_desktop(e, window, cx)),
+            ),
+        );
+    }
+
+    div().flex().flex_col().gap_4().child(card)
+}
+
+fn render_tab_library(
+    settings: &Settings,
+    colors: UiColors,
+    radius: Pixels,
+    cb: &SettingsCallbacks,
+) -> Div {
+    let on_set_view_mode_grid = cb.on_set_view_mode_grid.clone();
+    let on_toggle_group_series = cb.on_toggle_group_series.clone();
+    let on_set_thumbnail_size = cb.on_set_thumbnail_size.clone();
+    let on_set_sort = cb.on_set_sort.clone();
+    let on_set_collection_sort = cb.on_set_collection_sort.clone();
+
+    let current_sort_by = settings.sort_by;
+    let current_sort_dir = settings.sort_direction;
+
     div()
         .flex()
         .flex_col()
         .gap_4()
         .child(
-        settings_card(colors, radius)
-            .child(
-                settings_row(
-                    "Default Reading Layout",
-                    "Toggle between single-page book turns and continuous vertical strip.",
-                    colors,
-                )
+            settings_card(colors, radius)
                 .child(
-                    Switch::new("gen-continuous-mode-switch")
-                        .accessibility_label("Continuous vertical reading mode")
-                        .small()
-                        .checked(settings.continuous)
-                        .on_change(move |val, window, cx| on_toggle_continuous(*val, window, cx)),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Status Bar",
-                    "Show contextual view and selection information at the bottom of the main pane.",
-                    colors,
+                    settings_row(
+                        "Default View Mode",
+                        "Display the library as cover cards or compact rows.",
+                        colors,
+                    )
+                    .child(segmented_toggle(
+                        "library-view-mode-toggle",
+                        settings.view_mode_grid,
+                        vec![
+                            ("lib-view-grid", "Grid", true),
+                            ("lib-view-list", "List", false),
+                        ],
+                        on_set_view_mode_grid,
+                    )),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    div()
-                        .debug_selector(|| "status-bar-switch".into())
-                        .child(
-                            Switch::new("status-bar-switch-control")
-                                .accessibility_label("Show status bar")
-                                .small()
-                                .checked(settings.show_status_bar)
-                                .on_change(move |val, window, cx| {
-                                    on_toggle_status_bar(*val, window, cx)
-                                }),
-                        ),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Folder & Series Grouping",
-                    "Group volumes sharing a common directory or series name into single cards.",
-                    colors,
+                    settings_row(
+                        "Folder & Series Grouping",
+                        "Group volumes from the same folder or series.",
+                        colors,
+                    )
+                    .child(
+                        Switch::new("group-series-switch")
+                            .accessibility_label("Folder grouping")
+                            .small()
+                            .checked(settings.group_series)
+                            .on_change(move |val, window, cx| {
+                                on_toggle_group_series(*val, window, cx)
+                            }),
+                    ),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("group-series-switch")
-                        .accessibility_label("Folder grouping")
-                        .small()
-                        .checked(settings.group_series)
-                        .on_change(move |val, window, cx| on_toggle_group_series(*val, window, cx)),
+                    settings_row("Thumbnail Size", "Cover size in the library grid.", colors)
+                        .child(segmented_toggle(
+                            "cycle-thumb-btn-lib",
+                            settings.thumbnail_size,
+                            vec![
+                                ("thumb-small", "Small", ThumbnailSize::Small),
+                                ("thumb-medium", "Medium", ThumbnailSize::Medium),
+                                ("thumb-large", "Large", ThumbnailSize::Large),
+                            ],
+                            on_set_thumbnail_size,
+                        )),
                 ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Thumbnail Size",
-                    "Size of book covers in the library grid view.",
-                    colors,
+        )
+        .child(
+            settings_card(colors, radius)
+                .child(
+                    settings_row(
+                        "Default Library Sort",
+                        "Order used in All Manga and Downloads.",
+                        colors,
+                    )
+                    .child(macos_dropdown_button(
+                        "library-sort-by-dropdown",
+                        current_sort_by.label(),
+                        radius,
+                        SortBy::ALL
+                            .into_iter()
+                            .map(|s| (s.label().to_string(), s, s == current_sort_by))
+                            .collect(),
+                        {
+                            let on_set_sort = on_set_sort.clone();
+                            Rc::new(move |by: SortBy, window, cx| {
+                                on_set_sort(by, by.default_direction(), window, cx);
+                            })
+                        },
+                    )),
                 )
-                .child(macos_dropdown_button(
-                    "cycle-thumb-btn-lib",
-                    settings.thumbnail_size.label(),
-                    radius,
-                    ThumbnailSize::ALL
-                        .into_iter()
-                        .map(|s| (s.label().to_string(), s, s == settings.thumbnail_size))
-                        .collect(),
-                    on_set_thumbnail_size,
-                )),
-            ),
-    )
+                .child(settings_divider(colors))
+                .child(
+                    settings_row(
+                        "Sort Direction",
+                        "Ascending or descending order for library sorting.",
+                        colors,
+                    )
+                    .child(segmented_toggle(
+                        "library-sort-dir-toggle",
+                        current_sort_dir,
+                        vec![
+                            ("sort-dir-asc", "Ascending", SortDirection::Ascending),
+                            ("sort-dir-desc", "Descending", SortDirection::Descending),
+                        ],
+                        Rc::new(move |dir, window, cx| {
+                            on_set_sort(current_sort_by, dir, window, cx);
+                        }),
+                    )),
+                )
+                .child(settings_divider(colors))
+                .child(
+                    settings_row(
+                        "Collections Sort",
+                        "Order of folders and series in the sidebar.",
+                        colors,
+                    )
+                    .child(macos_dropdown_button(
+                        "collections-sort-dropdown",
+                        settings.collection_sort.label(),
+                        radius,
+                        CollectionSort::ALL
+                            .into_iter()
+                            .map(|s| (s.label().to_string(), s, s == settings.collection_sort))
+                            .collect(),
+                        on_set_collection_sort,
+                    )),
+                ),
+        )
 }
 
 fn render_tab_appearance(
@@ -455,10 +569,13 @@ fn render_tab_appearance(
     scheme_select: &Entity<SelectState<SearchableVec<SharedString>>>,
     colors: UiColors,
     radius: Pixels,
-    on_set_theme_mode: std::rc::Rc<dyn Fn(ThemeModePreference, &mut Window, &mut App)>,
-    on_set_corner_rounding: std::rc::Rc<dyn Fn(CornerRounding, &mut Window, &mut App)>,
-    on_set_border_size: std::rc::Rc<dyn Fn(BorderSize, &mut Window, &mut App)>,
+    cb: &SettingsCallbacks,
 ) -> Div {
+    let on_set_theme_mode = cb.on_set_theme_mode.clone();
+    let on_reload_themes = cb.on_reload_themes.clone();
+    let on_set_corner_rounding = cb.on_set_corner_rounding.clone();
+    let on_set_border_size = cb.on_set_border_size.clone();
+    let small_btn_r = button_radius(radius, px(24.));
     let is_custom_standalone = is_standalone_scheme(&settings.color_scheme);
     let standalone_note = if is_custom_standalone {
         Some(
@@ -486,95 +603,80 @@ fn render_tab_appearance(
         None
     };
 
-    let current_theme_mode = settings.theme_mode;
-
     div()
         .flex()
         .flex_col()
         .gap_4()
-        // Consolidated Theme Section: Appearance Mode + Color Scheme
         .child(
             settings_card(colors, radius)
                 .child(
                     settings_row(
                         "Appearance Mode",
-                        "Match desktop system theme or lock Light / Dark.",
+                        "Follow system theme or lock Light or Dark.",
                         colors,
                     )
-                    .child(
-                        ToggleGroup::new("theme-mode-toggle")
-                            .segmented()
-                            .single()
-                            .outline()
-                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                            .child(
-                                Toggle::new("theme-mode-system")
-                                    .label("System")
-                                    .checked(current_theme_mode == ThemeModePreference::System),
-                            )
-                            .child(
-                                Toggle::new("theme-mode-light")
-                                    .label("Light")
-                                    .checked(current_theme_mode == ThemeModePreference::Light),
-                            )
-                            .child(
-                                Toggle::new("theme-mode-dark")
-                                    .label("Dark")
-                                    .checked(current_theme_mode == ThemeModePreference::Dark),
-                            )
-                            .on_click(move |checks, window, cx| {
-                                let next = if checks.first().copied().unwrap_or(false) {
-                                    ThemeModePreference::System
-                                } else if checks.get(1).copied().unwrap_or(false) {
-                                    ThemeModePreference::Light
-                                } else if checks.get(2).copied().unwrap_or(false) {
-                                    ThemeModePreference::Dark
-                                } else {
-                                    return;
-                                };
-                                if next != current_theme_mode {
-                                    on_set_theme_mode(next, window, cx);
-                                }
-                            }),
-                    ),
+                    .child(segmented_toggle(
+                        "theme-mode-toggle",
+                        settings.theme_mode,
+                        vec![
+                            ("theme-mode-system", "System", ThemeModePreference::System),
+                            ("theme-mode-light", "Light", ThemeModePreference::Light),
+                            ("theme-mode-dark", "Dark", ThemeModePreference::Dark),
+                        ],
+                        on_set_theme_mode,
+                    )),
                 )
                 .child(settings_divider(colors))
                 .child(
                     settings_row(
                         "Color Scheme",
-                        "Switch between Catppuccin, Gruvbox, and custom desktop themes.",
+                        "Palette for the interface and reader.",
                         colors,
                     )
                     .child(
-                        Select::new(scheme_select)
-                            .small()
-                            .h(CONTROL_HEIGHT_TOOLBAR)
-                            .w(px(180.)),
+                        div().w(px(168.)).flex_shrink_0().child(
+                            Select::new(scheme_select)
+                                .small()
+                                .h(CONTROL_HEIGHT_TOOLBAR)
+                                .w_full(),
+                        ),
                     ),
                 )
-                .children(standalone_note),
+                .children(standalone_note)
+                .child(settings_divider(colors))
+                .child(
+                    settings_row(
+                        "Custom Themes",
+                        "Reload user theme files from disk.",
+                        colors,
+                    )
+                    .child(
+                        Button::new("reload-themes-btn")
+                            .secondary()
+                            .outline()
+                            .label("Reload Themes")
+                            .rounded(ButtonRounded::Size(small_btn_r))
+                            .small()
+                            .on_click(move |e, window, cx| on_reload_themes(e, window, cx)),
+                    ),
+                ),
         )
-        // Section: Display Geometry
         .child(
             settings_card(colors, radius)
                 .child(
                     settings_row(
                         "Corner Rounding",
-                        "Border curvature across cards, covers, and dialogs.",
+                        "Corner radius for cards, covers, and dialogs.",
                         colors,
                     )
-                    .child(macos_dropdown_button(
-                        "rounding-dropdown",
-                        settings.corner_rounding.label(),
-                        radius,
-                        [
-                            CornerRounding::None,
-                            CornerRounding::Standard,
-                            CornerRounding::Rounded,
-                        ]
-                        .into_iter()
-                        .map(|r| (r.label().to_string(), r, r == settings.corner_rounding))
-                        .collect(),
+                    .child(segmented_toggle(
+                        "rounding-toggle",
+                        settings.corner_rounding,
+                        vec![
+                            ("rounding-none", "None", CornerRounding::None),
+                            ("rounding-standard", "Standard", CornerRounding::Standard),
+                            ("rounding-rounded", "Rounded", CornerRounding::Rounded),
+                        ],
                         on_set_corner_rounding,
                     )),
                 )
@@ -582,17 +684,17 @@ fn render_tab_appearance(
                 .child(
                     settings_row(
                         "Card Border Thickness",
-                        "Border outline width on cards and dialog panels.",
+                        "Outline width for cards and panels.",
                         colors,
                     )
-                    .child(macos_dropdown_button(
-                        "border-dropdown",
-                        settings.border_size.label(),
-                        radius,
-                        [BorderSize::None, BorderSize::Thin, BorderSize::Thick]
-                            .into_iter()
-                            .map(|b| (b.label().to_string(), b, b == settings.border_size))
-                            .collect(),
+                    .child(segmented_toggle(
+                        "border-toggle",
+                        settings.border_size,
+                        vec![
+                            ("border-none", "None", BorderSize::None),
+                            ("border-thin", "Thin", BorderSize::Thin),
+                            ("border-thick", "Thick", BorderSize::Thick),
+                        ],
                         on_set_border_size,
                     )),
                 ),
@@ -604,204 +706,171 @@ fn render_tab_reader(
     spread_ratio_slider: &Entity<SliderState>,
     colors: UiColors,
     radius: Pixels,
-    on_set_page_layout: std::rc::Rc<dyn Fn(PageLayout, &mut Window, &mut App)>,
-    on_set_reading_direction: std::rc::Rc<dyn Fn(ReadingDirection, &mut Window, &mut App)>,
-    on_toggle_first_page_is_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_webcomics: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_remember_zoom: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_toggle_vim_mode: impl Fn(bool, &mut Window, &mut App) + 'static,
+    cb: &SettingsCallbacks,
 ) -> Div {
-    let current_layout = settings.page_layout;
-    let current_direction = settings.reading_direction;
+    let on_set_fit_mode = cb.on_set_fit_mode.clone();
+    let on_set_page_layout = cb.on_set_page_layout.clone();
+    let on_set_reading_direction = cb.on_set_reading_direction.clone();
+    let on_toggle_first_page_is_cover = cb.on_toggle_first_page_is_cover.clone();
+    let on_toggle_continuous = cb.on_toggle_continuous.clone();
+    let on_toggle_webcomics = cb.on_toggle_webcomics.clone();
+    let on_toggle_remember_zoom = cb.on_toggle_remember_zoom.clone();
+
     div()
         .flex()
         .flex_col()
         .gap_4()
         .child(
-        settings_card(colors, radius)
-            .child(
-                settings_row(
-                    "Reading Layout",
-                    "Choose between single-page display and dual-page side-by-side spreads.",
-                    colors,
-                )
+            settings_card(colors, radius)
                 .child(
-                    ToggleGroup::new("layout-toggle-settings")
-                        .segmented()
-                        .single()
-                        .outline()
-                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                        .child(
-                            Toggle::new("layout-single")
-                                .label("Single")
-                                .checked(current_layout == PageLayout::Single),
-                        )
-                        .child(
-                            Toggle::new("layout-double")
-                                .label("Double")
-                                .checked(current_layout == PageLayout::Double),
-                        )
-                        .on_click(move |checks, window, cx| {
-                            let next = if checks.first().copied().unwrap_or(false) {
-                                PageLayout::Single
-                            } else if checks.get(1).copied().unwrap_or(false) {
-                                PageLayout::Double
-                            } else {
-                                return;
-                            };
-                            if next != current_layout {
-                                on_set_page_layout(next, window, cx);
-                            }
-                        }),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Reading Direction",
-                    "Right-to-left for standard manga; left-to-right for western comics.",
-                    colors,
+                    settings_row(
+                        "Default Fit Mode",
+                        "Initial page scaling when opening a book.",
+                        colors,
+                    )
+                    .child(macos_dropdown_button(
+                        "reader-fit-dropdown",
+                        settings.fit.label(),
+                        radius,
+                        [
+                            FitMode::Page,
+                            FitMode::Width,
+                            FitMode::Height,
+                            FitMode::Original,
+                        ]
+                        .into_iter()
+                        .map(|m| (m.label().to_string(), m, m == settings.fit))
+                        .collect(),
+                        on_set_fit_mode,
+                    )),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    ToggleGroup::new("direction-toggle-settings")
-                        .segmented()
-                        .single()
-                        .outline()
-                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
-                        .child(
-                            Toggle::new("direction-rtl")
-                                .label("RTL")
-                                .checked(current_direction == ReadingDirection::RightToLeft),
-                        )
-                        .child(
-                            Toggle::new("direction-ltr")
-                                .label("LTR")
-                                .checked(current_direction == ReadingDirection::LeftToRight),
-                        )
-                        .on_click(move |checks, window, cx| {
-                            let next = if checks.first().copied().unwrap_or(false) {
-                                ReadingDirection::RightToLeft
-                            } else if checks.get(1).copied().unwrap_or(false) {
-                                ReadingDirection::LeftToRight
-                            } else {
-                                return;
-                            };
-                            if next != current_direction {
-                                on_set_reading_direction(next, window, cx);
-                            }
-                        }),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "First Page as Cover",
-                    "Display the first page as an isolated single cover spread before pairing begins.",
-                    colors,
+                    settings_row(
+                        "Reading Layout",
+                        "Display one page or two-page spreads.",
+                        colors,
+                    )
+                    .child(segmented_toggle(
+                        "layout-toggle-settings",
+                        settings.page_layout,
+                        vec![
+                            ("layout-single", "Single", PageLayout::Single),
+                            ("layout-double", "Double", PageLayout::Double),
+                        ],
+                        on_set_page_layout,
+                    )),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("first-page-cover-switch")
-                        .accessibility_label("First page as cover")
-                        .small()
-                        .checked(settings.first_page_is_cover)
-                        .on_change(move |val, window, cx| {
-                            on_toggle_first_page_is_cover(*val, window, cx)
-                        }),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Spread Detection Ratio",
-                    "Aspect ratio threshold (W/H) to automatically detect single-image spreads.",
-                    colors,
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            Slider::new(spread_ratio_slider)
-                                .accessibility_label("Spread detection ratio")
-                                .w(px(140.)),
-                        )
-                        .child(
-                            Label::new(format!("{:.2}", settings.spread_ratio_threshold))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors.muted)
-                                .w(px(34.)),
+                    settings_row("Reading Direction", "Page turn and spread order.", colors).child(
+                        segmented_toggle(
+                            "direction-toggle-settings",
+                            settings.reading_direction,
+                            vec![
+                                ("direction-rtl", "RTL", ReadingDirection::RightToLeft),
+                                ("direction-ltr", "LTR", ReadingDirection::LeftToRight),
+                            ],
+                            on_set_reading_direction,
                         ),
-                ),
-            ),
-    )
-    .child(
-        settings_card(colors, radius)
-            .child(
-                settings_row(
-                    "Continuous Vertical Reading",
-                    "Scroll through manga volumes vertically instead of single page turns.",
-                    colors,
+                    ),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("continuous-mode-switch")
-                        .accessibility_label("Continuous vertical reading mode")
-                        .small()
-                        .checked(settings.continuous)
-                        .on_change(move |val, window, cx| {
-                            on_toggle_continuous(*val, window, cx)
-                        }),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Webcomics Mode",
-                    "Force continuous strip with zero gap between consecutive panels.",
-                    colors,
+                    settings_row(
+                        "First Page as Cover",
+                        "Keep page 1 unpaired in double-page mode.",
+                        colors,
+                    )
+                    .child(
+                        Switch::new("first-page-cover-switch")
+                            .accessibility_label("First page as cover")
+                            .small()
+                            .checked(settings.first_page_is_cover)
+                            .on_change(move |val, window, cx| {
+                                on_toggle_first_page_is_cover(*val, window, cx)
+                            }),
+                    ),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("webcomics-mode-switch")
-                        .accessibility_label("Webcomics zero-gap mode")
-                        .small()
-                        .checked(settings.webcomics)
-                        .on_change(move |val, window, cx| on_toggle_webcomics(*val, window, cx)),
+                    settings_row(
+                        "Spread Detection Ratio",
+                        "Minimum W/H ratio to treat an image as a spread.",
+                        colors,
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Slider::new(spread_ratio_slider)
+                                    .accessibility_label("Spread detection ratio")
+                                    .w(px(140.)),
+                            )
+                            .child(
+                                Label::new(format!("{:.2}", settings.spread_ratio_threshold))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.muted)
+                                    .w(px(34.)),
+                            ),
+                    ),
                 ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Remember Zoom Across Books",
-                    "Retain reader zoom magnification across comic books and sessions.",
-                    colors,
+        )
+        .child(
+            settings_card(colors, radius)
+                .child(
+                    settings_row(
+                        "Continuous Vertical Reading",
+                        "Scroll vertically instead of turning pages.",
+                        colors,
+                    )
+                    .child(
+                        Switch::new("continuous-mode-switch")
+                            .accessibility_label("Continuous vertical reading mode")
+                            .small()
+                            .checked(settings.continuous)
+                            .on_change(move |val, window, cx| {
+                                on_toggle_continuous(*val, window, cx)
+                            }),
+                    ),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("remember-zoom-switch")
-                        .accessibility_label("Remember per-book zoom")
-                        .small()
-                        .checked(settings.remember_zoom)
-                        .on_change(move |val, window, cx| {
-                            on_toggle_remember_zoom(*val, window, cx)
-                        }),
-                ),
-            )
-            .child(settings_divider(colors))
-            .child(
-                settings_row(
-                    "Vim Keyboard Navigation",
-                    "Enable Vim modal motions (j/k, gg, G, :) in reader and library.",
-                    colors,
+                    settings_row(
+                        "Webcomics Mode",
+                        "Continuous vertical strip with no page gaps.",
+                        colors,
+                    )
+                    .child(
+                        Switch::new("webcomics-mode-switch")
+                            .accessibility_label("Webcomics zero-gap mode")
+                            .small()
+                            .checked(settings.webcomics)
+                            .on_change(move |val, window, cx| {
+                                on_toggle_webcomics(*val, window, cx)
+                            }),
+                    ),
                 )
+                .child(settings_divider(colors))
                 .child(
-                    Switch::new("vim-mode-switch")
-                        .accessibility_label("Vim keyboard navigation")
-                        .small()
-                        .checked(settings.vim_mode)
-                        .on_change(move |val, window, cx| on_toggle_vim_mode(*val, window, cx)),
+                    settings_row(
+                        "Remember Zoom Across Books",
+                        "Keep zoom level across books and sessions.",
+                        colors,
+                    )
+                    .child(
+                        Switch::new("remember-zoom-switch")
+                            .accessibility_label("Remember per-book zoom")
+                            .small()
+                            .checked(settings.remember_zoom)
+                            .on_change(move |val, window, cx| {
+                                on_toggle_remember_zoom(*val, window, cx)
+                            }),
+                    ),
                 ),
-            ),
-    )
+        )
 }
 
 fn shortcut_chips(shortcut: &str) -> Div {
@@ -819,10 +888,33 @@ fn shortcut_chips(shortcut: &str) -> Div {
         )
 }
 
-fn render_tab_shortcuts(colors: UiColors, radius: Pixels, vim_mode: bool, compact: bool) -> Div {
+fn render_tab_shortcuts(
+    settings: &Settings,
+    colors: UiColors,
+    radius: Pixels,
+    vim_mode: bool,
+    compact: bool,
+    cb: &SettingsCallbacks,
+) -> Div {
+    let on_toggle_vim_mode = cb.on_toggle_vim_mode.clone();
+    let vim_card = settings_card(colors, radius).child(
+        settings_row(
+            "Vim Keyboard Navigation",
+            "Use Vim motions (j/k, gg, G, :) to navigate.",
+            colors,
+        )
+        .child(
+            Switch::new("vim-mode-switch")
+                .accessibility_label("Vim keyboard navigation")
+                .small()
+                .checked(settings.vim_mode)
+                .on_change(move |val, window, cx| on_toggle_vim_mode(*val, window, cx)),
+        ),
+    );
+
     let shortcuts = super::overlays::app_shortcuts(vim_mode);
 
-    if compact {
+    let shortcuts_card = if compact {
         let mut card = settings_card(colors, radius);
         for (ix, (action, shortcut)) in shortcuts.into_iter().enumerate() {
             if ix > 0 {
@@ -847,10 +939,8 @@ fn render_tab_shortcuts(colors: UiColors, radius: Pixels, vim_mode: bool, compac
                     .child(shortcut_chips(&shortcut)),
             );
         }
-        return div().w_full().min_w_0().child(card);
-    }
-
-    div().w_full().min_w_0().child(
+        card
+    } else {
         settings_card(colors, radius).child(
             Table::new()
                 .child(
@@ -872,18 +962,28 @@ fn render_tab_shortcuts(colors: UiColors, radius: Pixels, vim_mode: bool, compac
                             .child(TableCell::new().child(shortcut_chips(&shortcut)))
                     },
                 ))),
-        ),
-    )
+        )
+    };
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(vim_card)
+        .child(shortcuts_card)
 }
 
 fn render_tab_advanced(
     cache_size: &str,
     colors: UiColors,
     radius: Pixels,
-    on_clear_cache: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_reset_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_reset_all_data: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cb: &SettingsCallbacks,
 ) -> Div {
+    let on_clear_cache = cb.on_clear_cache.clone();
+    let on_reset_settings = cb.on_reset_settings.clone();
+    let on_reset_all_data = cb.on_reset_all_data.clone();
     let small_btn_r = button_radius(radius, px(24.));
     div()
         .flex()
@@ -893,7 +993,7 @@ fn render_tab_advanced(
             settings_card(colors, radius).child(
                 settings_row(
                     "Cover Image Cache",
-                    format!("Currently using {cache_size} of local disk storage."),
+                    format!("Using {cache_size} on disk."),
                     colors,
                 )
                 .child(
@@ -903,7 +1003,7 @@ fn render_tab_advanced(
                         .label("Clear Cache")
                         .rounded(ButtonRounded::Size(small_btn_r))
                         .small()
-                        .on_click(on_clear_cache),
+                        .on_click(move |e, window, cx| on_clear_cache(e, window, cx)),
                 ),
             ),
         )
@@ -912,7 +1012,7 @@ fn render_tab_advanced(
                 .child(
                     settings_row(
                         "Reset Application Settings",
-                        "Restores all appearance, theme, and reading preferences to factory defaults.",
+                        "Restore preferences to their default values.",
                         colors,
                     )
                     .child(
@@ -922,14 +1022,14 @@ fn render_tab_advanced(
                             .label("Reset Settings")
                             .rounded(ButtonRounded::Size(small_btn_r))
                             .small()
-                            .on_click(on_reset_settings),
+                            .on_click(move |e, window, cx| on_reset_settings(e, window, cx)),
                     ),
                 )
                 .child(settings_divider(colors))
                 .child(
                     settings_row(
                         "Reset All Library Data",
-                        "Removes all imported books, marks, and reading progress. Comic files on disk are never touched.",
+                        "Clear library entries and progress. Source files are kept.",
                         colors,
                     )
                     .child(
@@ -939,22 +1039,21 @@ fn render_tab_advanced(
                             .label("Reset All Data")
                             .rounded(ButtonRounded::Size(small_btn_r))
                             .small()
-                            .on_click(on_reset_all_data),
+                            .on_click(move |e, window, cx| on_reset_all_data(e, window, cx)),
                     ),
                 ),
         )
 }
 
-fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiColors) -> Div {
+fn about_row(label: &'static str, value: impl IntoElement, colors: UiColors) -> Div {
     div()
         .w_full()
         .min_w_0()
-        .min_h(px(32.))
+        .min_h(px(30.))
         .px_4()
         .py_1()
         .flex()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -964,40 +1063,147 @@ fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiCol
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.muted),
         )
-        .child(action)
+        .child(value)
+}
+
+fn about_value_label(text: impl Into<SharedString>, colors: UiColors) -> Label {
+    Label::new(text)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.foreground)
+}
+
+fn platform_label() -> String {
+    let os = match std::env::consts::OS {
+        "linux" => {
+            if cfg!(feature = "x11") {
+                "Linux · X11"
+            } else {
+                "Linux · Wayland"
+            }
+        }
+        "macos" => "macOS",
+        "windows" => "Windows",
+        other => other,
+    };
+    format!("{os} ({})", std::env::consts::ARCH)
 }
 
 fn render_tab_about(
     colors: UiColors,
     radius: Pixels,
     logo: std::sync::Arc<gpui_kit::RenderImage>,
-    compact: bool,
+    book_count: usize,
+    data_dir: &str,
 ) -> Div {
-    let info_card = settings_card(colors, radius).child(
-        DescriptionList::new()
-            .columns(if compact { 1 } else { 2 })
-            .bordered(false)
-            .item("Programming Language", "Rust", 1)
-            .item("UI Framework", "GPUI", 1)
-            .item("Component Toolkit", "GPUI Kit", 1)
-            .item("Application Type", "Native Desktop Application", 1),
-    );
+    let library_summary = if book_count == 1 {
+        "1 book".to_string()
+    } else {
+        format!("{book_count} books")
+    };
+    let details_card = settings_card(colors, radius)
+        .child(about_row(
+            "Supported Archives",
+            about_value_label("CBZ, CBR, ZIP, RAR, Folders", colors),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Image Formats",
+            about_value_label("JPEG, PNG, WebP, GIF", colors),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Library",
+            about_value_label(library_summary, colors),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Data Directory",
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .justify_end()
+                .child(about_value_label(data_dir.to_string(), colors).truncate()),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Platform",
+            about_value_label(platform_label(), colors),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "License",
+            Tag::secondary().child(env!("CARGO_PKG_LICENSE")),
+            colors,
+        ));
+
+    let project_card = settings_card(colors, radius)
+        .child(about_row(
+            "Developer",
+            Link::new("about-author-link-btn")
+                .href("https://github.com/sabisho")
+                .text_xs()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::Github).size(ICON_SIZE_COMPACT))
+                        .child("sabisho"),
+                ),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Source Code",
+            Link::new("about-repo-link-btn")
+                .href("https://github.com/sabisho/yomu")
+                .text_xs()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::ExternalLink).size(ICON_SIZE_COMPACT))
+                        .child("github.com/sabisho/yomu"),
+                ),
+            colors,
+        ))
+        .child(settings_divider(colors))
+        .child(about_row(
+            "Report an Issue",
+            Link::new("about-issues-link-btn")
+                .href("https://github.com/sabisho/yomu/issues")
+                .text_xs()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(IconName::ExternalLink).size(ICON_SIZE_COMPACT))
+                        .child("GitHub Issues"),
+                ),
+            colors,
+        ));
 
     div()
         .flex()
         .flex_col()
         .gap_3()
-        // 1. Application Identity
         .child(
             div()
                 .w_full()
+                .pt_1()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap_1()
                 .child(
-                    div().size(px(48.)).rounded(radius).overflow_hidden().child(
+                    div().size(px(44.)).rounded(radius).overflow_hidden().child(
                         img(logo)
                             .size_full()
                             .object_fit(gpui_kit::ObjectFit::Contain),
@@ -1017,51 +1223,18 @@ fn render_tab_about(
                         .child(Tag::secondary().child(format!("v{}", env!("CARGO_PKG_VERSION")))),
                 )
                 .child(
-                    Label::new("Manga & Comic Reader")
+                    Label::new("Minimal, GPU-accelerated manga & comic reader")
                         .text_xs()
                         .text_color(colors.muted),
                 ),
         )
-        // 2. Subtle Divider
-        .child(settings_divider(colors))
-        // 3, 4 & 5. Compact Technology Information, Developer Links & License
+        .child(details_card)
+        .child(project_card)
         .child(
-            info_card
-                .child(settings_divider(colors))
-                .child(about_action_row(
-                    "Developer",
-                    Link::new("about-author-link-btn")
-                        .href("https://github.com/sabisho")
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(Icon::new(IconName::Github).size(ICON_SIZE_COMPACT))
-                                .child("sabisho"),
-                        ),
-                    colors,
-                ))
-                .child(settings_divider(colors))
-                .child(about_action_row(
-                    "Repository",
-                    Link::new("about-repo-link-btn")
-                        .href("https://github.com/sabisho/yomu")
-                        .text_xs()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(Icon::new(IconName::ExternalLink).size(ICON_SIZE_COMPACT))
-                                .child("sabisho/yomu"),
-                        ),
-                    colors,
-                ))
-                .child(settings_divider(colors))
-                .child(about_action_row(
-                    "License",
-                    Tag::secondary().child("MIT License"),
-                    colors,
-                )),
+            div().w_full().flex().justify_center().child(
+                Label::new("Library removals never delete comic files from disk.")
+                    .text_xs()
+                    .text_color(colors.muted),
+            ),
         )
 }

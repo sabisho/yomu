@@ -20,8 +20,7 @@ use yomu::archive::SourceKind;
 use yomu::library::{Book, ReadStatus};
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag,
-    with_alpha,
+    CONTROL_HEIGHT_PRIMARY, button_radius, control_icon, genre_tag, with_alpha,
 };
 use super::theme::UiColors;
 
@@ -35,6 +34,8 @@ pub struct MangaDetailsProps<'a> {
     pub colors: UiColors,
     pub radius: Pixels,
     pub border_px: f32,
+    pub cover_w: Pixels,
+    pub cover_h: Pixels,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -105,8 +106,8 @@ pub fn render_manga_details(
                 .child(
                     // Left: Cover Preview Card
                     div()
-                        .w(px(200.))
-                        .h(px(290.))
+                        .w(props.cover_w)
+                        .h(props.cover_h)
                         .flex_none()
                         .rounded(props.radius)
                         .overflow_hidden()
@@ -245,16 +246,16 @@ pub fn render_manga_details(
                                 .child(
                                     Button::new("details-more-menu-btn")
                                         .ghost()
-                                        .with_size(Size::Size(CONTROL_HEIGHT_ACTION))
+                                        .with_size(Size::Size(CONTROL_HEIGHT_PRIMARY))
                                         .rounded(ButtonRounded::Size(button_radius(
                                             props.radius,
-                                            CONTROL_HEIGHT_ACTION,
+                                            CONTROL_HEIGHT_PRIMARY,
                                         )))
                                         .tooltip("More options")
                                         .accessibility_label("More options")
                                         .icon(control_icon(IconName::Ellipsis))
                                         .dropdown_menu_with_anchor(
-                                            Anchor::TopRight,
+                                            Anchor::TopLeft,
                                             move |menu, window, cx| {
                                                 on_more_menu(&book_id_clone, menu, window, cx)
                                             },
@@ -272,107 +273,111 @@ pub fn render_manga_details(
                 .child(Tab::new().label("Overview"))
                 .child(Tab::new().label("Info")),
         )
-        .when(props.selected_tab != 1, |this| {
-            this
-                // Tab Content: Overview Metadata Grid (4 cols x 1 row)
-                .child(
-                    div()
-                        .w_full()
-                        .p_4()
-                        .rounded(props.radius)
-                        .bg(with_alpha(colors.surface, 0.5))
-                        .when(props.border_px > 0.0, |s| {
-                            s.border(px(props.border_px)).border_color(colors.border)
-                        })
-                        .child(
-                            DescriptionList::new()
-                                .layout(Axis::Vertical)
-                                .columns(4)
-                                .bordered(false)
-                                .item("Pages", format!("{}", book.page_count), 1)
-                                .item("Status", status_str, 1)
-                                .item("Series", book.series.as_deref().unwrap_or("None"), 1)
-                                .item("Format", kind_str, 1),
-                        ),
-                )
-                // Bottom Progress Card (Local Progress & Pages Read)
-                .child(
-                    div()
-                        .w_full()
-                        .p_4()
-                        .rounded(props.radius)
-                        .bg(with_alpha(colors.surface, 0.6))
-                        .when(props.border_px > 0.0, |s| {
-                            s.border(px(props.border_px)).border_color(colors.border)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_6()
-                        // Left: Progress
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(
+        .child({
+            let tab_body = if props.selected_tab != 1 {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    // Tab Content: Overview Metadata Grid (4 cols x 1 row)
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(props.radius)
+                            .bg(with_alpha(colors.surface, 0.5))
+                            .when(props.border_px > 0.0, |s| {
+                                s.border(px(props.border_px)).border_color(colors.border)
+                            })
+                            .child(
+                                DescriptionList::new()
+                                    .layout(Axis::Vertical)
+                                    .columns(4)
+                                    .bordered(false)
+                                    .item("Pages", format!("{}", book.page_count), 1)
+                                    .item("Status", status_str, 1)
+                                    .item("Series", book.series.as_deref().unwrap_or("None"), 1)
+                                    .item("Format", kind_str, 1),
+                            ),
+                    )
+                    // Bottom Progress Card (Local Progress & Pages Read)
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded(props.radius)
+                            .bg(with_alpha(colors.surface, 0.6))
+                            .when(props.border_px > 0.0, |s| {
+                                s.border(px(props.border_px)).border_color(colors.border)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_6()
+                            // Left: Progress
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                Label::new("My Progress")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors.foreground),
+                                            )
+                                            .child(
+                                                Label::new(format!("{:.0}%", progress_val * 100.0))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors.muted),
+                                            ),
+                                    )
+                                    .child(
+                                        Progress::new("details-progress")
+                                            .value(progress_val * 100.0),
+                                    )
+                                    .child(
+                                        Label::new(format!("{current_pos} / {}", book.page_count))
+                                            .text_xs()
+                                            .text_color(colors.muted),
+                                    ),
+                            )
+                            // Right: Pages Read
+                            .child(
+                                div().flex().items_center().gap_3().child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
                                         .child(
-                                            Label::new("My Progress")
+                                            Label::new("Pages Read")
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(colors.foreground),
                                         )
                                         .child(
-                                            Label::new(format!("{:.0}%", progress_val * 100.0))
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.muted),
+                                            Label::new(current_pos.to_string())
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(colors.foreground),
                                         ),
-                                )
-                                .child(
-                                    Progress::new("details-progress").value(progress_val * 100.0),
-                                )
-                                .child(
-                                    Label::new(format!("{current_pos} / {}", book.page_count))
-                                        .text_xs()
-                                        .text_color(colors.muted),
                                 ),
-                        )
-                        // Right: Pages Read
-                        .child(
-                            div().flex().items_center().gap_3().child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        Label::new("Pages Read")
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.foreground),
-                                    )
-                                    .child(
-                                        Label::new(current_pos.to_string())
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(colors.foreground),
-                                    ),
                             ),
-                        ),
-                )
-        })
-        .when(props.selected_tab == 1, |this| {
-            let added_str = yomu::util::format_date(book.added_at);
-            let last_read_str = book
-                .last_read
-                .map(yomu::util::format_date)
-                .unwrap_or_else(|| "Never".to_string());
-            let location_str = book.path.display().to_string();
-            this.child(
+                    )
+            } else {
+                let added_str = yomu::util::format_date(book.added_at);
+                let last_read_str = book
+                    .last_read
+                    .map(yomu::util::format_date)
+                    .unwrap_or_else(|| "Never".to_string());
+                let location_str = book.path.display().to_string();
                 div()
                     .w_full()
                     .p_4()
@@ -408,8 +413,13 @@ pub fn render_manga_details(
                             }
                         }
                         list.item("Location", location_str, 4)
-                    }),
-            )
+                    })
+            };
+
+            gpui_kit::base::animation::EffectTransition::new(std::time::Duration::from_millis(140))
+                .ease(gpui_kit::base::animation::ease_out_cubic)
+                .fade(0.85, 1.0)
+                .apply(tab_body, ("details-tab-fade", props.selected_tab))
         })
         .into_any_element()
 }
@@ -452,6 +462,8 @@ mod tests {
             colors,
             radius: px(8.),
             border_px: 1.0,
+            cover_w: px(200.),
+            cover_h: px(290.),
         };
         let _elem = render_manga_details(
             props,

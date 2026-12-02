@@ -107,7 +107,8 @@ impl Render for SettingsModal {
         let yomu_down = self.yomu.clone();
         let yomu_key = self.yomu.clone();
         let modal_focus = self.focus_handle.clone();
-        let modal_h = px(518.).min((window.viewport_size().height - px(50.)).max(px(278.)));
+        let (_, dialog_h) = Yomu::settings_dialog_size(window.viewport_size());
+        let modal_h = (dialog_h - px(2.)).max(px(278.));
         div()
             .id("settings-modal-root")
             .track_focus(&self.focus_handle)

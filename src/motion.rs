@@ -71,10 +71,13 @@ pub fn step_scroll(current: (f32, f32), target: (f32, f32), dt: f32) -> ((f32, f
 
 /// Time constant for inertial velocity decay (seconds).
 ///
-/// Natural exponential friction: velocity decays to 1/e every ~0.32 seconds.
-pub const INERTIA_TAU_SECS: f32 = 0.32;
+/// Natural exponential friction: velocity decays to 1/e every ~0.28 seconds.
+pub const INERTIA_TAU_SECS: f32 = 0.28;
 /// Velocity below this (in logical px/s) is considered stopped.
-pub const INERTIA_STOP_VELOCITY: f32 = 8.0;
+///
+/// Stopping around 28 px/s avoids a long sub-pixel crawl (< 0.5 px/frame)
+/// that looks like jitter at the end of a trackpad flick.
+pub const INERTIA_STOP_VELOCITY: f32 = 28.0;
 /// Minimum initial flick velocity (in logical px/s) to trigger an inertial glide.
 pub const INERTIA_MIN_VELOCITY: f32 = 80.0;
 
@@ -945,10 +948,11 @@ mod tests {
             assert!(frames < 500, "inertia must terminate cleanly");
         }
 
-        // Theoretical exact total displacement = v0 * tau = 500 * 0.32 = 160 px
+        // Theoretical distance from v0 to INERTIA_STOP_VELOCITY = (v0 - v_stop) * tau
+        let expected = (500.0 - INERTIA_STOP_VELOCITY) * INERTIA_TAU_SECS;
         assert!(
-            (total_displacement - 160.0).abs() < 5.0,
-            "total distance {total_displacement}"
+            (total_displacement - expected).abs() < 3.0,
+            "total distance {total_displacement} vs expected {expected}"
         );
         assert_eq!(inertia.velocity, (0.0, 0.0));
     }

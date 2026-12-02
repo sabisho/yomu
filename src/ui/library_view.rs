@@ -582,7 +582,7 @@ pub fn render_book_list_row(
     let subtitle: SharedString = meta
         .map(|m| m.list_subtitle.clone())
         .unwrap_or_else(|| format_book_list_subtitle(book).into());
-    let thumb_radius = px(f32::from(radius).min(4.));
+    let thumb_radius = crate::ui::components::button_radius(radius, px(16.));
     let book_id = meta
         .map(|m| Arc::clone(&m.id_arc))
         .unwrap_or_else(|| Arc::from(book.id.as_str()));
@@ -882,7 +882,7 @@ pub fn render_folder_list_row(
 ) -> AnyElement {
     let (cover_w, cover_h) = crate::ui::components::list_thumbnail_dimensions(thumb_size);
     let row_height = crate::ui::components::list_row_height(thumb_size);
-    let thumb_radius = px(f32::from(radius).min(4.));
+    let thumb_radius = crate::ui::components::button_radius(radius, px(16.));
     let display_name: SharedString = meta
         .map(|m| m.name_shared.clone())
         .unwrap_or_else(|| group_name.to_string().into());

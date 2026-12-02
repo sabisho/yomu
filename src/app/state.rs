@@ -396,7 +396,7 @@ impl Yomu {
         let initial_mutation_seq = library.mutation_seq();
         let library_saved_once = dirs.library_file().exists();
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search library…"));
         cx.subscribe(
             &search_input,
             |this, input, event: &InputEvent, cx| match event {
@@ -1240,6 +1240,20 @@ impl Yomu {
         (schemes, active_scheme)
     }
 
+    pub(crate) fn settings_dialog_size(
+        viewport: gpui_kit::Size<gpui_kit::Pixels>,
+    ) -> (gpui_kit::Pixels, gpui_kit::Pixels) {
+        let dialog_w = (viewport.width * 0.78)
+            .max(px(480.))
+            .min(px(1160.))
+            .min((viewport.width - px(32.)).max(px(320.)));
+        let dialog_h = (viewport.height * 0.84)
+            .max(px(380.))
+            .min(px(900.))
+            .min((viewport.height - px(36.)).max(px(280.)));
+        (dialog_w, dialog_h)
+    }
+
     pub(crate) fn show_settings_dialog_on_window(
         window: &mut Window,
         cx: &mut App,
@@ -1256,16 +1270,15 @@ impl Yomu {
                 window.focus(&modal_focus, cx);
             }
             let yomu_close = yomu.clone();
-            let viewport = window.viewport_size();
-            let dialog_h = px(520.).min((viewport.height - px(48.)).max(px(280.)));
+            let (dialog_w, dialog_h) = Self::settings_dialog_size(window.viewport_size());
             dialog
                 .p_0()
                 .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
                 .close_button(true)
                 .centered()
-                .w(px(840.))
+                .w(dialog_w)
                 .h(dialog_h)
-                .max_w(px(960.))
+                .max_w(px(1160.))
                 .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Settings)) {

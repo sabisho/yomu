@@ -15,7 +15,7 @@ impl Yomu {
     pub(crate) fn render_details_screen(
         &self,
         book_id: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(book) = self.library.get(book_id) else {
@@ -57,6 +57,10 @@ impl Yomu {
             true
         };
 
+        let cover_w = (window.viewport_size().width * 0.16)
+            .max(px(160.))
+            .min(px(250.));
+        let cover_h = cover_w * 1.45;
         let props = ui::details::MangaDetailsProps {
             scroll_handle: &self.details_scroll,
             book,
@@ -67,6 +71,8 @@ impl Yomu {
             colors,
             radius,
             border_px: self.border_px(),
+            cover_w,
+            cover_h,
         };
 
         ui::details::render_manga_details(

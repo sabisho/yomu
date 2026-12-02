@@ -9,17 +9,26 @@ use std::time::Instant;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, AppContext, Context, Entity, Focusable, SharedString, Window, px};
+use gpui_kit::{App, AppContext, Context, Entity, Focusable, Pixels, SharedString, Window, px};
 
 use yomu::library::Book;
 use yomu::menu::{self, BookAction, Entry};
 
 use crate::app::state::Yomu;
 use crate::ui::overlays::{ConfirmAction, ConfirmDialog, Overlay, SeriesDialog};
+
+/// Computes a viewport-proportional dialog width clamped to `[min_w, max_w]` and viewport margins.
+fn responsive_dialog_width(vp_w: Pixels, ratio: f32, min_w: f32, max_w: f32) -> Pixels {
+    (vp_w * ratio)
+        .max(px(min_w))
+        .min(px(max_w))
+        .min((vp_w - px(32.)).max(px(280.)))
+}
 
 impl Yomu {
     pub(crate) fn build_book_context_menu(
@@ -235,11 +244,13 @@ impl Yomu {
             let yomu_close = yomu.clone();
             let yomu_cancel = yomu.clone();
             let yomu_save = yomu.clone();
+            let dialog_w = responsive_dialog_width(window.viewport_size().width, 0.42, 340., 560.);
             dialog
                 .title(title)
+                .entrance(DialogEntrance::Fade)
                 .close_button(true)
                 .centered()
-                .w(px(460.))
+                .w(dialog_w)
                 .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Series(_))) {
@@ -561,11 +572,13 @@ impl Yomu {
             let yomu_close = yomu.clone();
             let yomu_cancel = yomu.clone();
             let yomu_key = yomu.clone();
+            let dialog_w = responsive_dialog_width(window.viewport_size().width, 0.48, 360., 640.);
             dialog
                 .title(title.clone())
+                .entrance(DialogEntrance::Fade)
                 .close_button(true)
                 .centered()
-                .w(px(520.))
+                .w(dialog_w)
                 .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
                         if matches!(this.overlay, Some(Overlay::Properties)) {
@@ -640,11 +653,13 @@ impl Yomu {
             let yomu_close = yomu.clone();
             let yomu_cancel = yomu.clone();
             let yomu_key = yomu.clone();
+            let dialog_w = responsive_dialog_width(window.viewport_size().width, 0.54, 400., 760.);
             dialog
                 .title("Reader Shortcuts")
+                .entrance(DialogEntrance::Fade)
                 .close_button(true)
                 .centered()
-                .w(px(600.))
+                .w(dialog_w)
                 .max_w_full()
                 .on_close(move |_, window, cx| {
                     yomu_close.update(cx, |this, cx| {
@@ -717,6 +732,7 @@ impl Yomu {
             let action_cancel = action.clone();
             alert
                 .confirm()
+                .entrance(DialogEntrance::Fade)
                 .centered()
                 .title(title.clone())
                 .description(message.clone())
@@ -1426,9 +1442,9 @@ mod tests {
             });
         });
 
-        // Pressing Tab keeps focus inside dialog-layer, and modal shortcuts (1..6, q) still work
+        // Pressing Tab keeps focus inside dialog-layer, and modal shortcuts (1..7, q) still work
         cx.simulate_keystrokes("tab");
-        cx.simulate_keystrokes("6");
+        cx.simulate_keystrokes("7");
         cx.update(|_window, cx| {
             view.read_with(cx, |this, _| {
                 assert_eq!(this.settings_tab, crate::ui::overlays::SettingsTab::About);

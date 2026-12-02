@@ -274,11 +274,14 @@ pub fn reader_header(
                         .w_full()
                         .h_full()
                         .p_0()
+                        .gap(SPACE_MD)
                         .justify_between()
                         .content(
                             ToolbarGroup::new("reader-nav-group")
                                 .label("Navigation")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(SPACE_MD)
                                 .child(toolbar_icon_button(
@@ -291,12 +294,15 @@ pub fn reader_header(
                                     },
                                 ))
                                 .content(
-                                    Label::new(book_title)
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(colors.foreground)
-                                        .truncate()
-                                        .max_w(px(280.)),
+                                    div().flex_1().min_w_0().child(
+                                        Label::new(book_title)
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.foreground)
+                                            .truncate(),
+                                    ),
                                 ),
                         )
                         .content({
@@ -305,6 +311,7 @@ pub fn reader_header(
                             ToolbarGroup::new("reader-page-group")
                                 .label("Page Navigation")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap(SPACE_SM)
                                 .child(toolbar_icon_button(
@@ -333,6 +340,9 @@ pub fn reader_header(
                             ToolbarGroup::new("reader-view-group")
                                 .label("View Controls")
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
+                                .flex_1()
+                                .min_w_0()
+                                .justify_end()
                                 .items_center()
                                 .gap(SPACE_SM)
                                 .content(
@@ -850,8 +860,14 @@ pub fn render_reader(
         }
     }
 
+    let fade_pill = |el: Div, id: &'static str| {
+        gpui_kit::base::animation::EffectTransition::new(std::time::Duration::from_millis(120))
+            .ease(gpui_kit::base::animation::ease_out_cubic)
+            .fade(0.0, 1.0)
+            .apply(el, id)
+    };
     let info = reader.show_info.then(|| {
-        pill(
+        let p = pill(
             div().absolute().bottom_4().left_0().right_0(),
             format!(
                 "{}  ·  {}  ·  {}%  ·  {}",
@@ -869,7 +885,8 @@ pub fn render_reader(
                 }
             ),
             props.radius,
-        )
+        );
+        fade_pill(p, "reader-info-fade")
     });
     let hud = props.hud.map(|text| {
         let p = pill(
@@ -877,10 +894,7 @@ pub fn render_reader(
             text,
             props.radius,
         );
-        gpui_kit::base::animation::EffectTransition::new(std::time::Duration::from_millis(120))
-            .ease(gpui_kit::base::animation::ease_out_cubic)
-            .fade(0.0, 1.0)
-            .apply(p, "reader-hud-fade")
+        fade_pill(p, "reader-hud-fade")
     });
 
     let vim_status = reader.vim.status().map(|text| {
@@ -889,7 +903,7 @@ pub fn render_reader(
         } else {
             div().absolute().bottom_4().left_0().right_0()
         };
-        pill(base, text, props.radius).into_any_element()
+        fade_pill(pill(base, text, props.radius), "reader-vim-status-fade").into_any_element()
     });
 
     div()
