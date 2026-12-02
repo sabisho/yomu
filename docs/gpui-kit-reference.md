@@ -1,11 +1,11 @@
-# GPUI Kit 0.11.0+ Architecture, Component Reference & Native Enforcement Standard
+# GPUI Kit 0.12.0+ Architecture, Component Reference & Native Enforcement Standard
 
-This document is the authoritative engineering specification and living reference for **GPUI Kit 0.11.0** (and future versions) within the Yomu codebase.
+This document is the authoritative engineering specification and living reference for **GPUI Kit 0.12.0** (and future versions) within the Yomu codebase.
 
 It serves three mandatory purposes:
 1. **Mandatory Native Enforcement (Rule 3):** Establishes the non-negotiable policy that official GPUI Kit components and GPUI framework APIs must always be prioritized over custom UI implementations.
-2. **Comprehensive Component & API Reference:** Provides an exhaustive catalog of all official components, modules, interfaces, and patterns available in GPUI Kit 0.11.0 (`gpui-kit = "=0.11.0"` / `vendor/gpui-component`), complete with import paths, state models, and usage examples.
-3. **Custom Component Registry & Replacement Roadmap:** Tracks every single custom UI implementation currently maintained in Yomu, detailing why each exists, the specific upstream capability gap, and the exact migration trigger to replace it with an official component when upstream capabilities arrive in future releases (0.12.0+).
+2. **Comprehensive Component & API Reference:** Provides an exhaustive catalog of all official components, modules, interfaces, and patterns available in GPUI Kit 0.12.0 (`gpui-kit = "=0.12.0"` / `vendor/gpui-component`), complete with import paths, state models, and usage examples.
+3. **Custom Component Registry & Replacement Roadmap:** Tracks every single custom UI implementation currently maintained in Yomu, detailing why each exists, the specific upstream capability gap, and the exact migration trigger to replace it with an official component when upstream capabilities arrive in future releases (0.13.0+).
 
 ---
 
@@ -23,7 +23,7 @@ Before writing any new UI element or modifying an existing view, every engineer 
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
-│ 1. Search GPUI Kit 0.11.0 Component Catalog (Section 3)    │
+│ 1. Search GPUI Kit 0.12.0 Component Catalog (Section 3)    │
 │    Is there an official component for this UI interaction?  │
 └──────────────────────────────┬──────────────────────────────┘
                                │
@@ -81,25 +81,25 @@ GPUI Kit organizes desktop user interfaces into distinct, unidirectional layers:
 └─────────────────────────────────┬────────────────────────────────┘
                                   │
 ┌─────────────────────────────────▼────────────────────────────────┐
-│  gpui-kit = "=0.11.0" Umbrella Crate                             │
+│  gpui-kit = "=0.12.0" Umbrella Crate                             │
 ├────────────────────────────────┬─────────────────────────────────┤
 │  gpui_kit::component           │  Themed, styled UI components   │
 │  (vendor/gpui-component)       │  (Button, Dialog, Input, etc.)  │
 ├────────────────────────────────┼─────────────────────────────────┤
 │  gpui_kit::base                │  Unstyled behavior & layout     │
-│  (gpui-base = "=0.11.0")       │  (animation, geometry, focus)   │
+│  (gpui-base = "=0.12.0")       │  (animation, geometry, focus)   │
 ├────────────────────────────────┼─────────────────────────────────┤
 │  gpui_kit::assets              │  Embedded vector icon assets    │
-│  (gpui-kit-assets = "=0.11.0") │  (Lucide icon suite)            │
+│  (gpui-kit-assets = "=0.12.0") │  (Lucide icon suite)            │
 ├────────────────────────────────┼─────────────────────────────────┤
 │  gpui / gpui-fast              │  Core GPUI platform & engine    │
-│  (gpui-fast = "=0.1.19")       │  (Vello/WGPU, event loop, text) │
+│  (gpui-fast = "=0.1.20")       │  (Vello/WGPU, event loop, text) │
 └────────────────────────────────┴─────────────────────────────────┘
 ```
 
 ### 2.1 Component State Models
 
-GPUI Kit 0.11.0 components fall into two architectural categories:
+GPUI Kit 0.12.0 components fall into two architectural categories:
 
 | Category | Trait / Type | Characteristics | Examples |
 | :--- | :--- | :--- | :--- |
@@ -114,9 +114,9 @@ GPUI Kit 0.11.0 components fall into two architectural categories:
 
 ---
 
-## 3. GPUI Kit 0.11.0 Component Catalog
+## 3. GPUI Kit 0.12.0 Component Catalog
 
-This section documents all official components available in GPUI Kit 0.11.0 (`vendor/gpui-component/src/`). All imports are relative to `gpui_kit::component::`.
+This section documents all official components available in GPUI Kit 0.12.0 (`vendor/gpui-component/src/`). All imports are relative to `gpui_kit::component::`.
 
 ### 3.1 Form & Input Controls
 
@@ -303,7 +303,12 @@ This section documents all official components available in GPUI Kit 0.11.0 (`ve
 #### `Kbd`
 - **Module:** `gpui_kit::component::kbd::Kbd`
 - **State Model:** Stateless (`RenderOnce`).
-- **Description:** Native desktop keyboard shortcut cap element formatted according to host OS conventions. Accepts a single `gpui::Keystroke`.
+- **Description:** Native desktop keyboard shortcut cap element formatted according to host OS conventions. Accepts a single `gpui::Keystroke` via `Kbd::new(stroke)` or an arbitrary compound/range label (`"Esc"`, `"gg / G"`, `"j, k, h, l / Arrows"`) via `Kbd::label(label)` (added in `0.12.0`).
+
+#### `LiveRegion`
+- **Module:** `gpui_kit::component::live_region::LiveRegion`
+- **State Model:** Stateless (`Element`).
+- **Description:** AccessKit live-region element (`0.12.0`) that announces text changes politely (or assertively via `.assertive()`) to assistive technology without moving focus. Can be visually hidden via `.absolute().size_0().overflow_hidden()`.
 
 #### `Alert`
 - **Module:** `gpui_kit::component::alert::{Alert, AlertVariant}`
@@ -651,17 +656,17 @@ This registry tracks every custom UI implementation in Yomu. When upstream GPUI 
 | **1** | **`PlatformScrollController`**<br>`src/ui/scroll.rs` | Kinetic momentum glide tracking for Linux & Windows. | GPUI synthesizes inertial trackpad events only on macOS via AppKit window server. On Linux/Windows, raw physical deltas stop immediately when fingers lift. | Native trackpad inertia synthesis in GPUI platform backends (`gpui-fast-linux`, `gpui-fast-windows`). | GPUI native `overflow_y_scroll()` and `ScrollHandle`. | When GPUI native momentum is available on Linux Wayland/X11, remove `PlatformScrollController` and use pure `ScrollHandle`. | **Active** (Documented upstream tracking) |
 | **2** | **Reader Canvas & Dual Spread Geometry**<br>`src/ui/reader.rs`<br>`src/ui/reader_state.rs` | Dual-page spread pairing, aspect ratio threshold calculations, RTL reading direction reversal, and dynamic texture caching. | Domain-specific manga viewing algorithms. Generic UI toolkits do not provide manga spread pairing, RTL page geometry, or SIMD texture caching limits. | Domain invariant; manga reader logic is not a standard desktop widget. | Retain domain algorithms; continue migrating controls (bars, indicators) to native components. | Retain domain geometry engine. | **Permanent Custom** (Core domain logic) |
 | **3** | **Reader Lateral Turners & Hover Zones**<br>`src/ui/reader.rs` | Invisible pointer-hover hitboxes at window edges that fade in lateral turn arrows and floating header. | Edge-to-edge media reader pattern requiring proximity-based autohide overlays. | No native "autohide proximity overlay" component in GPUI Kit. | Composed of native `Button` and `Icon` primitives inside custom edge layout. | Replace wrapper layout if GPUI Kit introduces an official `OverlayZone` or `HoverEdge` container. | **Active** (Composed of native controls) |
-| **4** | **Help Overlay Scrim & Compound Shortcut Badges**<br>`src/ui/overlays.rs` | In-reader keyboard help cheat-sheet with `EffectTransition` fade/slide and event occlusion scrim. | 1. Sits directly over reader canvas without altering reader navigation focus.<br>2. Displays compound/range shortcut strings (`"g / 1–6"`, `"gg / G"`, `"h / l / ← / →"`); native `Kbd` accepts only a single atomic `Keystroke`. | `Kbd` lacking compound/multi-key string support; `Dialog` requiring explicit window focus takeover. | Native `Dialog` or `Sheet` + `Kbd`. | Migrate to native `Dialog` once focus restore to reader canvas is verified seamless, and use `Kbd` if compound strings become supported. | **Active** |
-| **5** | **Settings View Layout & Dropdown Menus**<br>`src/ui/settings_view.rs` | macOS HIG preferences view using `Sidebar`, `GroupBox`, `Separator`, `Switch`, `Table`, and `Button::dropdown_menu_with_anchor` with `PopupMenuItem`. | 1. Official `gpui_kit::component::setting::Settings` requires internal stateful hierarchy, violating Yomu's pure-props architecture (`SettingsViewProps` + callbacks).<br>2. Official `Select` requires `Entity<SelectState<D>>` with `SearchableListDelegate`, whereas Yomu dropdowns are simple enum values. | Stateless / props-driven API for `Settings` view builder; simple enum-based `Select` component. | Native `Settings` (`gpui_kit::component::setting`) and `Select`. | When GPUI Kit introduces a declarative/props-driven `Settings` builder and lightweight enum `Select` component. | **Active** (Uses native GroupBox/Switch/Sidebar) |
+| **4** | **Help Overlay Shortcut Badges**<br>`src/ui/overlays.rs` | In-reader keyboard help cheat-sheet rendered via `window.open_dialog`. | Shortcut badge gap (`Kbd::label`) resolved in `0.12.0` (`overlays.rs` and `settings_view.rs` migrated from `Tag` to `Kbd::label`). | None for shortcut badges; `Dialog` focus return on reader close remains verified via `Overlay` key-routing mirror. | Native `Dialog` + `Kbd::label`. | Completed `Kbd::label` migration in `0.12.0`. | **Migrated** (`Kbd::label` adopted) |
+| **5** | **Settings View Shell**<br>`src/ui/settings_view.rs` | macOS HIG preferences view using native `Sidebar`, `TabBar`, `GroupBox`, `Separator`, `Switch`, `ToggleGroup`, `Slider`, `Select`, `DescriptionList`, `Table`, `Kbd::label`, and `DropdownMenu`. | 1. Official `gpui_kit::component::setting::Settings` always renders a side-by-side `h_resizable` sidebar and cannot collapse to a compact `TabBar` below `720px`.<br>2. Its `SettingField` API expects `&App` closures rather than Yomu's pure-props `SettingsViewProps`, and its sidebar search input captures `Escape` / focus. | Compact/narrow-window `TabBar` collapse support and props-driven `Settings` shell. | Native `Settings` (`gpui_kit::component::setting`). | Re-evaluate outer shell if GPUI Kit `Settings` adds narrow-window `TabBar` collapse; inner controls (`Select`, `Slider`, `ToggleGroup`, `DescriptionList`, `Kbd::label`) are already migrated. | **Partial / Active** (All inner controls native; outer shell kept for responsive compact `TabBar`) |
 | **6** | **Responsive Card Grid Geometry**<br>`src/ui/components.rs`<br>`src/ui/library_view.rs` | `compute_responsive_grid_scaled` calculating card width, height, columns, and gaps based on container width and pinch scale. | GPUI Kit layout primitives are flexbox (`h_flex`, `v_flex`) or fixed `grid_layout`. It lacks auto-filling responsive grid containers with fixed aspect ratio items. | Responsive auto-fill grid container (equivalent to CSS `grid-template-columns: repeat(auto-fill, minmax(...))`). | Official `Grid` / `AutoGrid` layout component. | When GPUI Kit provides an auto-wrapping responsive grid container with aspect-ratio constraints. | **Active** |
 | **7** | **Two-Pane Desktop Shell Router**<br>`src/app/views/shell.rs` | Application shell managing the 240px persistent collapsible sidebar, 52px top toolbar, content switcher, and edge-to-edge Reader mode. | Application-level top-level view orchestrator tailored to Yomu's view states (Library, Continue Reading, Details, Settings, Reader). | None (Shell orchestration is application responsibility). | Composed of native `Sidebar`, `SidebarMenu`, `TitleBar`, and `Toolbar`. | Retain shell orchestration. | **Permanent Custom** (Application Shell) |
 | **8** | **Modal Dialog Routing Scrim**<br>`src/ui/overlays.rs` | `Overlay::Confirm` and `Overlay::Series` dialogs rendered as centered scrim overlays in `Yomu::render`. | Allows unified overlay routing with synchronous rendering from application state without secondary window handle mutations. | Synchronous dialog layer integration matching Yomu single-window architecture. | Native `WindowExt::open_dialog` / `open_alert_dialog`. | Evaluate migrating confirmation dialogs directly to `window.open_alert_dialog` when dialog dispatch cleanly integrates with headless UI tests. | **Active** |
 
 ---
 
-## 6. Post-0.11.0 Upgrade & Maintenance Protocol
+## 6. Post-0.12.0 Upgrade & Maintenance Protocol
 
-This document is a **living specification**. Whenever GPUI Kit dependencies are upgraded beyond 0.11.0 (e.g. 0.12.0, 0.13.0, 1.0.0), engineers and agents must execute the following maintenance protocol:
+This document is a **living specification**. Whenever GPUI Kit dependencies are upgraded beyond 0.12.0 (e.g. 0.13.0, 1.0.0), engineers and agents must execute the following maintenance protocol:
 
 ### Step 1: Inspect Upstream Changes
 Run a diff of upstream exports between the current and new version:
@@ -692,3 +697,4 @@ Append an entry to the Version Changelog table below.
 | Date | GPUI Kit Version | Action | Key Additions / Migrations |
 | :--- | :--- | :--- | :--- |
 | **2026-11-29** | `0.11.0` (`gpui-fast 0.1.19`) | Initial Document Creation | Comprehensive catalog of all 0.11.0 components; Rule 3 enforcement policy; complete registry of 8 custom Yomu UI elements and retirement roadmaps. |
+| **2026-12-02** | `0.12.0` (`gpui-fast 0.1.20`) | Upgrade & Native Migration | Upgraded to `gpui-kit 0.12.0` (`gpui-fast 0.1.20`, `gpui-pre 0.3.15`); added `Kbd::label` and `LiveRegion` to catalog; migrated Help/Settings shortcut badges to `Kbd::label`, destructive menu items to `PopupMenuItem::danger()`, reader/library search announcements to `LiveRegion`, toolbar toggles and Settings enums to segmented `ToggleGroup`, About metadata to `DescriptionList`, spread ratio to `Slider`, and color scheme picker to searchable `Select`. |

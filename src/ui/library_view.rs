@@ -2,7 +2,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -109,7 +109,7 @@ pub fn compute_group_selection_state<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedBookMeta {
     pub id_arc: Arc<str>,
-    pub cover_path: PathBuf,
+    pub cover_path: Arc<Path>,
     pub title: SharedString,
     pub grid_subtitle: SharedString,
     pub list_subtitle: SharedString,
@@ -179,7 +179,7 @@ impl CachedBookMeta {
             .map(|s| SharedString::from(s.to_string()));
         Self {
             id_arc: Arc::from(book.id.as_str()),
-            cover_path,
+            cover_path: Arc::from(cover_path.as_path()),
             title: book.title.clone().into(),
             grid_subtitle,
             list_subtitle,
@@ -196,7 +196,7 @@ pub struct CachedFolderMeta {
     pub key_arc: Arc<str>,
     pub name_arc: Arc<str>,
     pub name_shared: SharedString,
-    pub cover_path: PathBuf,
+    pub cover_path: Arc<Path>,
     pub count_badge: SharedString,
     pub card_subtitle: SharedString,
     pub list_subtitle: SharedString,
@@ -211,7 +211,7 @@ impl CachedFolderMeta {
             key_arc: Arc::from(key),
             name_arc: Arc::from(name),
             name_shared: name.to_string().into(),
-            cover_path,
+            cover_path: Arc::from(cover_path.as_path()),
             count_badge: count.to_string().into(),
             card_subtitle,
             list_subtitle,
@@ -330,8 +330,8 @@ impl LibraryRowCache {
 /// Precomputed metadata for a single entry in the sidebar Collections list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarCollectionEntry {
-    pub key: String,
-    pub name: String,
+    pub key: Arc<str>,
+    pub name: Arc<str>,
     pub name_shared: SharedString,
     pub count: usize,
     pub count_badge: SharedString,
@@ -352,9 +352,9 @@ pub fn build_sidebar_collections(
             let latest_added = g.books.iter().map(|b| b.added_at).max().unwrap_or(0);
             let latest_read = g.books.iter().filter_map(|b| b.last_read).max();
             SidebarCollectionEntry {
-                key: g.key,
+                key: Arc::from(g.key.as_str()),
                 name_shared: g.name.clone().into(),
-                name: g.name,
+                name: Arc::from(g.name.as_str()),
                 count,
                 count_badge: count.to_string().into(),
                 latest_added,
@@ -387,7 +387,7 @@ pub fn build_sidebar_collections(
 /// Properties needed to render an individual book grid card.
 pub struct BookCardProps<'a> {
     pub book: &'a Book,
-    pub cover_path: PathBuf,
+    pub cover_path: Arc<Path>,
     pub card_w: f32,
     pub cover_h: f32,
     pub radius: Pixels,
@@ -560,7 +560,7 @@ pub fn render_book_card(
 /// Renders a single book list row using native `ListItem` styling and selection states.
 pub fn render_book_list_row(
     book: &Book,
-    cover_path: PathBuf,
+    cover_path: Arc<Path>,
     thumb_size: ThumbnailSize,
     radius: Pixels,
     _border_px: f32,
@@ -581,7 +581,9 @@ pub fn render_book_list_row(
         .map(|m| m.list_subtitle.clone())
         .unwrap_or_else(|| format_book_list_subtitle(book).into());
     let thumb_radius = px(f32::from(radius).min(4.));
-    let book_id = book.id.clone();
+    let book_id = meta
+        .map(|m| Arc::clone(&m.id_arc))
+        .unwrap_or_else(|| Arc::from(book.id.as_str()));
     let pct_label: Option<SharedString> = meta
         .and_then(|m| m.progress_pct.clone())
         .or_else(|| format_book_progress_pct(book).map(SharedString::from));
@@ -611,13 +613,13 @@ pub fn render_book_list_row(
                         .items_center()
                         .gap_2()
                         .child(
-                            Progress::new((ElementId::from("list-prog"), book_id.as_str()))
+                            Progress::new((ElementId::from("list-prog"), book_id.as_ref()))
                                 .value(progress * 100.0)
                                 .w(px(90.)),
                         )
                         .child(
                             Label::new(pct)
-                                .id((ElementId::from("list-pct"), book_id.as_str()))
+                                .id((ElementId::from("list-pct"), book_id.as_ref()))
                                 .w(px(34.))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
@@ -716,7 +718,7 @@ pub fn render_folder_card(
     group_key: &str,
     group_name: &str,
     count: usize,
-    cover_path: PathBuf,
+    cover_path: Arc<Path>,
     card_w: f32,
     cover_h: f32,
     radius: Pixels,
@@ -818,10 +820,9 @@ pub fn render_folder_card(
                         .items_center()
                         .gap_1p5()
                         .child(if let Some(m) = meta {
-                            stat_badge_label(m.count_badge.clone(), false, colors, radius)
-                                .into_any_element()
+                            stat_badge_label(m.count_badge.clone(), false).into_any_element()
                         } else {
-                            stat_badge(count, false, colors, radius).into_any_element()
+                            stat_badge(count, false).into_any_element()
                         })
                         .children(match selection_state {
                             GroupSelectionState::FullySelected => Some(selection_checkbox(
@@ -869,7 +870,7 @@ pub fn render_folder_list_row(
     group_key: &str,
     group_name: &str,
     count: usize,
-    cover_path: PathBuf,
+    cover_path: Arc<Path>,
     thumb_size: ThumbnailSize,
     radius: Pixels,
     _border_px: f32,
@@ -910,9 +911,9 @@ pub fn render_folder_list_row(
                 .gap_2p5()
                 .flex_none()
                 .child(if let Some(badge) = &count_badge {
-                    stat_badge_label(badge.clone(), false, colors, radius).into_any_element()
+                    stat_badge_label(badge.clone(), false).into_any_element()
                 } else {
-                    stat_badge(count, false, colors, radius).into_any_element()
+                    stat_badge(count, false).into_any_element()
                 })
                 .child(
                     Icon::new(IconName::ChevronRight)
@@ -1047,31 +1048,31 @@ mod tests {
 
         let asc: Vec<_> = build_sidebar_collections(&books, CollectionSort::NameAsc)
             .into_iter()
-            .map(|c| c.name)
+            .map(|c| c.name.to_string())
             .collect();
         assert_eq!(asc, vec!["Alpha", "Beta", "Zeta"]);
 
         let desc: Vec<_> = build_sidebar_collections(&books, CollectionSort::NameDesc)
             .into_iter()
-            .map(|c| c.name)
+            .map(|c| c.name.to_string())
             .collect();
         assert_eq!(desc, vec!["Zeta", "Beta", "Alpha"]);
 
         let added: Vec<_> = build_sidebar_collections(&books, CollectionSort::RecentlyAdded)
             .into_iter()
-            .map(|c| c.name)
+            .map(|c| c.name.to_string())
             .collect();
         assert_eq!(added, vec!["Beta", "Zeta", "Alpha"]);
 
         let read: Vec<_> = build_sidebar_collections(&books, CollectionSort::RecentlyRead)
             .into_iter()
-            .map(|c| c.name)
+            .map(|c| c.name.to_string())
             .collect();
         assert_eq!(read, vec!["Zeta", "Alpha", "Beta"]);
 
         let count: Vec<_> = build_sidebar_collections(&books, CollectionSort::BookCount)
             .into_iter()
-            .map(|c| (c.name, c.count))
+            .map(|c| (c.name.to_string(), c.count))
             .collect();
         assert_eq!(
             count,
@@ -1087,7 +1088,7 @@ mod tests {
     fn test_book_and_folder_cards_and_rows_construct_without_skeleton() {
         let book = make_book("b1", "Test Manga", Some("Test Series"), 100, Some(200));
         let colors = UiColors::from_tokens(gpui_kit::component::ColorTokens::dark());
-        let cover = PathBuf::from("/tmp/cover.png");
+        let cover: Arc<Path> = Arc::from(Path::new("/tmp/cover.png"));
 
         let _card = render_book_card(
             BookCardProps {

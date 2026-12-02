@@ -1,8 +1,8 @@
-# Yomu patches to `gpui-component` 0.11.0
+# Yomu patches to `gpui-component` 0.12.0
 
-The source in this directory is based on the official crates.io `gpui-component` 0.11.0
+The source in this directory is based on the official crates.io `gpui-component` 0.12.0
 archive. Only `src/scroll/scrollable.rs` differs from upstream; the `PopupMenu` debug
-selector (`"custom-menu-content"`) is already included in upstream 0.11.0.
+selector (`"custom-menu-content"`) is already included in upstream 0.11.0+.
 
 ## Required local additions
 

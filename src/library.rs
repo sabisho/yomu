@@ -864,15 +864,6 @@ impl CornerRounding {
             CornerRounding::Rounded => 16.0,
         }
     }
-
-    /// Radius for large card containers and modal dialogs.
-    pub fn radius_xl_pixels(&self) -> f32 {
-        match self {
-            CornerRounding::None => 0.0,
-            CornerRounding::Standard => 14.0,
-            CornerRounding::Rounded => 24.0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1101,8 +1092,6 @@ pub struct Settings {
     pub remember_zoom: bool,
     /// Stored zoom magnification multiplier on top of the fit mode.
     pub zoom: f32,
-    /// Slide between pages and glide when scrolling (animations are permanently enabled).
-    pub animate: bool,
     /// Stack pages vertically and scroll through the whole book instead of turning pages.
     pub continuous: bool,
     /// Force a connected, gapless vertical strip of pages, regardless of the normal reading mode.
@@ -1165,7 +1154,6 @@ impl Default for Settings {
             fit: FitMode::Page,
             remember_zoom: true,
             zoom: 1.0,
-            animate: true,
             continuous: false,
             webcomics: false,
             group_series: false,
@@ -1227,7 +1215,6 @@ impl Settings {
                 }
             }
         }
-        settings.animate = true;
         if let Some(continuous) = object.get("continuous").and_then(|v| v.as_bool()) {
             settings.continuous = continuous;
         }
@@ -1344,8 +1331,6 @@ pub struct Library {
     books: Vec<Book>,
     #[serde(default, deserialize_with = "lenient_settings")]
     settings: Settings,
-    #[serde(default)]
-    pub favorites: HashSet<String>,
     #[serde(skip)]
     mutation_seq: u64,
     #[serde(skip)]
@@ -1360,7 +1345,6 @@ impl Default for Library {
             version: LIBRARY_VERSION,
             books: Vec::new(),
             settings: Settings::default(),
-            favorites: HashSet::new(),
             mutation_seq: 0,
             verified_on_disk: crate::progress::VerifiedDiskFlag::default(),
             index_by_id: HashMap::new(),
@@ -1898,7 +1882,6 @@ impl Library {
                 self.index_by_id.insert(book.id.clone(), i);
             }
         }
-        self.favorites.remove(id);
         dirs.remove_book_covers(id);
     }
 
@@ -1912,7 +1895,6 @@ impl Library {
         }
         if ids.len() == 1 {
             let id = ids[0].as_str();
-            self.favorites.remove(id);
             if let Some(idx) = self.index_by_id.remove(id) {
                 self.bump_mutation_seq();
                 self.books.remove(idx);
@@ -1927,9 +1909,6 @@ impl Library {
         let before = self.books.len();
         self.books.retain(|b| !id_set.contains(b.id.as_str()));
         let removed = before - self.books.len();
-        for id in &id_set {
-            self.favorites.remove(*id);
-        }
         if removed > 0 {
             self.rebuild_index();
             self.bump_mutation_seq();
@@ -1937,28 +1916,12 @@ impl Library {
         removed
     }
 
-    pub fn is_favorite(&self, id: &str) -> bool {
-        self.favorites.contains(id)
-    }
-
-    pub fn toggle_favorite(&mut self, id: &str) -> bool {
-        self.bump_mutation_seq();
-        if self.favorites.contains(id) {
-            self.favorites.remove(id);
-            false
-        } else {
-            self.favorites.insert(id.to_string());
-            true
-        }
-    }
-
-    /// Clear all in-memory library data: books, reading history, marks, favorites,
+    /// Clear all in-memory library data: books, reading history, marks,
     /// and reset settings to default.
     pub fn clear_all_data(&mut self) {
         self.bump_mutation_seq();
         self.books.clear();
         self.index_by_id.clear();
-        self.favorites.clear();
         self.settings = Settings::default();
     }
 }
@@ -2150,11 +2113,6 @@ pub struct CoverJob {
     pub kind: SourceKind,
 }
 
-/// Rebuild/ensure cover thumbnails exist for the requested size without cloning a full [`Library`].
-pub fn ensure_covers_for_jobs(jobs: &[CoverJob], dirs: &DataDirs, size: ThumbnailSize) -> usize {
-    ensure_covers_for_jobs_cancellable(jobs, dirs, size, None)
-}
-
 /// Rebuild/ensure cover thumbnails exist for the requested size, checking an optional cancellation flag.
 pub fn ensure_covers_for_jobs_cancellable(
     jobs: &[CoverJob],
@@ -2174,55 +2132,94 @@ pub fn ensure_covers_for_jobs_cancellable_coordinated(
     cancel: Option<&AtomicBool>,
     cover_sync: Option<(&CoverCoordinator, u64)>,
 ) -> usize {
+    if jobs.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return 0;
+    }
+
     let target_dir = dirs.cover_dir(size);
     let _ = fs::create_dir_all(target_dir);
     let (max_w, max_h) = size.pixel_dimensions();
-    let mut built = 0;
 
-    for job in jobs {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        if !is_safe_book_id(&job.id) {
-            continue;
+    let process_job = |job: &CoverJob| -> bool {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || !is_safe_book_id(&job.id) {
+            return false;
         }
         let cover_path = target_dir.join(format!("{}.jpg", job.id));
         if cover_path.exists() {
-            continue;
+            return false;
         }
-        if let Ok(pages) = archive::list_pages(&job.path, job.kind) {
-            for name in pages.iter().take(3) {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    break;
-                }
-                if let Ok(bytes) = archive::read_page(&job.path, job.kind, name)
-                    && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
-                {
-                    let wrote = match cover_sync {
-                        Some((coord, seq)) => coord
-                            .run_book_op(&job.id, seq, || {
-                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                                    || cover_path.exists()
-                                {
-                                    return false;
-                                }
-                                let _ = fs::create_dir_all(target_dir);
-                                Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg)
-                                    .is_ok()
-                            })
-                            .unwrap_or(false),
-                        None => Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg)
-                            .is_ok(),
-                    };
-                    if wrote {
-                        built += 1;
+        let Ok(pages) = archive::list_pages(&job.path, job.kind) else {
+            return false;
+        };
+        for name in pages.iter().take(3) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            if let Ok(bytes) = archive::read_page(&job.path, job.kind, name)
+                && let Ok(jpeg) = imaging::make_cover_jpeg(&bytes, max_w, max_h)
+            {
+                let wrote = match cover_sync {
+                    Some((coord, seq)) => coord
+                        .run_book_op(&job.id, seq, || {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                                || cover_path.exists()
+                            {
+                                return false;
+                            }
+                            let _ = fs::create_dir_all(target_dir);
+                            Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg)
+                                .is_ok()
+                        })
+                        .unwrap_or(false),
+                    None => {
+                        Library::write_cache_bytes_atomically(&cover_path, "cover", &jpeg).is_ok()
                     }
-                    break;
-                }
+                };
+                return wrote;
             }
         }
+        false
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 6)
+        .min(jobs.len());
+
+    if workers <= 1 {
+        let mut built = 0;
+        for job in jobs {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            if process_job(job) {
+                built += 1;
+            }
+        }
+        return built;
     }
-    built
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let built = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(idx) else {
+                        break;
+                    };
+                    if process_job(job) {
+                        built.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    built.load(Ordering::Relaxed)
 }
 
 impl Library {
@@ -2990,7 +2987,6 @@ mod tests {
         assert_eq!(loaded.books().len(), 1);
         assert_eq!(loaded.get("abc").unwrap().current_page, 9);
         assert_eq!(loaded.get("abc").unwrap().marks.get("a"), Some(&3));
-        assert!(loaded.settings().animate);
         assert_eq!(loaded.settings().fit, FitMode::Width);
     }
 
@@ -3002,10 +2998,6 @@ mod tests {
             r#"{"books":[],"settings":{"disable_animations":true,"animate":false,"fit":"Height"}}"#;
         fs::write(dirs.library_file(), json).unwrap();
         let loaded = Library::load(&dirs).unwrap();
-        assert!(
-            loaded.settings().animate,
-            "animations must remain permanently enabled"
-        );
         assert_eq!(loaded.settings().fit, FitMode::Height);
     }
 
@@ -3017,7 +3009,6 @@ mod tests {
         fs::write(dirs.library_file(), json).unwrap();
         let loaded = Library::load(&dirs).unwrap();
         assert_eq!(loaded.books().len(), 1);
-        assert!(loaded.settings().animate);
         assert!(loaded.settings().show_status_bar);
         assert_eq!(loaded.settings().fit, FitMode::Page);
         assert!(loaded.get("x").unwrap().marks.is_empty());
@@ -3117,10 +3108,6 @@ mod tests {
             r#"{"version":2,"books":[],"settings":{"animate":"yes","fit":"Width","opacity":7.5}}"#;
         fs::write(dirs.library_file(), json).unwrap();
         let loaded = Library::load(&dirs).unwrap();
-        assert!(
-            loaded.settings().animate,
-            "a mistyped value falls back to the default"
-        );
         assert_eq!(loaded.settings().fit, FitMode::Width);
         assert_eq!(loaded.settings().opacity, OPACITY_MAX);
 
@@ -4214,19 +4201,13 @@ mod tests {
         let book = build_book(&archive_path, SourceKind::Archive, None, &dirs, None).unwrap();
         let id = book.id.clone();
         assert!(lib.add(book));
-        assert!(lib.toggle_favorite(&id));
-        assert!(lib.is_favorite(&id));
 
         lib.remove(&id, &dirs);
-        assert!(!lib.is_favorite(&id));
+        assert!(lib.get(&id).is_none());
 
         let reimported = build_book(&archive_path, SourceKind::Archive, None, &dirs, None).unwrap();
         assert_eq!(reimported.id, id);
         assert!(lib.add(reimported));
-        assert!(
-            !lib.is_favorite(&id),
-            "re-importing a removed book must not restore stale favorite status"
-        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -4482,7 +4463,7 @@ mod tests {
             assert!(!has_tmp, "leftover temp file in {size:?} cover dir");
         }
 
-        // Remove Large cover and regenerate via ensure_covers_for_jobs
+        // Remove Large cover and regenerate via ensure_covers_for_jobs_cancellable_coordinated
         let large_dir = dirs.cover_dir(ThumbnailSize::Large);
         let large_cover = large_dir.join(format!("{}.jpg", book.id));
         fs::remove_file(&large_cover).unwrap();
@@ -4491,8 +4472,15 @@ mod tests {
             path: book.path.clone(),
             kind: book.kind,
         }];
+        let coord = CoverCoordinator::default();
         assert_eq!(
-            ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Large),
+            ensure_covers_for_jobs_cancellable_coordinated(
+                &jobs,
+                &dirs,
+                ThumbnailSize::Large,
+                None,
+                Some((&coord, coord.next_seq())),
+            ),
             1
         );
         assert!(large_cover.exists());
@@ -4509,7 +4497,13 @@ mod tests {
             fs::set_permissions(large_dir, fs::Permissions::from_mode(0o555)).unwrap();
             if fs::write(large_dir.join("probe"), b"x").is_err() {
                 assert_eq!(
-                    ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Large),
+                    ensure_covers_for_jobs_cancellable_coordinated(
+                        &jobs,
+                        &dirs,
+                        ThumbnailSize::Large,
+                        None,
+                        Some((&coord, coord.next_seq())),
+                    ),
                     0
                 );
                 assert!(!large_cover.exists());
@@ -4626,7 +4620,14 @@ mod tests {
             path: archive,
             kind: SourceKind::Archive,
         }];
-        let built = ensure_covers_for_jobs(&jobs, &dirs, ThumbnailSize::Medium);
+        let coord = CoverCoordinator::default();
+        let built = ensure_covers_for_jobs_cancellable_coordinated(
+            &jobs,
+            &dirs,
+            ThumbnailSize::Medium,
+            None,
+            Some((&coord, coord.next_seq())),
+        );
         assert_eq!(built, 0, "unsafe book id must not generate covers");
         assert_eq!(fs::read(&outside_victim).unwrap(), b"keep-me");
 
@@ -4931,21 +4932,16 @@ mod tests {
             b.path = PathBuf::from(format!("/tmp/b{i}.cbz"));
             assert!(lib.add(b));
         }
-        lib.toggle_favorite("b1");
-        lib.toggle_favorite("b2");
-        lib.toggle_favorite("b4");
-
         // Empty batch is a no-op and does not bump mutation_seq.
         let seq_before_empty = lib.mutation_seq();
         assert_eq!(lib.remove_batch(&[]), 0);
         assert_eq!(lib.mutation_seq(), seq_before_empty);
 
-        // Single-ID fast path removes book, cleans favorite, updates indices, bumps seq once.
+        // Single-ID fast path removes book, updates indices, bumps seq once.
         let seq_before_single = lib.mutation_seq();
         assert_eq!(lib.remove_batch(&["b1".to_string()]), 1);
         assert_eq!(lib.mutation_seq(), seq_before_single + 1);
         assert!(lib.get("b1").is_none());
-        assert!(!lib.is_favorite("b1"));
         assert_eq!(lib.books().len(), 4);
         for b in lib.books() {
             assert_eq!(lib.get(&b.id).map(|found| &found.id), Some(&b.id));
@@ -4956,7 +4952,7 @@ mod tests {
         assert_eq!(lib.remove_batch(&["missing".to_string()]), 0);
         assert_eq!(lib.mutation_seq(), seq_before_missing);
 
-        // Multi-book removal handles duplicates, unknown IDs, favorites, and index rebuild.
+        // Multi-book removal handles duplicates, unknown IDs, and index rebuild.
         let seq_before_multi = lib.mutation_seq();
         let removed = lib.remove_batch(&[
             "b0".to_string(),
@@ -4968,8 +4964,6 @@ mod tests {
         assert_eq!(lib.mutation_seq(), seq_before_multi + 1);
         assert!(lib.get("b0").is_none());
         assert!(lib.get("b2").is_none());
-        assert!(!lib.is_favorite("b2"));
-        assert!(lib.is_favorite("b4"));
         assert_eq!(lib.books().len(), 2);
         for (idx, b) in lib.books().iter().enumerate() {
             assert_eq!(lib.index_by_id.get(&b.id).copied(), Some(idx));
@@ -4984,9 +4978,6 @@ mod tests {
             b.title = format!("Bulk {i}");
             b.path = PathBuf::from(format!("/tmp/bulk-{i:04}.cbz"));
             assert!(large.add(b));
-            if i % 2 == 0 {
-                large.toggle_favorite(&format!("bulk-{i:04}"));
-            }
         }
         let to_remove: Vec<String> = (0..1000).map(|i| format!("bulk-{:04}", i * 2)).collect();
         let seq_before_large = large.mutation_seq();
@@ -4997,7 +4988,6 @@ mod tests {
             let id = format!("bulk-{i:04}");
             if i % 2 == 0 {
                 assert!(large.get(&id).is_none());
-                assert!(!large.is_favorite(&id));
             } else {
                 assert_eq!(large.get(&id).map(|b| b.id.as_str()), Some(id.as_str()));
             }

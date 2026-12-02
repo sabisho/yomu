@@ -130,9 +130,6 @@ pub struct Reader {
     pub outgoing: Option<Outgoing>,
     /// The viewport the slide started in; resizing the window cancels it.
     pub transition_viewport: Viewport,
-    /// Whether page turns and scrolling animate (the setting, unless the desktop asks for
-    /// reduced motion).
-    pub animate: bool,
     pub continuous: bool,
     pub webcomics: bool,
     /// Textures no longer shown, to be freed by the window on its next frame.
@@ -156,6 +153,7 @@ pub struct Reader {
     pub back_page: Option<usize>,
     pub show_info: bool,
     pub last_sync_key: Option<ReaderSyncKey>,
+    pub dispatch_deferred: bool,
 }
 
 /// Snapshot key for skipping redundant `sync_reader` eviction/prefetch planning on idle frames.
@@ -220,7 +218,6 @@ impl Reader {
             transition: None,
             outgoing: None,
             transition_viewport: Viewport::EMPTY,
-            animate: settings.animate,
             continuous: settings.continuous || settings.webcomics,
             webcomics: settings.webcomics,
             released: Vec::new(),
@@ -240,6 +237,7 @@ impl Reader {
             back_page: None,
             show_info: false,
             last_sync_key: None,
+            dispatch_deferred: false,
         };
         reader.rebuild_spread_plan();
         reader
@@ -531,18 +529,6 @@ impl Reader {
             return 0.0;
         }
         self.ensure_continuous_cache(vp).total_height
-    }
-
-    #[allow(dead_code)]
-    pub fn continuous_page_at(&self, y: f32, vp: &Viewport) -> usize {
-        if self.total == 0 {
-            return 0;
-        }
-        let cache = self.ensure_continuous_cache(vp);
-        cache
-            .bottoms
-            .partition_point(|&b| b <= y)
-            .min(self.total.saturating_sub(1))
     }
 
     pub fn continuous_visible_range(&self, low: f32, high: f32, vp: &Viewport) -> (usize, usize) {
@@ -878,13 +864,6 @@ impl Reader {
         if self.transition.is_some() && (resized || active_failed) {
             self.cancel_transition();
         }
-        if !self.animate {
-            self.cancel_transition();
-            self.swipe.reset();
-            self.kinetic.cancel_inertia();
-            self.off = self.scroll_target;
-            return false;
-        }
 
         let mut animating = false;
         if self.swipe.step_settle(dt) {
@@ -924,9 +903,7 @@ impl Reader {
         // On macOS, native momentum events are dispatched directly by the OS window server.
         // Software stillness timeout is reserved for Linux and Windows (triggered by a coalesced timer).
         if !cfg!(target_os = "macos") && self.kinetic.is_awaiting_release() {
-            let _ = self
-                .kinetic
-                .check_stillness_timeout(Instant::now(), self.animate);
+            let _ = self.kinetic.check_stillness_timeout(Instant::now(), true);
         }
 
         let mut moving = false;
@@ -1024,10 +1001,6 @@ mod tests {
         let expected_total: f32 = tops.last().copied().unwrap() + heights.last().copied().unwrap();
         assert_eq!(reader.continuous_total_height(&vp), expected_total);
 
-        for (ix, &top) in tops.iter().enumerate() {
-            assert_eq!(reader.continuous_page_at(top + 1.0, &vp), ix);
-        }
-
         let (first, last) = reader.continuous_visible_range(tops[2], tops[5] + 1.0, &vp);
         assert_eq!(first, 2);
         assert_eq!(last, 5);
@@ -1094,16 +1067,6 @@ mod tests {
             (tops, heights, total)
         };
 
-        let naive_page_at = |r: &Reader, y: f32, vp: &Viewport| -> usize {
-            let (tops, heights, _) = naive_layout(r, vp);
-            for (ix, (&top, &height)) in tops.iter().zip(&heights).enumerate() {
-                if y < top + height {
-                    return ix;
-                }
-            }
-            r.total.saturating_sub(1)
-        };
-
         for zoom in [0.5, 1.0, 1.5, 2.5] {
             reader.zoom = zoom;
             for webcomics in [false, true] {
@@ -1121,16 +1084,6 @@ mod tests {
                 for i in 0..reader.total {
                     assert!((cache.tops[i] - ref_tops[i]).abs() < 0.01);
                     assert!((cache.heights[i] - ref_heights[i]).abs() < 0.01);
-                }
-
-                for step in 0..=100 {
-                    let y = ref_total * (step as f32 / 100.0);
-                    let ref_page = naive_page_at(&reader, y, &vp);
-                    let cached_page = reader.continuous_page_at(y, &vp);
-                    assert_eq!(
-                        cached_page, ref_page,
-                        "page at y={y} (zoom={zoom}, webcomics={webcomics}) mismatch: cached={cached_page}, naive={ref_page}"
-                    );
                 }
             }
         }

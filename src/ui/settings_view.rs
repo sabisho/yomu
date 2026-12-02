@@ -3,14 +3,20 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::button::{
+    Button, ButtonRounded, ButtonVariants, Toggle, ToggleGroup, ToggleVariants,
+};
+use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::select::{SearchableVec, Select, SelectState};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
@@ -18,8 +24,8 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, Side, Sizable, Size, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, Pixels,
-    ScrollHandle, SharedString, Styled, Window, div, img, px,
+    Anchor, AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, InteractiveElement,
+    Pixels, ScrollHandle, SharedString, Styled, Window, div, img, px,
 };
 
 use super::components::{CONTROL_HEIGHT_TOOLBAR, button_radius, with_alpha};
@@ -32,9 +38,10 @@ use crate::library::{
 
 pub struct SettingsViewProps<'a> {
     pub scroll_handle: &'a ScrollHandle,
+    pub spread_ratio_slider: &'a Entity<SliderState>,
+    pub scheme_select: &'a Entity<SelectState<SearchableVec<SharedString>>>,
     pub current_tab: SettingsTab,
     pub settings: &'a Settings,
-    pub available_schemes: Vec<String>,
     pub cache_size_str: String,
     pub vim_mode: bool,
     pub colors: UiColors,
@@ -49,7 +56,6 @@ pub fn render_settings_view(
     on_set_page_layout: impl Fn(PageLayout, &mut Window, &mut App) + 'static,
     on_set_reading_direction: impl Fn(ReadingDirection, &mut Window, &mut App) + 'static,
     on_toggle_first_page_is_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_set_spread_ratio_threshold: impl Fn(f32, &mut Window, &mut App) + 'static,
     on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_webcomics: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_group_series: impl Fn(bool, &mut Window, &mut App) + 'static,
@@ -57,7 +63,6 @@ pub fn render_settings_view(
     on_toggle_vim_mode: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_status_bar: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_set_theme_mode: impl Fn(ThemeModePreference, &mut Window, &mut App) + 'static,
-    on_set_color_scheme: impl Fn(String, &mut Window, &mut App) + 'static,
     on_set_thumbnail_size: impl Fn(ThumbnailSize, &mut Window, &mut App) + 'static,
     on_set_corner_rounding: impl Fn(CornerRounding, &mut Window, &mut App) + 'static,
     on_set_border_size: impl Fn(BorderSize, &mut Window, &mut App) + 'static,
@@ -69,7 +74,6 @@ pub fn render_settings_view(
     let on_set_page_layout = std::rc::Rc::new(on_set_page_layout);
     let on_set_reading_direction = std::rc::Rc::new(on_set_reading_direction);
     let on_set_theme_mode = std::rc::Rc::new(on_set_theme_mode);
-    let on_set_color_scheme = std::rc::Rc::new(on_set_color_scheme);
     let on_set_thumbnail_size = std::rc::Rc::new(on_set_thumbnail_size);
     let on_set_corner_rounding = std::rc::Rc::new(on_set_corner_rounding);
     let on_set_border_size = std::rc::Rc::new(on_set_border_size);
@@ -211,22 +215,21 @@ pub fn render_settings_view(
                                 ),
                                 SettingsTab::Appearance => render_tab_appearance(
                                     props.settings,
-                                    &props.available_schemes,
+                                    props.scheme_select,
                                     colors,
                                     props.radius,
                                     on_set_theme_mode.clone(),
-                                    on_set_color_scheme,
                                     on_set_corner_rounding,
                                     on_set_border_size,
                                 ),
                                 SettingsTab::Reader => render_tab_reader(
                                     props.settings,
+                                    props.spread_ratio_slider,
                                     colors,
                                     props.radius,
                                     on_set_page_layout,
                                     on_set_reading_direction,
                                     on_toggle_first_page_is_cover,
-                                    on_set_spread_ratio_threshold,
                                     on_toggle_continuous,
                                     on_toggle_webcomics,
                                     on_toggle_remember_zoom,
@@ -447,11 +450,10 @@ fn render_tab_general(
 
 fn render_tab_appearance(
     settings: &Settings,
-    available_schemes: &[String],
+    scheme_select: &Entity<SelectState<SearchableVec<SharedString>>>,
     colors: UiColors,
     radius: Pixels,
     on_set_theme_mode: std::rc::Rc<dyn Fn(ThemeModePreference, &mut Window, &mut App)>,
-    on_set_color_scheme: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     on_set_corner_rounding: std::rc::Rc<dyn Fn(CornerRounding, &mut Window, &mut App)>,
     on_set_border_size: std::rc::Rc<dyn Fn(BorderSize, &mut Window, &mut App)>,
 ) -> Div {
@@ -482,11 +484,7 @@ fn render_tab_appearance(
         None
     };
 
-    let theme_mode_label = match settings.theme_mode {
-        ThemeModePreference::System => "System",
-        ThemeModePreference::Light => "Light",
-        ThemeModePreference::Dark => "Dark",
-    };
+    let current_theme_mode = settings.theme_mode;
 
     div()
         .flex()
@@ -501,29 +499,42 @@ fn render_tab_appearance(
                         "Match desktop system theme or lock Light / Dark.",
                         colors,
                     )
-                    .child(macos_dropdown_button(
-                        "theme-mode-dropdown",
-                        theme_mode_label,
-                        radius,
-                        vec![
-                            (
-                                "System".to_string(),
-                                ThemeModePreference::System,
-                                settings.theme_mode == ThemeModePreference::System,
-                            ),
-                            (
-                                "Light".to_string(),
-                                ThemeModePreference::Light,
-                                settings.theme_mode == ThemeModePreference::Light,
-                            ),
-                            (
-                                "Dark".to_string(),
-                                ThemeModePreference::Dark,
-                                settings.theme_mode == ThemeModePreference::Dark,
-                            ),
-                        ],
-                        on_set_theme_mode,
-                    )),
+                    .child(
+                        ToggleGroup::new("theme-mode-toggle")
+                            .segmented()
+                            .single()
+                            .outline()
+                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                            .child(
+                                Toggle::new("theme-mode-system")
+                                    .label("System")
+                                    .checked(current_theme_mode == ThemeModePreference::System),
+                            )
+                            .child(
+                                Toggle::new("theme-mode-light")
+                                    .label("Light")
+                                    .checked(current_theme_mode == ThemeModePreference::Light),
+                            )
+                            .child(
+                                Toggle::new("theme-mode-dark")
+                                    .label("Dark")
+                                    .checked(current_theme_mode == ThemeModePreference::Dark),
+                            )
+                            .on_click(move |checks, window, cx| {
+                                let next = if checks.first().copied().unwrap_or(false) {
+                                    ThemeModePreference::System
+                                } else if checks.get(1).copied().unwrap_or(false) {
+                                    ThemeModePreference::Light
+                                } else if checks.get(2).copied().unwrap_or(false) {
+                                    ThemeModePreference::Dark
+                                } else {
+                                    return;
+                                };
+                                if next != current_theme_mode {
+                                    on_set_theme_mode(next, window, cx);
+                                }
+                            }),
+                    ),
                 )
                 .child(settings_divider(colors))
                 .child(
@@ -532,16 +543,7 @@ fn render_tab_appearance(
                         "Switch between Catppuccin, Gruvbox, and custom desktop themes.",
                         colors,
                     )
-                    .child(macos_dropdown_button(
-                        "color-scheme-dropdown",
-                        settings.color_scheme.as_str(),
-                        radius,
-                        available_schemes
-                            .iter()
-                            .map(|s| (s.clone(), s.clone(), s == &settings.color_scheme))
-                            .collect(),
-                        on_set_color_scheme,
-                    )),
+                    .child(Select::new(scheme_select).small().w(px(180.))),
                 )
                 .children(standalone_note),
         )
@@ -592,18 +594,19 @@ fn render_tab_appearance(
 
 fn render_tab_reader(
     settings: &Settings,
+    spread_ratio_slider: &Entity<SliderState>,
     colors: UiColors,
     radius: Pixels,
     on_set_page_layout: std::rc::Rc<dyn Fn(PageLayout, &mut Window, &mut App)>,
     on_set_reading_direction: std::rc::Rc<dyn Fn(ReadingDirection, &mut Window, &mut App)>,
     on_toggle_first_page_is_cover: impl Fn(bool, &mut Window, &mut App) + 'static,
-    on_set_spread_ratio_threshold: impl Fn(f32, &mut Window, &mut App) + 'static,
     on_toggle_continuous: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_webcomics: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_remember_zoom: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_toggle_vim_mode: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let on_set_spread_ratio = std::rc::Rc::new(on_set_spread_ratio_threshold);
+    let current_layout = settings.page_layout;
+    let current_direction = settings.reading_direction;
     div()
         .flex()
         .flex_col()
@@ -616,16 +619,35 @@ fn render_tab_reader(
                     "Choose between single-page display and dual-page side-by-side spreads.",
                     colors,
                 )
-                .child(macos_dropdown_button(
-                    "layout-dropdown-settings",
-                    settings.page_layout.label(),
-                    radius,
-                    PageLayout::ALL
-                        .into_iter()
-                        .map(|l| (l.label().to_string(), l, l == settings.page_layout))
-                        .collect(),
-                    on_set_page_layout,
-                )),
+                .child(
+                    ToggleGroup::new("layout-toggle-settings")
+                        .segmented()
+                        .single()
+                        .outline()
+                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                        .child(
+                            Toggle::new("layout-single")
+                                .label("Single")
+                                .checked(current_layout == PageLayout::Single),
+                        )
+                        .child(
+                            Toggle::new("layout-double")
+                                .label("Double")
+                                .checked(current_layout == PageLayout::Double),
+                        )
+                        .on_click(move |checks, window, cx| {
+                            let next = if checks.first().copied().unwrap_or(false) {
+                                PageLayout::Single
+                            } else if checks.get(1).copied().unwrap_or(false) {
+                                PageLayout::Double
+                            } else {
+                                return;
+                            };
+                            if next != current_layout {
+                                on_set_page_layout(next, window, cx);
+                            }
+                        }),
+                ),
             )
             .child(settings_divider(colors))
             .child(
@@ -634,16 +656,35 @@ fn render_tab_reader(
                     "Right-to-left for standard manga; left-to-right for western comics.",
                     colors,
                 )
-                .child(macos_dropdown_button(
-                    "direction-dropdown-settings",
-                    settings.reading_direction.label(),
-                    radius,
-                    ReadingDirection::ALL
-                        .into_iter()
-                        .map(|d| (d.label().to_string(), d, d == settings.reading_direction))
-                        .collect(),
-                    on_set_reading_direction,
-                )),
+                .child(
+                    ToggleGroup::new("direction-toggle-settings")
+                        .segmented()
+                        .single()
+                        .outline()
+                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                        .child(
+                            Toggle::new("direction-rtl")
+                                .label("RTL")
+                                .checked(current_direction == ReadingDirection::RightToLeft),
+                        )
+                        .child(
+                            Toggle::new("direction-ltr")
+                                .label("LTR")
+                                .checked(current_direction == ReadingDirection::LeftToRight),
+                        )
+                        .on_click(move |checks, window, cx| {
+                            let next = if checks.first().copied().unwrap_or(false) {
+                                ReadingDirection::RightToLeft
+                            } else if checks.get(1).copied().unwrap_or(false) {
+                                ReadingDirection::LeftToRight
+                            } else {
+                                return;
+                            };
+                            if next != current_direction {
+                                on_set_reading_direction(next, window, cx);
+                            }
+                        }),
+                ),
             )
             .child(settings_divider(colors))
             .child(
@@ -669,33 +710,23 @@ fn render_tab_reader(
                     "Aspect ratio threshold (W/H) to automatically detect single-image spreads.",
                     colors,
                 )
-                .child({
-                    let ratio_label = if (settings.spread_ratio_threshold - 1.25f32).abs() < 1e-3 {
-                        "1.25 (Default)".to_string()
-                    } else {
-                        format!("{:.2}", settings.spread_ratio_threshold)
-                    };
-                    macos_dropdown_button(
-                        "spread-ratio-dropdown-settings",
-                        &ratio_label,
-                        radius,
-                        [1.15f32, 1.20f32, 1.25f32, 1.30f32, 1.40f32]
-                            .into_iter()
-                            .map(|r| {
-                                (
-                                    if (r - 1.25f32).abs() < 1e-3 {
-                                        format!("{r:.2} (Default)")
-                                    } else {
-                                        format!("{r:.2}")
-                                    },
-                                    r,
-                                    (r - settings.spread_ratio_threshold).abs() < 1e-3,
-                                )
-                            })
-                            .collect(),
-                        on_set_spread_ratio,
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Slider::new(spread_ratio_slider)
+                                .accessibility_label("Spread detection ratio")
+                                .w(px(140.)),
+                        )
+                        .child(
+                            Label::new(format!("{:.2}", settings.spread_ratio_threshold))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .w(px(34.)),
+                        ),
+                ),
             ),
     )
     .child(
@@ -777,7 +808,7 @@ fn shortcut_chips(shortcut: &str) -> Div {
         .children(
             shortcut
                 .split(" or ")
-                .map(|part| Tag::secondary().small().child(part.to_string())),
+                .map(|part| Kbd::label(part.to_string())),
         )
 }
 
@@ -907,29 +938,6 @@ fn render_tab_advanced(
         )
 }
 
-fn tech_col(label: &'static str, value: impl Into<SharedString>, colors: UiColors) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            Label::new(label)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.muted),
-        )
-        .child(
-            Label::new(value)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.foreground),
-        )
-}
-
 fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiColors) -> Div {
     div()
         .w_full()
@@ -952,81 +960,21 @@ fn about_action_row(label: &'static str, action: impl IntoElement, colors: UiCol
         .child(action)
 }
 
-fn about_spec_value(value: &'static str, colors: UiColors) -> Label {
-    Label::new(value)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.foreground)
-}
-
 fn render_tab_about(
     colors: UiColors,
     radius: Pixels,
     logo: std::sync::Arc<gpui_kit::RenderImage>,
     compact: bool,
 ) -> Div {
-    let mut info_card = settings_card(colors, radius);
-    if compact {
-        info_card = info_card
-            .child(about_action_row(
-                "Programming Language",
-                about_spec_value("Rust", colors),
-                colors,
-            ))
-            .child(settings_divider(colors))
-            .child(about_action_row(
-                "UI Framework",
-                about_spec_value("GPUI", colors),
-                colors,
-            ))
-            .child(settings_divider(colors))
-            .child(about_action_row(
-                "Component Toolkit",
-                about_spec_value("GPUI Kit", colors),
-                colors,
-            ))
-            .child(settings_divider(colors))
-            .child(about_action_row(
-                "Application Type",
-                about_spec_value("Native Desktop Application", colors),
-                colors,
-            ));
-    } else {
-        info_card = info_card
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(28.))
-                    .px_4()
-                    .py_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .child(tech_col("Programming Language", "Rust", colors))
-                    .child(Separator::vertical().color(colors.border))
-                    .child(tech_col("UI Framework", "GPUI", colors)),
-            )
-            .child(settings_divider(colors))
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(28.))
-                    .px_4()
-                    .py_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .child(tech_col("Component Toolkit", "GPUI Kit", colors))
-                    .child(Separator::vertical().color(colors.border))
-                    .child(tech_col(
-                        "Application Type",
-                        "Native Desktop Application",
-                        colors,
-                    )),
-            );
-    }
+    let info_card = settings_card(colors, radius).child(
+        DescriptionList::new()
+            .columns(if compact { 1 } else { 2 })
+            .bordered(false)
+            .item("Programming Language", "Rust", 1)
+            .item("UI Framework", "GPUI", 1)
+            .item("Component Toolkit", "GPUI Kit", 1)
+            .item("Application Type", "Native Desktop Application", 1),
+    );
 
     div()
         .flex()

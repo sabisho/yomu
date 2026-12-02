@@ -200,15 +200,11 @@ pub fn render_continue_reading_view(
                                                             .flex_wrap()
                                                             .gap_1p5()
                                                             .pt_1()
-                                                            .children(hero.genres.iter().map(
-                                                                |g| {
-                                                                    genre_tag(
-                                                                        g.as_str(),
-                                                                        colors,
-                                                                        props.radius,
-                                                                    )
-                                                                },
-                                                            )),
+                                                            .children(
+                                                                hero.genres
+                                                                    .iter()
+                                                                    .map(|g| genre_tag(g.as_str())),
+                                                            ),
                                                     ),
                                             )
                                             .child(

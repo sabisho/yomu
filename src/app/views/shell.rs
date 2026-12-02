@@ -1,9 +1,11 @@
 //! Two-pane application shell, sidebar/toolbar adapters, and main view layout.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::sidebar::{SidebarItem, SidebarMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
@@ -65,8 +67,6 @@ impl Yomu {
                     move |this, visible_range, window, cx| {
                         let cached = this.ensure_sidebar_collections_cache();
                         let yomu = cx.entity();
-                        let colors = this.colors;
-                        let radius = px(this.radius_px());
                         let open_group = this.open_group.as_deref();
                         let mut rows = Vec::with_capacity(visible_range.len());
 
@@ -74,13 +74,13 @@ impl Yomu {
                             let Some(entry) = cached.entries.get(ix) else {
                                 continue;
                             };
-                            let is_active = open_group == Some(entry.key.as_str());
-                            let key = entry.key.clone();
-                            let name = entry.name.clone();
+                            let is_active = open_group == Some(entry.key.as_ref());
+                            let key = Arc::clone(&entry.key);
+                            let name = Arc::clone(&entry.name);
                             let yomu_click = yomu.clone();
                             let yomu_menu = yomu.clone();
-                            let key_menu = entry.key.clone();
-                            let name_menu = entry.name.clone();
+                            let key_menu = Arc::clone(&entry.key);
+                            let name_menu = Arc::clone(&entry.name);
                             let count_badge = entry.count_badge.clone();
                             let row_id = ElementId::from((
                                 "sidebar-collection",
@@ -91,17 +91,16 @@ impl Yomu {
                                 .icon(Icon::new(IconName::Folder).size(px(16.)))
                                 .active(is_active)
                                 .suffix(move |_, _| {
-                                    ui::components::stat_badge_label(
-                                        count_badge.clone(),
-                                        is_active,
-                                        colors,
-                                        radius,
-                                    )
+                                    ui::components::stat_badge_label(count_badge.clone(), is_active)
                                 })
                                 .on_click(move |_, _, cx| {
                                     yomu_click.update(cx, |this, cx| {
                                         this.narrow_sidebar_open = false;
-                                        this.enter_group_named(key.clone(), name.clone(), cx);
+                                        this.enter_group_named(
+                                            key.to_string(),
+                                            name.to_string(),
+                                            cx,
+                                        );
                                     });
                                 })
                                 .context_menu(move |menu, _window, cx| {
@@ -427,6 +426,40 @@ impl Yomu {
                 self.selection.len()
             )))
         };
+        let status_left: AnyElement = match &self.active_view {
+            ui::sidebar::MainView::AllManga if self.open_group.is_some() => {
+                let yomu_exit = yomu.clone();
+                let group_label = view_title.clone().unwrap_or_default();
+                Breadcrumb::new()
+                    .text_xs()
+                    .child(BreadcrumbItem::new("All Manga").on_click(move |_, _, cx| {
+                        yomu_exit.update(cx, |this, cx| this.exit_group(cx));
+                    }))
+                    .child(BreadcrumbItem::new(group_label))
+                    .into_any_element()
+            }
+            ui::sidebar::MainView::Details(_) => {
+                let yomu_back = yomu.clone();
+                let section_label = match self.active_section {
+                    ui::sidebar::SidebarSection::ContinueReading => "Continue Reading",
+                    ui::sidebar::SidebarSection::AllManga => "All Manga",
+                };
+                let title = view_title.clone().unwrap_or_default();
+                Breadcrumb::new()
+                    .text_xs()
+                    .child(
+                        BreadcrumbItem::new(section_label).on_click(move |_, _, cx| {
+                            yomu_back.update(cx, |this, cx| this.navigate_back(cx));
+                        }),
+                    )
+                    .child(BreadcrumbItem::new(title))
+                    .into_any_element()
+            }
+            _ => div()
+                .child(view_title.unwrap_or_default())
+                .into_any_element(),
+        };
+
         let status_bar = self.library.settings().show_status_bar.then(|| {
             div()
                 .debug_selector(|| "main-status-bar".into())
@@ -440,7 +473,7 @@ impl Yomu {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(colors.foreground)
-                                .child(view_title.unwrap_or_default()),
+                                .child(status_left),
                         )
                         .when_some(status_detail, |bar, detail| {
                             bar.right(

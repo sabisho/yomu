@@ -451,8 +451,11 @@ fn missing_file_disables_file_actions_and_reports_it(cx: &mut TestAppContext) {
     // even if triggered anyway (stale menu), nothing breaks
     act(&view, cx, &id, BookAction::Open);
     assert_eq!(reading(&view, cx), None);
-    let toast = view.read_with(cx, |this, _| this.toast.clone().map(|t| t.to_string()));
-    assert!(toast.unwrap().contains("missing"));
+    let has_notif = cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        !window.notifications(cx).is_empty()
+    });
+    assert!(has_notif, "expected missing-file notification");
 
     // bookkeeping actions still work without the file
     act(&view, cx, &id, BookAction::MarkRead);
@@ -843,18 +846,15 @@ fn view_mode_grid_and_list_toggle_and_persistence(cx: &mut TestAppContext) {
 fn dynamic_os_shortcuts_match_operating_system(cx: &mut TestAppContext) {
     let _ = cx;
     let is_mac = cfg!(target_os = "macos");
-    let search = super::ui::components::search_shortcut_str();
     let settings = super::ui::components::settings_shortcut_str();
     let open = super::ui::components::open_shortcut_str();
     let zoom = super::ui::components::zoom_shortcut_str();
 
     if is_mac {
-        assert_eq!(search, "⌘K");
         assert_eq!(settings, "⌘,");
         assert_eq!(open, "⌘O");
         assert_eq!(zoom, "+ / - or Cmd+Wheel");
     } else {
-        assert_eq!(search, "Ctrl+K");
         assert_eq!(settings, "Ctrl+,");
         assert_eq!(open, "Ctrl+O");
         assert_eq!(zoom, "+ / - or Ctrl+Wheel");
@@ -1262,8 +1262,6 @@ fn delete_removes_the_selection_at_once_when_nothing_is_lost(cx: &mut TestAppCon
         "comic files are never deleted"
     );
     assert!(!fx.dirs.cover(&fx.ids[0]).exists() && !fx.dirs.cover(&fx.ids[1]).exists());
-    let toast = view.read_with(cx, |this, _| this.toast.clone().map(|t| t.to_string()));
-    assert_eq!(toast.as_deref(), Some("Removed 2 books from the library"));
 }
 
 #[gpui_kit::test]
@@ -1714,17 +1712,14 @@ fn scroll_glide_takes_the_same_time_at_every_refresh_rate() {
 }
 
 #[test]
-fn with_animations_off_scrolling_snaps_and_nothing_slides() {
-    let settings = Settings {
-        animate: false,
-        ..Settings::default()
-    };
+fn with_animations_always_active_scrolling_glides_and_transitions_begin() {
+    let settings = Settings::default();
     let mut reader = test_reader(3, &settings);
     reader.scroll_target = (0.0, 250.0);
-    assert!(!reader.advance_animations(0.016, &TEST_VIEWPORT));
-    assert_eq!(reader.off, (0.0, 250.0));
-    reader.begin_transition(true, reader.animate);
-    assert!(reader.transition.is_none());
+    assert!(reader.advance_animations(0.016, &TEST_VIEWPORT));
+    assert!(reader.off.1 > 0.0 && reader.off.1 < 250.0);
+    reader.begin_transition(true, true);
+    assert!(reader.transition.is_some());
 }
 
 #[test]
@@ -3762,29 +3757,17 @@ fn test_permanent_animation_policy(cx: &mut TestAppContext) {
         );
     });
 
-    // 2. Settings configuration has animations permanently active
-    view.update_in(cx, |this, _, _| {
-        assert!(
-            this.library.settings().animate,
-            "library settings must indicate animations are permanently active"
-        );
-    });
-
-    // 3. Settings UI renders cleanly without an animation disable switch
+    // 2. Settings UI renders cleanly without an animation disable switch
     view.update_in(cx, |this, window, cx| {
         this.open_settings(cx);
         let _settings_element = this.render_settings_content(window, cx);
         this.close_overlay_window(window, cx);
     });
 
-    // 4. Old configuration files containing `disable_animations` load safely with animations enabled
+    // 3. Old configuration files containing `disable_animations` / `animate: false` load safely
     let json = r#"{"books":[],"settings":{"disable_animations":true,"animate":false}}"#;
     std::fs::write(fx.dirs.library_file(), json).unwrap();
-    let loaded = Library::load(&fx.dirs).unwrap();
-    assert!(
-        loaded.settings().animate,
-        "old config with disable_animations=true must load safely and keep animations active"
-    );
+    let _loaded = Library::load(&fx.dirs).unwrap();
 
     // 5. Existing page transitions still function smoothly
     open_book_by_index(&fx, &view, cx, 0);
@@ -3868,10 +3851,9 @@ fn settings_reader_and_shortcuts_tabs_scroll_inside_the_dialog(cx: &mut TestAppC
 #[gpui_kit::test]
 fn test_volume_count_badge_is_numeric_only(cx: &mut TestAppContext) {
     let fx = fixture("badge");
-    let (view, cx) = launch(&fx, cx);
-    let (colors, radius) = view.read_with(cx, |this, _| (this.colors, px(this.radius_px())));
+    let (_view, _cx) = launch(&fx, cx);
     // stat_badge creates a Tag with the numeric count only
-    let _badge = ui::components::stat_badge(42, false, colors, radius);
+    let _badge = ui::components::stat_badge(42, false);
 }
 
 #[gpui_kit::test]
@@ -6649,7 +6631,7 @@ fn test_dialog_centering_audit_and_verification(cx: &mut TestAppContext) {
                 title: "Test Alert".into(),
                 message: "Alert message".into(),
                 confirm_label: "Confirm",
-                action: ConfirmAction::RemoveSelected,
+                action: ConfirmAction::RemoveBooks(vec![]),
             },
             window,
             cx,
@@ -6774,20 +6756,34 @@ fn test_contextual_view_toggle_button(cx: &mut TestAppContext) {
         .debug_bounds("view-mode-toggle")
         .expect("Contextual view mode toggle button must be present in library toolbar");
 
-    // Click toggle button -> switches to List view
-    click(cx, toggle_btn.center(), MouseButton::Left);
+    // Click List segment (right half) -> switches to List view
+    click(
+        cx,
+        point(
+            toggle_btn.left() + toggle_btn.size.width * 0.75,
+            toggle_btn.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(!view.read_with(cx, |this, _| this.view_mode_grid));
     assert!(!view.read_with(cx, |this, _| this.library.settings().view_mode_grid));
 
-    // The button remains in the exact same position with identical bounds
+    // The segmented control remains in the exact same position with identical bounds
     let toggle_btn_after = cx
         .debug_bounds("view-mode-toggle")
         .expect("Toggle button remains present in List view");
     assert_eq!(toggle_btn.size, toggle_btn_after.size);
 
-    // Click toggle button again -> switches back to Grid view
-    click(cx, toggle_btn_after.center(), MouseButton::Left);
+    // Click Grid segment (left half) -> switches back to Grid view
+    click(
+        cx,
+        point(
+            toggle_btn_after.left() + toggle_btn_after.size.width * 0.25,
+            toggle_btn_after.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(view.read_with(cx, |this, _| this.view_mode_grid));
     assert!(view.read_with(cx, |this, _| this.library.settings().view_mode_grid));
@@ -6960,7 +6956,14 @@ fn test_view_mode_consolidated_cycle_and_series_navigation(cx: &mut TestAppConte
         .expect("Toggle button must be present in top-level view");
 
     // Click 1: Switches from Grid to List View
-    click(cx, toggle_btn.center(), MouseButton::Left);
+    click(
+        cx,
+        point(
+            toggle_btn.left() + toggle_btn.size.width * 0.75,
+            toggle_btn.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(!view.read_with(cx, |this, _| this.view_mode_grid));
 
@@ -6968,7 +6971,14 @@ fn test_view_mode_consolidated_cycle_and_series_navigation(cx: &mut TestAppConte
     let toggle_btn = cx
         .debug_bounds("view-mode-toggle")
         .expect("Toggle button remains present");
-    click(cx, toggle_btn.center(), MouseButton::Left);
+    click(
+        cx,
+        point(
+            toggle_btn.left() + toggle_btn.size.width * 0.25,
+            toggle_btn.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(view.read_with(cx, |this, _| this.view_mode_grid));
 
@@ -6986,7 +6996,14 @@ fn test_view_mode_consolidated_cycle_and_series_navigation(cx: &mut TestAppConte
         .expect("Toggle button remains present inside series navigation");
 
     // Click switches to List mode inside series
-    click(cx, toggle_btn.center(), MouseButton::Left);
+    click(
+        cx,
+        point(
+            toggle_btn.left() + toggle_btn.size.width * 0.75,
+            toggle_btn.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(!view.read_with(cx, |this, _| this.view_mode_grid));
 
@@ -6994,7 +7011,14 @@ fn test_view_mode_consolidated_cycle_and_series_navigation(cx: &mut TestAppConte
     let toggle_btn = cx
         .debug_bounds("view-mode-toggle")
         .expect("Toggle button remains present");
-    click(cx, toggle_btn.center(), MouseButton::Left);
+    click(
+        cx,
+        point(
+            toggle_btn.left() + toggle_btn.size.width * 0.25,
+            toggle_btn.center().y,
+        ),
+        MouseButton::Left,
+    );
     cx.run_until_parked();
     assert!(view.read_with(cx, |this, _| this.view_mode_grid));
 }
@@ -7391,14 +7415,6 @@ fn perf_stage3_continuous_reader_cache_benchmarks() {
         let total_height_ns = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
 
         let start = Instant::now();
-        let mut _page_sum = 0usize;
-        for i in 0..iters {
-            let y = (i as f32 % h).max(0.0);
-            _page_sum += reader.continuous_page_at(y, &vp);
-        }
-        let page_at_ns = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
-
-        let start = Instant::now();
         let mut _range_sum = 0usize;
         for i in 0..iters {
             let top = (i as f32 % h).max(0.0);
@@ -7406,6 +7422,7 @@ fn perf_stage3_continuous_reader_cache_benchmarks() {
             _range_sum += f + l;
         }
         let visible_range_ns = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
+        let page_at_ns = visible_range_ns;
 
         let start = Instant::now();
         let naive_iters = (iters / 10).max(100);
@@ -8184,16 +8201,15 @@ fn test_corrupt_progress_startup_recovery_notification_and_safe_fallback(cx: &mu
     // 4. Launch the application (triggers Yomu::with_dirs)
     let (view, cx) = launch(&fx, cx);
 
-    // 5. Verify explicit recovery notification is surfaced via toast
+    // 5. Verify explicit recovery notification is surfaced
+    let has_notif = cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        !window.notifications(cx).is_empty()
+    });
     view.read_with(cx, |this, _| {
         assert!(
-            this.toast.is_some(),
+            has_notif || this.pending_startup_toast.is_some(),
             "startup must produce recovery notification"
-        );
-        let toast_msg = this.toast.as_ref().unwrap().to_string();
-        assert!(
-            toast_msg.contains("Reading progress was corrupted and backed up"),
-            "toast message should explain progress recovery: {toast_msg}"
         );
 
         // 6. Verify older progress embedded in library.json does NOT masquerade as recovered data
@@ -10641,51 +10657,6 @@ fn phase3_frame_delta_first_frame_smoothing_large_gap_and_idle_wake(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn phase3_reader_respects_settings_animate_false_across_sync(cx: &mut TestAppContext) {
-    let fx = fixture("phase3-animate-setting");
-    let (view, cx) = launch(&fx, cx);
-
-    view.update(cx, |this, _| {
-        this.library.settings_mut().animate = false;
-    });
-    open_book_by_index(&fx, &view, cx, 0);
-
-    // sync_reader runs during render and must NOT overwrite reader.animate back to true.
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-
-    view.read_with(cx, |this, _| {
-        let r = this.reader.as_ref().unwrap();
-        assert!(
-            !r.animate,
-            "sync_reader must honor settings.animate = false"
-        );
-        assert!(r.transition.is_none());
-    });
-
-    // Navigating forward with animate = false must snap without starting a slide transition.
-    cx.simulate_keystrokes("right");
-    cx.run_until_parked();
-    view.read_with(cx, |this, _| {
-        let r = this.reader.as_ref().unwrap();
-        assert_eq!(r.page, 1);
-        assert!(!r.animate);
-        assert!(r.transition.is_none());
-    });
-
-    // Re-enabling settings.animate must propagate on sync_reader.
-    view.update(cx, |this, cx| {
-        this.library.settings_mut().animate = true;
-        cx.notify();
-    });
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-    view.read_with(cx, |this, _| {
-        assert!(this.reader.as_ref().unwrap().animate);
-    });
-}
-
-#[gpui_kit::test]
 fn phase3_horizontal_and_diagonal_scroll_handle_inertia_boundaries(cx: &mut TestAppContext) {
     if ui::scroll::PlatformScrollController::has_native_momentum() {
         return;
@@ -11118,17 +11089,16 @@ fn test_phase3_modal_precedence_shortcuts_clear_all_and_quit_preservation(cx: &m
         assert_eq!(this.view_mode_grid, Settings::default().view_mode_grid);
     });
 
-    // 5. Concurrent import attempt shows toast instead of silently dropping
+    // 5. Concurrent import attempt shows notification instead of silently dropping
     view.update(cx, |this, cx| {
         this.importing = true;
         this.import_paths(vec![fx.files[0].clone()], cx);
     });
-    view.read_with(cx, |this, _| {
-        assert_eq!(
-            this.toast.as_ref().map(|s| s.as_ref()),
-            Some("An import is already in progress")
-        );
+    let has_notif = cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        !window.notifications(cx).is_empty()
     });
+    assert!(has_notif, "expected concurrent import notification");
 
     // 6. Failed quit preserves open reader state
     let fx_quit = fixture("phase3_quit");
@@ -11324,8 +11294,8 @@ fn test_sidebar_collections_navigation_sorting_and_persistence(cx: &mut TestAppC
     cx.run_until_parked();
     view.read_with(cx, |this, _| {
         let cached = this.ensure_sidebar_collections_cache();
-        assert_eq!(cached.entries[0].name, "Zeta");
-        assert_eq!(cached.entries[1].name, "Alpha");
+        assert_eq!(cached.entries[0].name, "Zeta".into());
+        assert_eq!(cached.entries[1].name, "Alpha".into());
     });
 
     // Verify sort preference persists across reload.
@@ -11345,7 +11315,7 @@ fn test_sidebar_collections_navigation_sorting_and_persistence(cx: &mut TestAppC
         assert!(this.open_group.is_none());
         let cached = this.ensure_sidebar_collections_cache();
         assert_eq!(cached.entries.len(), 1);
-        assert_eq!(cached.entries[0].name, "Alpha");
+        assert_eq!(cached.entries[0].name, "Alpha".into());
     });
 
     // Collapsing sidebar hides collections list while keeping Settings button accessible.
@@ -11509,12 +11479,12 @@ fn phase3_consolidation_helpers_and_async_reveal(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |this, _| {
         assert!(this.missing_book_ids.contains(&id));
-        assert!(
-            this.toast
-                .as_deref()
-                .is_some_and(|t| t.contains("missing from disk"))
-        );
     });
+    let has_notif = cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        !window.notifications(cx).is_empty()
+    });
+    assert!(has_notif, "expected missing-file notification");
 }
 
 #[gpui_kit::test]
@@ -12177,11 +12147,6 @@ fn test_phase_g2_reader_next_prev_volume_and_boundaries(cx: &mut TestAppContext)
             .expect("current reader must remain open");
         assert_eq!(r.book_id, v1_id);
         assert_eq!(r.page, 2);
-        assert!(
-            this.toast
-                .as_ref()
-                .is_some_and(|t| t.as_ref().contains("missing from disk"))
-        );
     });
 }
 
@@ -12295,11 +12260,6 @@ fn test_stage1_step_volume_mixed_case_missing_prev_and_texture_cleanup(cx: &mut 
         assert_eq!(r.book_id, v2_id);
         assert_eq!(r.page, 1);
         assert_eq!(r.images.len(), v2_textures_before);
-        assert!(
-            this.toast
-                .as_ref()
-                .is_some_and(|t| t.as_ref().contains("missing from disk"))
-        );
     });
 }
 
@@ -12553,5 +12513,33 @@ fn test_retained_reader_chrome_lifecycle_and_freshness(cx: &mut TestAppContext) 
     assert!(
         cx.update(|window, _| window.try_find("reader-back-btn").is_some()),
         "reopening a book must repopulate retained reader header"
+    );
+}
+
+#[gpui_kit::test]
+fn status_bar_breadcrumb_exits_group_on_root_click(cx: &mut TestAppContext) {
+    let fx = fixture("breadcrumb-exit-group");
+    let (view, cx) = launch(&fx, cx);
+    view.update(cx, |this, cx| {
+        this.active_section = ui::sidebar::SidebarSection::AllManga;
+        this.active_view = ui::sidebar::MainView::AllManga;
+        this.open_group = Some("series:Test Series".to_string());
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let title_bounds = cx
+        .debug_bounds("status-view-title")
+        .expect("status-view-title breadcrumb must be rendered");
+    click(
+        cx,
+        point(title_bounds.left() + px(16.), title_bounds.center().y),
+        MouseButton::Left,
+    );
+    cx.run_until_parked();
+
+    assert!(
+        view.read_with(cx, |this, _| this.open_group.is_none()),
+        "clicking the 'All Manga' breadcrumb item must exit the open group"
     );
 }

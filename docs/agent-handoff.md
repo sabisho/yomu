@@ -6,12 +6,12 @@ This document is the active operational snapshot for coding agents working on Yo
 
 ## 1. Current Implementation Status
 
-Yomu is a high-performance desktop manga and comic reader built in safe Rust 2024 using **GPUI Kit 0.11.0** (`gpui-fast = 0.1.19` runtime via feature `gpui-fast`, `gpui-pre = 0.3.14`) under `#![forbid(unsafe_code)]`.
+Yomu is a high-performance desktop manga and comic reader built in safe Rust 2024 using **GPUI Kit 0.12.0** (`gpui-fast = 0.1.20` runtime via feature `gpui-fast`, `gpui-pre = 0.3.15`) under `#![forbid(unsafe_code)]`.
 
 - **Primary Target:** Linux (Wayland-first by default with optional `x11` Cargo feature; Nix/devenv native packaging).
 - **Secondary Targets:** macOS and Windows compatibility maintained through platform abstraction layers.
 - **UI Architecture:** Modern macOS HIG two-pane design (persistent 240px sidebar, context-aware 52px toolbar, responsive content views, edge-to-edge immersive reader with native `ScrollbarMode::Scrolling` auto-hide scrollbars and boundary scroll bounce).
-- **Test Baseline:** **524 active tests** passing (226 core library unit tests in `src/lib.rs`, 298 binary-target UI/CLI tests in `src/main.rs`, plus 20 opt-in benchmarks/ignored tests; 544 total).
+- **Test Baseline:** **567 active tests** passing (238 core library unit tests in `src/lib.rs`, 329 binary-target UI/CLI tests in `src/main.rs`, plus 20 opt-in benchmarks/ignored tests; 587 total).
 - **Recent Milestones (Phases A–G.3 & Audit Stages 1–2, 2026-12-01):** Completed GPU upload optimization (`vendor/gpui-fast-wgpu` single-copy BGRA8/R8 + standalone mipmapped page textures + `trilinear_sampler`), `pagecache::reader_vram_budget()` / `estimated_gpu_texture_bytes()`, mode-aware `?` Help overlay, library keyboard navigation (`Arrows`, `h/j/k/l`, `Enter`, `x`), safe reader volume navigation (`]` / `[`), hardened bounded `ComicInfo.xml` metadata parsing, `LibraryRowCache` nav freshness, and removal focus/history reconciliation.
 - **Clean Toolchain:** Zero compiler errors, zero warnings under `devenv shell cargo check --all-targets` and `devenv shell cargo clippy --all-targets --all-features -- -D warnings`, fully formatted under `devenv shell cargo fmt --all -- --check`.
 
@@ -268,7 +268,7 @@ Yomu is a high-performance desktop manga and comic reader built in safe Rust 202
 
 ## 4. Next Recommended Engineering Tasks
 
-Refer to [docs/audits/PRE_RELEASE_HARDENING_STAGE_8B.md](audits/PRE_RELEASE_HARDENING_STAGE_8B.md) for the Stage 8B report, [docs/audits/RAR_DECOMPRESSION_HARDENING_STAGE_8A.md](audits/RAR_DECOMPRESSION_HARDENING_STAGE_8A.md) for Stage 8A, [docs/audits/PRODUCTION_READINESS_AUDIT_STAGE_8.md](audits/PRODUCTION_READINESS_AUDIT_STAGE_8.md) for Stage 8, and [ROADMAP.md](../ROADMAP.md):
+Refer to [ROADMAP.md](../ROADMAP.md) for tracked product features and engineering milestones:
 
 1. **Stage 8C — Multi-Platform Packaging & Desktop Qualification:**
    - Verify AppImage, Flatpak manifest, Nix flake, and Windows MSI package recipes.
@@ -303,5 +303,5 @@ devenv shell cargo audit
 When completing a task, provide a concise, factual report:
 1. Exact files modified, created, or deleted.
 2. Architectural responsibilities changed.
-3. Exact command exit codes and test counts (524 active tests).
+3. Exact command exit codes and test counts (567 active tests).
 4. Status of manual visual checks (explicitly report Wayland appearance as UNVERIFIED if tested headlessly).

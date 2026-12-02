@@ -6,8 +6,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{ScrollableElement, ScrollbarHandle};
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
@@ -157,7 +159,7 @@ fn reader_loading(colors: UiColors) -> AnyElement {
         .into_any_element()
 }
 
-fn reader_error(message: impl Into<SharedString>, _colors: UiColors) -> AnyElement {
+fn reader_error(message: impl Into<SharedString>) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -481,7 +483,6 @@ pub fn reader_header(
 
 /// Floating lateral chevrons for navigating previous and next pages.
 pub fn lateral_turners(
-    _colors: UiColors,
     radius: Pixels,
     is_rtl: bool,
     vim_mode: bool,
@@ -585,17 +586,14 @@ pub fn render_reader(
     // turn the outgoing and incoming pages are both drawn, shifted along the same strip.
     let mut content: Vec<AnyElement> = Vec::new();
     if let Some(error) = &reader.error {
-        content.push(reader_error(
-            format!("Couldn't open this book: {error}"),
-            props.colors,
-        ));
+        content.push(reader_error(format!("Couldn't open this book: {error}")));
     } else if reader.continuous {
         match continuous_canvas_state(reader) {
             ContinuousCanvasState::Loading => {
                 content.push(reader_loading(props.colors));
             }
             ContinuousCanvasState::Empty => {
-                content.push(reader_error("No pages found in archive", props.colors));
+                content.push(reader_error("No pages found in archive"));
             }
             ContinuousCanvasState::Pages => {
                 let width = vp.width * reader.zoom;
@@ -632,17 +630,12 @@ pub fn render_reader(
                             ));
                         } else {
                             content.push(
-                                div()
+                                Skeleton::new()
                                     .absolute()
                                     .left(px(left))
                                     .top(px(top - reader.off.1))
                                     .w(px(width))
                                     .h(px(height + overlap))
-                                    .bg(with_alpha(props.colors.surface, 0.35))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Spinner::new().small().color(props.colors.muted))
                                     .into_any_element(),
                             );
                         }
@@ -809,15 +802,15 @@ pub fn render_reader(
                     let failed_left = reader.failed.get(&left_idx);
                     let failed_right = reader.failed.get(&right_idx);
                     if let Some(err) = failed_left {
-                        content.push(reader_error(
-                            format!("Couldn't decode page {}: {err}", left_idx + 1),
-                            props.colors,
-                        ));
+                        content.push(reader_error(format!(
+                            "Couldn't decode page {}: {err}",
+                            left_idx + 1
+                        )));
                     } else if let Some(err) = failed_right {
-                        content.push(reader_error(
-                            format!("Couldn't decode page {}: {err}", right_idx + 1),
-                            props.colors,
-                        ));
+                        content.push(reader_error(format!(
+                            "Couldn't decode page {}: {err}",
+                            right_idx + 1
+                        )));
                     } else if reader.pages.is_none()
                         || (!reader.images.contains_key(&left_idx)
                             || !reader.images.contains_key(&right_idx))
@@ -834,10 +827,10 @@ pub fn render_reader(
                     content.push(page_layer(&page.image, left + shift_in, top, display));
                 } else if reader.outgoing.is_none() {
                     if let Some(error) = reader.failed.get(&single_idx) {
-                        content.push(reader_error(
-                            format!("Couldn't decode page {}: {error}", single_idx + 1),
-                            props.colors,
-                        ));
+                        content.push(reader_error(format!(
+                            "Couldn't decode page {}: {error}",
+                            single_idx + 1
+                        )));
                     } else if reader.pages.is_none() || !reader.images.contains_key(&single_idx) {
                         content.push(reader_loading(props.colors));
                     }
@@ -848,13 +841,13 @@ pub fn render_reader(
             let (left, top) = layout::origin(reader.off, display, &vp);
             content.push(page_layer(&page.image, left + shift_in, top, display));
         } else if reader.total == 0 && reader.pages.is_some() {
-            content.push(reader_error("No pages found in archive", props.colors));
+            content.push(reader_error("No pages found in archive"));
         } else if reader.outgoing.is_none() {
             if let Some(error) = reader.failed.get(&reader.page) {
-                content.push(reader_error(
-                    format!("Couldn't decode page {}: {error}", reader.page + 1),
-                    props.colors,
-                ));
+                content.push(reader_error(format!(
+                    "Couldn't decode page {}: {error}",
+                    reader.page + 1
+                )));
             } else if reader.pages.is_none() || !reader.images.contains_key(&reader.page) {
                 content.push(reader_loading(props.colors));
             }
@@ -879,7 +872,6 @@ pub fn render_reader(
                     "Single Page"
                 }
             ),
-            props.colors,
             props.radius,
         )
     });
@@ -887,7 +879,6 @@ pub fn render_reader(
         let p = pill(
             div().absolute().top_4().left_0().right_0(),
             text,
-            props.colors,
             props.radius,
         );
         gpui_kit::base::animation::EffectTransition::new(std::time::Duration::from_millis(120))
@@ -902,7 +893,7 @@ pub fn render_reader(
         } else {
             div().absolute().bottom_4().left_0().right_0()
         };
-        pill(base, text, props.colors, props.radius).into_any_element()
+        pill(base, text, props.radius).into_any_element()
     });
 
     div()
@@ -931,6 +922,12 @@ pub fn render_reader(
         .children(vim_status)
         .child(top_bar)
         .children(turners)
+        .child(
+            LiveRegion::new("reader-page-live", reader.current_page_str())
+                .absolute()
+                .size_0()
+                .overflow_hidden(),
+        )
         .when_some(props.scroll_handle, |this, handle| {
             this.vertical_scrollbar(handle)
         })

@@ -92,7 +92,6 @@ impl PlatformScrollController {
     }
 
     /// True if an inertial glide simulation is actively animating.
-    #[cfg(test)]
     #[inline]
     pub fn is_animating(&self) -> bool {
         self.is_animating

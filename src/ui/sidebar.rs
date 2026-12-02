@@ -242,10 +242,7 @@ pub fn render_sidebar(
                                     let count = props.continue_reading_count;
                                     let is_active =
                                         props.current_section == SidebarSection::ContinueReading;
-                                    let radius = props.radius;
-                                    this.suffix(move |_, _| {
-                                        stat_badge(count, is_active, colors, radius)
-                                    })
+                                    this.suffix(move |_, _| stat_badge(count, is_active))
                                 }),
                         )
                         .child(
@@ -262,10 +259,7 @@ pub fn render_sidebar(
                                     let count = props.all_manga_count;
                                     let is_active =
                                         props.current_section == SidebarSection::AllManga;
-                                    let radius = props.radius;
-                                    this.suffix(move |_, _| {
-                                        stat_badge(count, is_active, colors, radius)
-                                    })
+                                    this.suffix(move |_, _| stat_badge(count, is_active))
                                 }),
                         ),
                 ),

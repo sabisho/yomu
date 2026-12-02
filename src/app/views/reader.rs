@@ -192,14 +192,8 @@ impl Render for ReaderTurnersView {
                 this.turn_by(!is_rtl, 1, Arrive::Start, cx);
             });
         };
-        let (left_chevron, right_chevron) = lateral_turners(
-            state.colors,
-            state.radius,
-            is_rtl,
-            state.vim_mode,
-            on_left,
-            on_right,
-        );
+        let (left_chevron, right_chevron) =
+            lateral_turners(state.radius, is_rtl, state.vim_mode, on_left, on_right);
         div()
             .absolute()
             .inset_0()

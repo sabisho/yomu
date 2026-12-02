@@ -428,7 +428,6 @@ impl Yomu {
                     match result {
                         Ok(()) => {
                             this.overlay = None;
-                            this.toast = None;
                             this.cleanup_current_reader();
                             cx.quit();
                         }
@@ -1345,8 +1344,8 @@ mod tests {
             // Attempting to show a toast directly or via error handler while is_quitting must be a no-op
             this.show_toast("Failed to open file picker: mock D-Bus error", cx);
             assert!(
-                this.toast.is_none(),
-                "show_toast must never produce a toast during shutdown"
+                this.is_quitting && this.pending_startup_toast.is_none(),
+                "show_toast must be a no-op during shutdown"
             );
         });
 
@@ -1354,8 +1353,8 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            view.read_with(cx, |this, _| this.toast.is_none()),
-            "toast must remain None after prompt response during shutdown"
+            view.read_with(cx, |this, _| this.pending_startup_toast.is_none()),
+            "pending_startup_toast must remain None after prompt response during shutdown"
         );
     }
 

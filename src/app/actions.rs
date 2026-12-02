@@ -144,16 +144,17 @@ impl Yomu {
                     let item_id = Arc::clone(item_id);
                     let target_ids = Arc::clone(target_ids);
                     let yomu = yomu.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(item.label)
-                            .icon(icon)
-                            .disabled(!item.enabled)
-                            .on_click(move |_, window, cx| {
-                                yomu.update(cx, |this, cx| {
-                                    this.run_book_action(action, &item_id, &target_ids, window, cx);
-                                });
-                            }),
-                    );
+                    let mut menu_item = PopupMenuItem::new(item.label)
+                        .icon(icon)
+                        .disabled(!item.enabled);
+                    if matches!(action, BookAction::Remove | BookAction::RemoveSelected) {
+                        menu_item = menu_item.danger();
+                    }
+                    menu = menu.item(menu_item.on_click(move |_, window, cx| {
+                        yomu.update(cx, |this, cx| {
+                            this.run_book_action(action, &item_id, &target_ids, window, cx);
+                        });
+                    }));
                 }
             }
         }
@@ -701,7 +702,6 @@ impl Yomu {
             ConfirmAction::ClearAllData
                 | ConfirmAction::ForceQuit
                 | ConfirmAction::RemoveBooks(_)
-                | ConfirmAction::RemoveSelected
                 | ConfirmAction::ResetSettings
                 | ConfirmAction::Book(BookAction::Remove | BookAction::RemoveSelected, _)
         );
@@ -796,7 +796,6 @@ impl Yomu {
             ConfirmAction::Book(action, id) => self.perform_book_action(action, &id, window, cx),
             ConfirmAction::MarkUnreadBooks(ids) => self.mark_books_unread(&ids, cx),
             ConfirmAction::RemoveBooks(ids) => self.remove_books(&ids, cx),
-            ConfirmAction::RemoveSelected => self.remove_selected(cx),
             ConfirmAction::ResetSettings => self.reset_settings(cx),
             ConfirmAction::ClearThumbnailCache => self.clear_thumbnail_cache(cx),
             ConfirmAction::ClearAllData => self.clear_all_data(cx),
@@ -1065,11 +1064,6 @@ impl Yomu {
             format!("Removed {} books from the library", ids.len())
         };
         self.show_toast(message, cx);
-    }
-
-    pub(crate) fn remove_selected(&mut self, cx: &mut Context<Self>) {
-        let ids = self.selected_ids();
-        self.remove_books(&ids, cx);
     }
 }
 

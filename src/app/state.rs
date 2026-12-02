@@ -18,6 +18,7 @@ use std::{
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Theme as KitTheme, ThemeConfig, VirtualListScrollHandle};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, ParentElement, Point, RenderImage,
@@ -168,9 +169,7 @@ pub struct Yomu {
     /// because that is where we have access to the `Window`.
     pub(crate) garbage: Vec<Arc<RenderImage>>,
     pub(crate) cover_cache: Entity<crate::ui::cover_cache::BoundedCoverCache>,
-    pub(crate) toast: Option<SharedString>,
     pub(crate) pending_startup_toast: Option<SharedString>,
-    pub(crate) toast_seq: u64,
     pub(crate) hud: Option<SharedString>,
     pub(crate) hud_seq: u64,
     pub(crate) importing: bool,
@@ -213,6 +212,7 @@ pub struct Yomu {
     pub(crate) continue_reading_scroll: ScrollHandle,
     pub(crate) details_scroll: ScrollHandle,
     pub(crate) settings_scroll: ScrollHandle,
+    pub(crate) spread_ratio_slider: Entity<SliderState>,
     pub(crate) reader_scroll_sync: Rc<Cell<Option<f32>>>,
     pub(crate) library_scroll_controller: ui::scroll::PlatformScrollController,
     pub(crate) library_stillness_seq: u64,
@@ -413,6 +413,21 @@ impl Yomu {
         )
         .detach();
 
+        let initial_ratio = library.settings().spread_ratio_threshold;
+        let spread_ratio_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(3.0)
+                .step(0.05)
+                .default_value(initial_ratio)
+        });
+        cx.subscribe(&spread_ratio_slider, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Release(val) = event {
+                this.set_spread_ratio_threshold(val.start(), cx);
+            }
+        })
+        .detach();
+
         let state = Self {
             focus_handle: cx.focus_handle(),
             dirs,
@@ -427,9 +442,7 @@ impl Yomu {
                 crate::ui::cover_cache::DEFAULT_COVER_CACHE_CAPACITY,
                 cx,
             ),
-            pending_startup_toast: toast.clone(),
-            toast,
-            toast_seq: 0,
+            pending_startup_toast: toast,
             hud: None,
             hud_seq: 0,
             importing: false,
@@ -460,6 +473,7 @@ impl Yomu {
             continue_reading_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            spread_ratio_slider,
             reader_scroll_sync: Rc::new(Cell::new(None)),
             library_scroll_controller: ui::scroll::PlatformScrollController::new(),
             library_stillness_seq: 0,
@@ -1123,27 +1137,11 @@ impl Yomu {
             return;
         }
         let msg: SharedString = message.into();
-        self.toast_seq += 1;
-        let seq = self.toast_seq;
-        self.toast = Some(msg.clone());
         let _ = self.window_handle.update(cx, |_, window, cx| {
             if let Some(Some(_)) = window.root::<gpui_kit::component::Root>() {
                 window.push_notification(Notification::info(msg), cx);
             }
         });
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            let _ = this
-                .update(cx, |this, cx| {
-                    if this.toast_seq == seq {
-                        this.toast = None;
-                        cx.notify();
-                    }
-                })
-                .ok();
-        })
-        .detach();
     }
 
     /// A short message at the top of the reader (zoom level, fit mode, errors).
@@ -1233,12 +1231,25 @@ impl Yomu {
     // Settings
     // ------------------------------------------------------------------------------------
 
+    pub(crate) fn settings_modal_args(&self) -> (Vec<gpui_kit::SharedString>, String) {
+        let schemes: Vec<gpui_kit::SharedString> =
+            ui::theme::available_color_schemes(&self.custom_themes)
+                .into_iter()
+                .map(gpui_kit::SharedString::from)
+                .collect();
+        let active_scheme = self.library.settings().color_scheme.clone();
+        (schemes, active_scheme)
+    }
+
     pub(crate) fn show_settings_dialog_on_window(
         window: &mut Window,
         cx: &mut App,
         yomu: Entity<Self>,
+        schemes: Vec<gpui_kit::SharedString>,
+        active_scheme: String,
     ) {
-        let modal = cx.new(|cx| SettingsModal::new(yomu.clone(), cx));
+        let modal =
+            cx.new(|cx| SettingsModal::new(yomu.clone(), schemes, active_scheme, window, cx));
         let modal_focus = modal.read(cx).focus_handle.clone();
         let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -1284,11 +1295,16 @@ impl Yomu {
             return;
         }
         self.library_scroll_controller.reset();
+        let current_ratio = self.library.settings().spread_ratio_threshold;
+        self.spread_ratio_slider.update(cx, |slider, cx| {
+            slider.set_value(current_ratio, window, cx);
+        });
         self.overlay = Some(Overlay::Settings);
         self.refresh_cover_cache_size(cx);
         cx.notify();
+        let (schemes, active_scheme) = self.settings_modal_args();
         let entity = cx.entity().clone();
-        Self::show_settings_dialog_on_window(window, cx, entity);
+        Self::show_settings_dialog_on_window(window, cx, entity, schemes, active_scheme);
     }
 
     #[cfg(test)]
@@ -1306,9 +1322,10 @@ impl Yomu {
         self.overlay = Some(Overlay::Settings);
         self.refresh_cover_cache_size(cx);
         cx.notify();
+        let (schemes, active_scheme) = self.settings_modal_args();
         let entity = cx.entity().clone();
         let _ = self.window_handle.update(cx, move |_, window, cx| {
-            Self::show_settings_dialog_on_window(window, cx, entity);
+            Self::show_settings_dialog_on_window(window, cx, entity, schemes, active_scheme);
         });
     }
 

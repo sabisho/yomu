@@ -662,9 +662,6 @@ impl Yomu {
         } else {
             reader.scroll_target.0 = target;
         }
-        if !reader.animate {
-            reader.off = reader.scroll_target;
-        }
         cx.notify();
     }
 
@@ -1016,11 +1013,10 @@ impl Yomu {
             reader.kinetic.push_motion(now, -dx, -dy);
         }
 
-        let animate = self.library.settings().animate;
         if touch_phase == TouchPhase::Ended
             && !reader.swipe.is_active()
             && (can_scroll_x || can_scroll_y)
-            && reader.kinetic.end_touch(now, animate)
+            && reader.kinetic.end_touch(now, true)
         {
             cx.notify();
             return;
@@ -1029,13 +1025,13 @@ impl Yomu {
         if reader.continuous {
             let target = (reader.scroll_target.1 - dy).clamp(0.0, max.1);
             reader.scroll_target.1 = target;
-            if !discrete || !reader.animate {
+            if !discrete {
                 reader.off.1 = target;
             }
             if max.0 > EDGE_EPS {
                 let target_x = (reader.scroll_target.0 - dx).clamp(0.0, max.0);
                 reader.scroll_target.0 = target_x;
-                if !discrete || !reader.animate {
+                if !discrete {
                     reader.off.0 = target_x;
                 }
             }
@@ -1105,7 +1101,6 @@ impl Yomu {
         let awaiting_stillness = !cfg!(target_os = "macos")
             && !discrete
             && (can_scroll_x || can_scroll_y)
-            && reader.animate
             && reader.kinetic.is_awaiting_release();
         if awaiting_swipe_release {
             self.schedule_reader_swipe_release_check(cx);
@@ -1213,7 +1208,7 @@ impl Yomu {
                         return;
                     }
                     this.reader_stillness_timer_active = false;
-                    if reader.kinetic.check_stillness_timeout(now, reader.animate) {
+                    if reader.kinetic.check_stillness_timeout(now, true) {
                         cx.notify();
                     }
                 });
@@ -1364,7 +1359,7 @@ impl Yomu {
             return;
         };
         if drag.moved {
-            if reader.kinetic.end_touch(Instant::now(), reader.animate) {
+            if reader.kinetic.end_touch(Instant::now(), true) {
                 cx.notify();
             }
             return;
@@ -1391,6 +1386,7 @@ impl Yomu {
         dt: f32,
     ) -> bool {
         let vp = viewport_of(window);
+        let sync_key_changed;
 
         let ReaderSyncOutcome {
             animating,
@@ -1400,7 +1396,6 @@ impl Yomu {
                 return false;
             };
             reader.viewport = vp;
-            reader.animate = self.library.settings().animate;
             let pages_len = match reader.pages.as_deref() {
                 Some(pages) => pages.len(),
                 None => {
@@ -1432,7 +1427,8 @@ impl Yomu {
                     let high = low + vp.height;
                     let (first, last) = reader.continuous_visible_range(low, high, &vp);
                     (
-                        first.saturating_sub(1)..=(last + 2).min(pages_len.saturating_sub(1)),
+                        first.saturating_sub(2)
+                            ..=(last + pagecache::PREFETCH_AHEAD).min(pages_len.saturating_sub(1)),
                         Some(first..=last),
                     )
                 }
@@ -1482,7 +1478,8 @@ impl Yomu {
                 failed_len: reader.failed.len(),
             };
 
-            if reader.last_sync_key != Some(sync_key) {
+            sync_key_changed = reader.last_sync_key != Some(sync_key);
+            if sync_key_changed {
                 let zoomed_in = reader
                     .last_sync_key
                     .is_some_and(|prev| sync_key.zoom_tier > prev.zoom_tier);
@@ -1531,18 +1528,23 @@ impl Yomu {
                     }
                 }
 
+                let mut retained_cpu: u64 = 0;
+                let mut retained_gpu: u64 = 0;
                 reader.entries_scratch.clear();
                 reader
                     .entries_scratch
                     .extend(reader.images.iter().map(|(&index, page)| {
                         let tex_size = page.image.size(0);
+                        let gpu_bytes = pagecache::estimated_gpu_texture_bytes(
+                            tex_size.width.0.max(0) as u32,
+                            tex_size.height.0.max(0) as u32,
+                            page.bytes,
+                        );
+                        retained_cpu = retained_cpu.saturating_add(page.bytes);
+                        retained_gpu = retained_gpu.saturating_add(gpu_bytes);
                         pagecache::Entry {
                             index,
-                            bytes: pagecache::estimated_gpu_texture_bytes(
-                                tex_size.width.0.max(0) as u32,
-                                tex_size.height.0.max(0) as u32,
-                                page.bytes,
-                            ),
+                            bytes: gpu_bytes,
                         }
                     }));
                 for ix in pagecache::plan_eviction_with_keep(
@@ -1555,6 +1557,14 @@ impl Yomu {
                         continue;
                     }
                     if let Some(page) = reader.images.remove(&ix) {
+                        let tex_size = page.image.size(0);
+                        let gpu_bytes = pagecache::estimated_gpu_texture_bytes(
+                            tex_size.width.0.max(0) as u32,
+                            tex_size.height.0.max(0) as u32,
+                            page.bytes,
+                        );
+                        retained_cpu = retained_cpu.saturating_sub(page.bytes);
+                        retained_gpu = retained_gpu.saturating_sub(gpu_bytes);
                         drop_evicted_page(reader.outgoing.as_ref(), page, window);
                     }
                 }
@@ -1577,6 +1587,14 @@ impl Yomu {
                         continue;
                     }
                     if let Some(page) = reader.images.remove(&ix) {
+                        let tex_size = page.image.size(0);
+                        let gpu_bytes = pagecache::estimated_gpu_texture_bytes(
+                            tex_size.width.0.max(0) as u32,
+                            tex_size.height.0.max(0) as u32,
+                            page.bytes,
+                        );
+                        retained_cpu = retained_cpu.saturating_sub(page.bytes);
+                        retained_gpu = retained_gpu.saturating_sub(gpu_bytes);
                         drop_evicted_page(reader.outgoing.as_ref(), page, window);
                     }
                 }
@@ -1625,18 +1643,6 @@ impl Yomu {
 
                 let vram_budget = pagecache::reader_vram_budget();
                 let cpu_budget = pagecache::system_memory_budget();
-                let mut retained_cpu: u64 = 0;
-                let mut retained_gpu: u64 = 0;
-                for page in reader.images.values() {
-                    let tex_size = page.image.size(0);
-                    retained_cpu = retained_cpu.saturating_add(page.bytes);
-                    retained_gpu =
-                        retained_gpu.saturating_add(pagecache::estimated_gpu_texture_bytes(
-                            tex_size.width.0.max(0) as u32,
-                            tex_size.height.0.max(0) as u32,
-                            page.bytes,
-                        ));
-                }
 
                 let estimate_page_bytes = |orig: Option<(u32, u32)>, tier: u32| -> (u64, u64) {
                     let (w, h) = match orig {
@@ -1860,11 +1866,16 @@ impl Yomu {
                     }
                 });
             }
-            needs_dispatch = reader.wanted_scratch.iter().any(|&(ix, tier)| {
-                !reader.pending.contains(&ix)
-                    && !reader.failed.contains_key(&ix)
-                    && !matches!(reader.images.get(&ix), Some(page) if page.tier >= tier)
-            });
+            needs_dispatch = if sync_key_changed || reader.dispatch_deferred {
+                reader.dispatch_deferred = false;
+                reader.wanted_scratch.iter().any(|&(ix, tier)| {
+                    !reader.pending.contains(&ix)
+                        && !reader.failed.contains_key(&ix)
+                        && !matches!(reader.images.get(&ix), Some(page) if page.tier >= tier)
+                })
+            } else {
+                false
+            };
         }
         if needs_dispatch {
             let total_wanted = self.reader.as_ref().map_or(0, |r| r.wanted_scratch.len());
@@ -1920,6 +1931,7 @@ impl Yomu {
                 Some(res) => res,
                 None => {
                     // Active concurrency cap reached or budget saturated; retry next frame/wake
+                    reader.dispatch_deferred = true;
                     return;
                 }
             }
@@ -1928,6 +1940,7 @@ impl Yomu {
                 Some(res) => res,
                 None => {
                     // In-flight decode budget or concurrency limit reached; defer prefetch
+                    reader.dispatch_deferred = true;
                     return;
                 }
             }
@@ -1963,11 +1976,13 @@ impl Yomu {
             if cancel_token.load(Ordering::Relaxed) {
                 anyhow::bail!("page decode cancelled");
             }
-            // Once compressed bytes are read, probe dimensions and adjust reservation to exact bytes:
-            // exact compressed buffer size (`bytes.len()`) plus decoded and intermediate buffers.
-            let probed = imaging::probe_dimensions(&bytes).ok();
+            // Once compressed bytes are read, use cached dimensions when available or probe headers
+            // to adjust the admission reservation to exact bytes without duplicate header parses.
+            let probed = orig
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| imaging::probe_dimensions(&bytes).ok());
             let exact_estimate =
-                pagecache::estimate_decode_bytes(probed.or(orig), tier, Some(bytes.len() as u64));
+                pagecache::estimate_decode_bytes(probed, tier, Some(bytes.len() as u64));
             if !reservation.adjust(exact_estimate) {
                 anyhow::bail!("page decode cancelled: memory budget exceeded");
             }
@@ -2394,13 +2409,6 @@ mod tests {
             assert!(
                 this.reader.is_none(),
                 "missing file must close loading reader instead of leaving it open"
-            );
-            assert!(
-                this.toast
-                    .as_deref()
-                    .is_some_and(|t| t.contains("missing from disk")),
-                "expected missing-file toast, got {:?}",
-                this.toast
             );
         });
 

@@ -3,7 +3,9 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::button::{
+    Button, ButtonRounded, ButtonVariants, Toggle, ToggleGroup, ToggleVariants,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
@@ -19,7 +21,7 @@ use gpui_kit::{
 
 use super::components::{
     CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
-    control_icon, toolbar_icon_button, with_alpha,
+    control_icon, toolbar_icon_button,
 };
 use super::theme::UiColors;
 use yomu::library::{SortBy, SortDirection};
@@ -128,17 +130,14 @@ pub fn render_main_toolbar(
                                 .w_full()
                                 .max_w(px(400.))
                                 .min_w_0()
-                                .rounded(props.radius)
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(with_alpha(colors.surface, 0.6))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
                                     Input::new(input)
                                         .id("main-search-input")
+                                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                         .cleanable(true)
-                                        .bordered(false)
-                                        .focus_bordered(false)
+                                        .bordered(true)
+                                        .focus_bordered(true)
                                         .prefix(Icon::new(IconName::Search).size(ICON_SIZE_COMPACT))
                                         .suffix(Kbd::new(
                                             Keystroke::parse(if cfg!(target_os = "macos") {
@@ -244,45 +243,85 @@ pub fn render_main_toolbar(
                         // 1. Grouping mode toggle
                         .when(props.show_grouping, |this| {
                             let on_toggle_group_series = on_toggle_group_series.clone();
-                            let (icon, tooltip, next_is_group_series) = if props.is_group_series {
-                                (IconName::BookOpen, "Switch to Volumes View", false)
-                            } else {
-                                (IconName::Folder, "Switch to Groups View", true)
-                            };
+                            let is_group_series = props.is_group_series;
 
                             this.content(
-                                toolbar_icon_button(
-                                    "grouping-mode-toggle",
-                                    icon,
-                                    tooltip,
-                                    props.radius,
-                                    move |_, window, cx| {
-                                        on_toggle_group_series(next_is_group_series, window, cx);
-                                    },
-                                )
-                                .debug_selector(|| "grouping-mode-toggle".into()),
+                                div()
+                                    .debug_selector(|| "grouping-mode-toggle".into())
+                                    .child(
+                                        ToggleGroup::new("grouping-mode-toggle")
+                                            .segmented()
+                                            .single()
+                                            .outline()
+                                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                                            .child(
+                                                Toggle::new("grouping-volumes")
+                                                    .icon(control_icon(IconName::BookOpen))
+                                                    .tooltip("Volumes View")
+                                                    .checked(!is_group_series),
+                                            )
+                                            .child(
+                                                Toggle::new("grouping-series")
+                                                    .icon(control_icon(IconName::Folder))
+                                                    .tooltip("Groups View")
+                                                    .checked(is_group_series),
+                                            )
+                                            .on_click(move |checks, window, cx| {
+                                                let next = if checks
+                                                    .get(1)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    true
+                                                } else if checks.first().copied().unwrap_or(false) {
+                                                    false
+                                                } else {
+                                                    return;
+                                                };
+                                                if next != is_group_series {
+                                                    on_toggle_group_series(next, window, cx);
+                                                }
+                                            }),
+                                    ),
                             )
                         })
                         // 2. Contextual view toggle: switches between Grid and List view
                         .when(props.show_view_switches, |this| {
-                            let (icon, tooltip, next_is_grid) = if props.is_grid_mode {
-                                (IconName::List, "Switch to List View", false)
-                            } else {
-                                (IconName::LayoutGrid, "Switch to Grid View", true)
-                            };
                             let on_toggle_grid = on_toggle_grid.clone();
+                            let is_grid_mode = props.is_grid_mode;
 
                             this.content(
-                                toolbar_icon_button(
-                                    "view-mode-toggle",
-                                    icon,
-                                    tooltip,
-                                    props.radius,
-                                    move |_, window, cx| {
-                                        on_toggle_grid(next_is_grid, window, cx);
-                                    },
-                                )
-                                .debug_selector(|| "view-mode-toggle".into()),
+                                div().debug_selector(|| "view-mode-toggle".into()).child(
+                                    ToggleGroup::new("view-mode-toggle")
+                                        .segmented()
+                                        .single()
+                                        .outline()
+                                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                                        .child(
+                                            Toggle::new("view-mode-grid")
+                                                .icon(control_icon(IconName::LayoutGrid))
+                                                .tooltip("Grid View")
+                                                .checked(is_grid_mode),
+                                        )
+                                        .child(
+                                            Toggle::new("view-mode-list")
+                                                .icon(control_icon(IconName::List))
+                                                .tooltip("List View")
+                                                .checked(!is_grid_mode),
+                                        )
+                                        .on_click(move |checks, window, cx| {
+                                            let next = if checks.first().copied().unwrap_or(false) {
+                                                true
+                                            } else if checks.get(1).copied().unwrap_or(false) {
+                                                false
+                                            } else {
+                                                return;
+                                            };
+                                            if next != is_grid_mode {
+                                                on_toggle_grid(next, window, cx);
+                                            }
+                                        }),
+                                ),
                             )
                         })
                         // 3. Sort Dropdown (neutral appearance when idle)

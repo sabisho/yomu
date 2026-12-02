@@ -1,16 +1,19 @@
 //! Library, downloads, book cards, and folder items view presentation adapters.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ScrollBounce;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::v_virtual_list;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, Entity, Pixels, Window, div, px, size};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Entity, Pixels, SharedString, Window, div, px, size,
+};
 
 use crate::app::state::Yomu;
 use crate::ui;
@@ -105,7 +108,8 @@ impl Yomu {
         yomu: &Entity<Self>,
     ) -> AnyElement {
         let thumb_size = self.library.settings().thumbnail_size;
-        let cover_path = self.dirs.cover_for_size(&book.id, thumb_size);
+        let cover_path: Arc<Path> =
+            Arc::from(self.dirs.cover_for_size(&book.id, thumb_size).as_path());
         let id_arc: Arc<str> = Arc::from(book.id.as_str());
         self.render_book_card_inner(
             book, id_arc, cover_path, card_w, cover_h, radius, colors, None, yomu,
@@ -126,7 +130,7 @@ impl Yomu {
         self.render_book_card_inner(
             book,
             Arc::clone(&meta.id_arc),
-            meta.cover_path.clone(),
+            Arc::clone(&meta.cover_path),
             card_w,
             cover_h,
             radius,
@@ -141,7 +145,7 @@ impl Yomu {
         &self,
         book: &Book,
         book_id: Arc<str>,
-        cover_path: PathBuf,
+        cover_path: Arc<Path>,
         card_w: f32,
         cover_h: f32,
         radius: Pixels,
@@ -186,11 +190,11 @@ impl Yomu {
     ) -> AnyElement {
         let thumb_size = self.library.settings().thumbnail_size;
         let (book_id, cover_path) = if let Some(m) = meta {
-            (Arc::clone(&m.id_arc), m.cover_path.clone())
+            (Arc::clone(&m.id_arc), Arc::clone(&m.cover_path))
         } else {
             (
                 Arc::from(book.id.as_str()),
-                self.dirs.cover_for_size(&book.id, thumb_size),
+                Arc::from(self.dirs.cover_for_size(&book.id, thumb_size).as_path()),
             )
         };
         let is_selected = self.selection.contains(&book.id);
@@ -223,7 +227,7 @@ impl Yomu {
         group_key: &str,
         group_name: &str,
         count: usize,
-        cover_path: PathBuf,
+        cover_path: Arc<Path>,
         radius: Pixels,
         colors: UiColors,
         border_px: f32,
@@ -267,7 +271,7 @@ impl Yomu {
         group_key: &str,
         group_name: &str,
         count: usize,
-        cover_path: PathBuf,
+        cover_path: Arc<Path>,
         card_w: f32,
         cover_h: f32,
         radius: Pixels,
@@ -472,9 +476,33 @@ impl Yomu {
         }
 
         if cache.rows.is_empty() {
-            return self.render_empty_library_state(radius, colors, &yomu, query.is_empty());
+            let empty = self.render_empty_library_state(radius, colors, &yomu, query.is_empty());
+            if query.is_empty() {
+                return empty;
+            }
+            return div()
+                .size_full()
+                .relative()
+                .child(empty)
+                .child(
+                    LiveRegion::new("library-search-live", "No matching manga found")
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden(),
+                )
+                .into_any_element();
         }
 
+        let search_live_text: SharedString = if query.is_empty() {
+            SharedString::default()
+        } else {
+            let count: usize = cache.rows.iter().map(Vec::len).sum();
+            if count == 1 {
+                "1 result".into()
+            } else {
+                format!("{count} results").into()
+            }
+        };
         let item_sizes = cache.item_sizes.clone();
         drop(cache);
 
@@ -532,7 +560,7 @@ impl Yomu {
                                         key,
                                         name,
                                         *count,
-                                        meta.cover_path.clone(),
+                                        Arc::clone(&meta.cover_path),
                                         card_w,
                                         cover_h,
                                         radius,
@@ -585,7 +613,7 @@ impl Yomu {
                                         key,
                                         name,
                                         *count,
-                                        meta.cover_path.clone(),
+                                        Arc::clone(&meta.cover_path),
                                         radius,
                                         colors,
                                         border_px,
@@ -651,6 +679,12 @@ impl Yomu {
                 .scroll_wheel(false),
             )
             .vertical_scrollbar(scroll_handle)
+            .child(
+                LiveRegion::new("library-search-live", search_live_text)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
             .into_any_element()
     }
 

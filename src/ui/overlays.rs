@@ -1,10 +1,9 @@
 //! Overlay definitions and rendering: menus, dialogs, settings tabs, and modal states.
 
-use gpui_kit::component::Sizable;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableRow};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::{
     AnyElement, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
 };
@@ -18,9 +17,6 @@ pub enum ConfirmAction {
     Book(BookAction, String),
     MarkUnreadBooks(Vec<String>),
     RemoveBooks(Vec<String>),
-    /// Constructed in UI integration tests for bulk removal confirmation.
-    #[allow(dead_code)]
-    RemoveSelected,
     ResetSettings,
     ClearThumbnailCache,
     ClearAllData,
@@ -300,10 +296,7 @@ pub fn help_dialog_content(colors: UiColors, vim_mode: bool) -> AnyElement {
                                                 .flex_wrap()
                                                 .justify_end()
                                                 .gap_1()
-                                                .children(
-                                                    keys.split(" / ")
-                                                        .map(|k| Tag::secondary().small().child(k)),
-                                                ),
+                                                .children(keys.split(" / ").map(Kbd::label)),
                                         )
                                         .py_1(),
                                 )

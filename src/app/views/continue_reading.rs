@@ -226,7 +226,8 @@ impl Yomu {
                     cover_id,
                     member_ids,
                 } => {
-                    let cover_path = self.dirs.cover_for_size(cover_id, thumb_size);
+                    let cover_path: Arc<std::path::Path> =
+                        Arc::from(self.dirs.cover_for_size(cover_id, thumb_size).as_path());
                     let selection_state = ui::library_view::compute_group_selection_state(
                         member_ids.iter().map(String::as_str),
                         &self.selection,

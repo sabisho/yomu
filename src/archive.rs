@@ -904,77 +904,6 @@ pub fn read_comic_info(path: &Path, kind: SourceKind) -> Option<Vec<u8>> {
     }
 }
 
-/// Inspects the header of a single page in an archive or folder to extract (width, height)
-/// without decompressing or decoding full image pixel data.
-pub fn probe_page_dimensions(path: &Path, kind: SourceKind, name: &str) -> Result<(u32, u32)> {
-    match kind {
-        SourceKind::Folder => {
-            let full = resolve_safe_folder_entry(path, name)?;
-            let file = File::open(&full).with_context(|| format!("opening {}", full.display()))?;
-            let mut buf = Vec::with_capacity(64 * 1024);
-            file.take(64 * 1024).read_to_end(&mut buf)?;
-            crate::imaging::probe_dimensions(&buf)
-        }
-        SourceKind::Archive => {
-            let format = detect_archive_format(path);
-            match format {
-                ArchiveFormat::Zip => {
-                    if !is_safe_archive_entry_name(name) {
-                        bail!("unsafe page entry name: {name}");
-                    }
-                    let (mut archive, len, modified) = checkout_archive(path)?;
-                    let res = (|| -> Result<(u32, u32)> {
-                        let entry = archive
-                            .by_name(name)
-                            .with_context(|| format!("page {name} missing from archive"))?;
-                        let mut buf = Vec::with_capacity(64 * 1024);
-                        entry.take(64 * 1024).read_to_end(&mut buf)?;
-                        crate::imaging::probe_dimensions(&buf)
-                    })();
-                    checkin_archive(path.to_path_buf(), archive, len, modified);
-                    res
-                }
-                ArchiveFormat::Rar => {
-                    if !is_safe_archive_entry_name(name) {
-                        bail!("unsafe page entry name: {name}");
-                    }
-                    let normalized_target = if name.contains('\\') {
-                        std::borrow::Cow::Owned(name.replace('\\', "/"))
-                    } else {
-                        std::borrow::Cow::Borrowed(name)
-                    };
-                    let mut proc = unrar::Archive::new(path)
-                        .open_for_processing()
-                        .with_context(|| format!("opening {}", path.display()))?;
-                    loop {
-                        let header = match proc.read_header() {
-                            Ok(Some(h)) => h,
-                            Ok(None) => bail!("page {name} missing from archive"),
-                            Err(e) => bail!("reading header from {}: {e}", path.display()),
-                        };
-                        let current_name = normalize_entry_path(&header.entry().filename);
-                        if current_name.as_ref() == normalized_target.as_ref() {
-                            if header.entry().is_encrypted() {
-                                bail!(
-                                    "page {name} is password-protected or encrypted in {}",
-                                    path.display()
-                                );
-                            }
-                            let data = header.read_prefix(64 * 1024).with_context(|| {
-                                format!("probing {name} from {}", path.display())
-                            })?;
-                            return crate::imaging::probe_dimensions(&data);
-                        }
-                        proc = header
-                            .skip()
-                            .with_context(|| format!("skipping entry in {}", path.display()))?;
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Probes dimensions for multiple pages in an archive or folder, with cooperative cancellation support.
 /// Borrows the archive once for zip files to avoid repeatedly acquiring the archive pool lock.
 pub fn probe_pages_dimensions(
@@ -2139,9 +2068,19 @@ mod tests {
 
         // 1. Folder traversal attempts rejected on read and probe
         assert!(read_page(&folder, SourceKind::Folder, "../secret.png").is_err());
-        assert!(probe_page_dimensions(&folder, SourceKind::Folder, "../secret.png").is_err());
         assert!(read_page(&folder, SourceKind::Folder, "/etc/passwd").is_err());
-        assert!(probe_page_dimensions(&folder, SourceKind::Folder, "/etc/passwd").is_err());
+        assert!(
+            probe_pages_dimensions(
+                &folder,
+                SourceKind::Folder,
+                &[
+                    (0, "../secret.png".to_string()),
+                    (1, "/etc/passwd".to_string()),
+                ],
+                None,
+            )
+            .is_empty()
+        );
 
         // 2. Symlink escape rejected on read and probe
         #[cfg(unix)]
@@ -2149,7 +2088,15 @@ mod tests {
             let link_path = folder.join("escape.png");
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
             assert!(read_page(&folder, SourceKind::Folder, "escape.png").is_err());
-            assert!(probe_page_dimensions(&folder, SourceKind::Folder, "escape.png").is_err());
+            assert!(
+                probe_pages_dimensions(
+                    &folder,
+                    SourceKind::Folder,
+                    &[(0, "escape.png".to_string())],
+                    None,
+                )
+                .is_empty()
+            );
         }
 
         // 3. Oversized folder image (> MAX_PAGE_BYTES) rejected via sparse file
@@ -2159,7 +2106,7 @@ mod tests {
         drop(huge_file);
         assert!(read_page(&folder, SourceKind::Folder, "huge.png").is_err());
 
-        // 4. ZIP traversal rejected in probe_page_dimensions
+        // 4. ZIP traversal rejected in probe_pages_dimensions
         let zip_path = tmp.join("test.cbz");
         let zf = fs::File::create(&zip_path).unwrap();
         let mut zw = zip::ZipWriter::new(zf);
@@ -2167,7 +2114,15 @@ mod tests {
         zw.start_file("../escape.png", opts).unwrap();
         zw.write_all(b"not an image").unwrap();
         zw.finish().unwrap();
-        assert!(probe_page_dimensions(&zip_path, SourceKind::Archive, "../escape.png").is_err());
+        assert!(
+            probe_pages_dimensions(
+                &zip_path,
+                SourceKind::Archive,
+                &[(0, "../escape.png".to_string())],
+                None,
+            )
+            .is_empty()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2323,7 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_page_dimensions_cbr_uses_prefix_and_reads_valid_dims() {
+    fn probe_pages_dimensions_cbr_uses_prefix_and_reads_valid_dims() {
         let tmp = std::env::temp_dir().join(format!(
             "yomu-cbr-prefix-{}",
             std::time::SystemTime::now()
@@ -2342,7 +2297,15 @@ mod tests {
         assert_eq!(prefix.len(), 4);
         assert_eq!(&prefix, b"unra");
 
-        assert!(probe_page_dimensions(&cbr, SourceKind::Archive, "../evil.png").is_err());
+        assert!(
+            probe_pages_dimensions(
+                &cbr,
+                SourceKind::Archive,
+                &[(0, "../evil.png".to_string())],
+                None,
+            )
+            .is_empty()
+        );
 
         // Pool eviction removes cached handles for the given path.
         let cbz = tmp.join("pooled.cbz");

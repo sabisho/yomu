@@ -175,11 +175,12 @@ pub fn render_manga_details(
                                 )
                                 .when(!genres.is_empty(), |this| {
                                     this.child(
-                                        div().flex().flex_wrap().gap_1p5().pt_1().children(
-                                            genres.iter().map(|g| {
-                                                genre_tag(g.as_str(), colors, props.radius)
-                                            }),
-                                        ),
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .children(genres.iter().map(|g| genre_tag(g.as_str()))),
                                     )
                                 })
                                 .children(synopsis.map(|summary| {

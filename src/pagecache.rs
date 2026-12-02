@@ -300,11 +300,6 @@ impl DecodeAdmissionController {
     pub fn active_visible_count(&self) -> usize {
         self.active_visible_count.load(Ordering::Acquire)
     }
-
-    /// Available unreserved budget in bytes.
-    pub fn available_bytes(&self) -> u64 {
-        self.budget.saturating_sub(self.active_bytes())
-    }
 }
 
 /// RAII reservation guard for in-flight image decoding memory.
@@ -530,13 +525,6 @@ pub fn prefetch_order_monotonic(current: usize, total: usize) -> Vec<usize> {
     order
 }
 
-/// Which cached pages to drop: everything outside the keep window, then (if still over `budget`)
-/// the pages furthest from `current`. The current page is never dropped.
-pub fn plan_eviction(entries: &[Entry], current: usize, budget: u64) -> Vec<usize> {
-    let keep = current.saturating_sub(KEEP_BEHIND)..=current.saturating_add(KEEP_AHEAD);
-    plan_eviction_with_keep(entries, current, budget, &keep)
-}
-
 /// Evict decoded pages while preserving an explicit visible/prefetch set. Used by continuous
 /// reading, where the viewport can cover a different number of pages depending on zoom.
 pub fn plan_eviction_with_keep(
@@ -657,7 +645,8 @@ mod tests {
     #[test]
     fn pages_outside_the_window_are_evicted() {
         let entries: Vec<Entry> = (0..16).map(|i| entry(i, 1)).collect();
-        let mut evicted = plan_eviction(&entries, 6, BUDGET_BYTES);
+        let keep = 6usize.saturating_sub(KEEP_BEHIND)..=6usize.saturating_add(KEEP_AHEAD);
+        let mut evicted = plan_eviction_with_keep(&entries, 6, BUDGET_BYTES, &keep);
         evicted.sort();
         // keeps 6 - 4 ..= 6 + 5 = 2..=11
         assert_eq!(evicted, vec![0, 1, 12, 13, 14, 15]);
@@ -666,14 +655,16 @@ mod tests {
     #[test]
     fn nothing_is_evicted_inside_the_window_and_budget() {
         let entries: Vec<Entry> = (2..=11).map(|i| entry(i, 10)).collect();
-        assert!(plan_eviction(&entries, 6, BUDGET_BYTES).is_empty());
+        let keep = 6usize.saturating_sub(KEEP_BEHIND)..=6usize.saturating_add(KEEP_AHEAD);
+        assert!(plan_eviction_with_keep(&entries, 6, BUDGET_BYTES, &keep).is_empty());
     }
 
     #[test]
     fn over_budget_drops_the_furthest_pages_but_never_the_current_one() {
         // 10 pages x 150 MB against a 1024 MB budget
         let entries: Vec<Entry> = (2..=11).map(|i| entry(i, 150)).collect();
-        let mut evicted = plan_eviction(&entries, 6, BUDGET_BYTES);
+        let keep = 6usize.saturating_sub(KEEP_BEHIND)..=6usize.saturating_add(KEEP_AHEAD);
+        let mut evicted = plan_eviction_with_keep(&entries, 6, BUDGET_BYTES, &keep);
         evicted.sort();
         assert!(evicted.len() >= 3);
         assert!(!evicted.contains(&6));
@@ -682,16 +673,18 @@ mod tests {
     #[test]
     fn a_single_huge_current_page_is_kept_even_over_budget() {
         let entries = vec![entry(3, 1500)];
-        assert!(plan_eviction(&entries, 3, BUDGET_BYTES).is_empty());
+        let keep = 3usize.saturating_sub(KEEP_BEHIND)..=3usize.saturating_add(KEEP_AHEAD);
+        assert!(plan_eviction_with_keep(&entries, 3, BUDGET_BYTES, &keep).is_empty());
     }
 
     #[test]
     fn eviction_is_the_same_for_either_reading_direction() {
         // direction never enters the plan: indices are reading order
         let entries: Vec<Entry> = (0..8).map(|i| entry(i, 5)).collect();
+        let keep = 4usize.saturating_sub(KEEP_BEHIND)..=4usize.saturating_add(KEEP_AHEAD);
         assert_eq!(
-            plan_eviction(&entries, 4, BUDGET_BYTES),
-            plan_eviction(&entries, 4, BUDGET_BYTES)
+            plan_eviction_with_keep(&entries, 4, BUDGET_BYTES, &keep),
+            plan_eviction_with_keep(&entries, 4, BUDGET_BYTES, &keep)
         );
     }
 
@@ -773,7 +766,7 @@ mod tests {
         assert_eq!(controller.active_bytes(), 0);
         assert_eq!(controller.active_count(), 0);
         assert_eq!(controller.active_visible_count(), 0);
-        assert_eq!(controller.available_bytes(), budget);
+        assert_eq!(controller.budget(), budget);
 
         // Prefetch is capped at 75% of budget (75 MiB).
         // Admit first prefetch request (40 MiB)
@@ -833,7 +826,7 @@ mod tests {
         assert_eq!(controller.active_bytes(), 0);
         assert_eq!(controller.active_count(), 0);
         assert_eq!(controller.active_visible_count(), 0);
-        assert_eq!(controller.available_bytes(), budget);
+        assert_eq!(controller.budget(), budget);
     }
 
     #[test]
@@ -943,7 +936,8 @@ mod tests {
             index: 0,
             bytes: 1024,
         }];
-        let evict = plan_eviction(&entries, usize::MAX, 1024);
+        let keep = usize::MAX.saturating_sub(KEEP_BEHIND)..=usize::MAX.saturating_add(KEEP_AHEAD);
+        let evict = plan_eviction_with_keep(&entries, usize::MAX, 1024, &keep);
         assert_eq!(evict, vec![0]);
     }
 

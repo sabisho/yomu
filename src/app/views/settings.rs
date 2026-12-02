@@ -1,17 +1,33 @@
 //! Settings dialog view presentation adapter and preferences wiring.
 
+#[cfg(test)]
+use gpui_kit::Context;
+use gpui_kit::component::select::{SearchableVec, SelectState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Window, div, px};
+use gpui_kit::{AnyElement, App, Entity, SharedString, Window, div, px};
 
 use crate::app::state::Yomu;
 use crate::ui;
 use yomu::util::format_size;
 
 impl Yomu {
+    #[cfg(test)]
     pub(crate) fn render_settings_content(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scheme_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(vec![]), None, window, cx));
+        self.render_settings_content_with_controls(&scheme_select, cx.entity(), window, cx)
+    }
+
+    pub(crate) fn render_settings_content_with_controls(
+        &self,
+        scheme_select: &Entity<SelectState<SearchableVec<SharedString>>>,
+        yomu: Entity<Self>,
+        window: &mut Window,
+        _cx: &App,
     ) -> AnyElement {
         let cache_size_str = if self.cover_size.error {
             "Unavailable".to_string()
@@ -20,13 +36,13 @@ impl Yomu {
         } else {
             "Calculating…".to_string()
         };
-        let yomu = cx.entity();
 
         let props = ui::settings_view::SettingsViewProps {
             scroll_handle: &self.settings_scroll,
+            spread_ratio_slider: &self.spread_ratio_slider,
+            scheme_select,
             current_tab: self.settings_tab,
             settings: self.library.settings(),
-            available_schemes: ui::theme::available_color_schemes(&self.custom_themes),
             cache_size_str,
             vim_mode: self.is_vim_enabled(),
             colors: self.colors,
@@ -70,14 +86,6 @@ impl Yomu {
                 move |cover, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_first_page_is_cover(cover, cx);
-                    });
-                }
-            },
-            {
-                let yomu = yomu.clone();
-                move |threshold, _window, cx| {
-                    yomu.update(cx, |this, cx| {
-                        this.set_spread_ratio_threshold(threshold, cx);
                     });
                 }
             },
@@ -138,14 +146,6 @@ impl Yomu {
                 move |mode, _window, cx| {
                     yomu.update(cx, |this, cx| {
                         this.set_theme_mode(mode, cx);
-                    });
-                }
-            },
-            {
-                let yomu = yomu.clone();
-                move |scheme, _window, cx| {
-                    yomu.update(cx, |this, cx| {
-                        this.set_color_scheme(&scheme, cx);
                     });
                 }
             },

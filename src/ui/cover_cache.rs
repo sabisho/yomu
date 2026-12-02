@@ -101,12 +101,16 @@ impl BoundedCoverCache {
         self.tail = Some(key);
     }
 
-    fn touch(&mut self, key: u64) {
+    fn touch(&mut self, key: u64) -> bool {
+        if !self.items.contains_key(&key) {
+            return false;
+        }
         if self.tail == Some(key) {
-            return;
+            return true;
         }
         self.unlink(key);
         self.push_back(key);
+        true
     }
 
     fn image_bytes(result: &Option<Result<Arc<RenderImage>, ImageCacheError>>) -> u64 {
@@ -131,21 +135,23 @@ impl BoundedCoverCache {
         let key = hash(source);
 
         // Cache hit: O(1) bump key to the tail (most recently used)
-        if self.items.contains_key(&key) {
-            self.touch(key);
-            let result = self.items.get(&key).and_then(|e| e.item.use_image(window));
-            let new_bytes = Self::image_bytes(&result);
-            if new_bytes > 0
-                && let Some(entry) = self.items.get_mut(&key)
-                && entry.bytes != new_bytes
-            {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(entry.bytes)
-                    .saturating_add(new_bytes);
-                entry.bytes = new_bytes;
-            }
-            if self.total_bytes > self.max_bytes {
+        if self.touch(key) {
+            let mut exceeded_budget = false;
+            let result = if let Some(entry) = self.items.get_mut(&key) {
+                let result = entry.item.use_image(window);
+                if entry.bytes == 0 {
+                    let new_bytes = Self::image_bytes(&result);
+                    if new_bytes > 0 {
+                        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+                        entry.bytes = new_bytes;
+                        exceeded_budget = self.total_bytes > self.max_bytes;
+                    }
+                }
+                result
+            } else {
+                None
+            };
+            if exceeded_budget {
                 self.make_room(Some(window), cx);
             }
             return result;

@@ -246,17 +246,6 @@ pub fn with_alpha(color: gpui_kit::Hsla, alpha: f32) -> Rgba {
     color
 }
 
-/// Returns the search shortcut for the current OS.
-/// On macOS: "⌘K", on Linux / Windows: "Ctrl+K"
-#[cfg(test)]
-pub fn search_shortcut_str() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘K"
-    } else {
-        "Ctrl+K"
-    }
-}
-
 /// Returns the settings shortcut for the current OS.
 /// On macOS: "⌘,", on Linux / Windows: "Ctrl+,"
 pub fn settings_shortcut_str() -> &'static str {
@@ -287,29 +276,19 @@ pub fn zoom_shortcut_str() -> &'static str {
     }
 }
 
-pub fn pill(row: Div, text: impl Into<SharedString>, _colors: UiColors, radius: Pixels) -> Div {
+pub fn pill(row: Div, text: impl Into<SharedString>, radius: Pixels) -> Div {
     row.flex()
         .justify_center()
         .child(Tag::secondary().rounded(radius).child(text.into()))
 }
 
 /// Subtle count badge used in the sidebar and navigation items.
-pub fn stat_badge(
-    count: usize,
-    active: bool,
-    colors: UiColors,
-    radius: Pixels,
-) -> impl IntoElement {
-    stat_badge_label(count.to_string(), active, colors, radius)
+pub fn stat_badge(count: usize, active: bool) -> impl IntoElement {
+    stat_badge_label(count.to_string(), active)
 }
 
 /// Subtle count badge accepting a pre-formatted `SharedString` label.
-pub fn stat_badge_label(
-    label: impl Into<SharedString>,
-    active: bool,
-    _colors: UiColors,
-    _radius: Pixels,
-) -> impl IntoElement {
+pub fn stat_badge_label(label: impl Into<SharedString>, active: bool) -> impl IntoElement {
     if active {
         Tag::primary().small().child(label.into())
     } else {
@@ -318,11 +297,7 @@ pub fn stat_badge_label(
 }
 
 /// Badge for manga genre tags.
-pub fn genre_tag(
-    label: impl Into<SharedString>,
-    _colors: UiColors,
-    _radius: Pixels,
-) -> impl IntoElement {
+pub fn genre_tag(label: impl Into<SharedString>) -> impl IntoElement {
     Tag::secondary().small().child(label.into())
 }
 

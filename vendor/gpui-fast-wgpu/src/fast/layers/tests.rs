@@ -1043,7 +1043,6 @@ impl FrameHost for Harness {
             bind_group_layouts: &self.bind_group_layouts,
             atlas: &self.atlas,
             atlas_sampler: &self.atlas_sampler,
-            trilinear_sampler: &self.atlas_sampler,
             instance_data: crate::fast::frame::InstanceSource::Storage(&self.instance_buffer),
             globals_buffer: &self.globals_buffer,
             gamma_offset: self.gamma_offset,

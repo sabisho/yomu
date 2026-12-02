@@ -528,10 +528,6 @@ impl HorizontalSwipe {
         self.active
     }
 
-    pub fn is_settling(&self) -> bool {
-        self.settling && self.offset_x.abs() > SNAP_PX
-    }
-
     pub fn is_awaiting_release(&self) -> bool {
         self.active && !self.settling && self.last_event.is_some()
     }
@@ -1060,7 +1056,7 @@ mod tests {
         assert!(slow.feed_drag(t0, -20.0, 0.0, true, true, vp_w));
         assert!(slow.feed_drag(t0 + Duration::from_millis(80), -5.0, 0.0, true, true, vp_w));
         assert_eq!(slow.release(vp_w, true, true), SwipeRelease::SnapBack);
-        assert!(slow.is_settling());
+        assert!(slow.step_settle(0.016));
         while slow.step_settle(0.016) {}
         assert_eq!(slow.offset_x(), 0.0);
 

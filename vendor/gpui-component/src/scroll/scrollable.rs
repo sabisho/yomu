@@ -105,13 +105,13 @@ where
         self
     }
 
-    /// Whether `ScrollBounce` handles wheel/trackpad events directly.
+    /// Forward wheel scrolling to `ScrollBounce::scroll_wheel`.
     pub fn scroll_wheel(mut self, enabled: bool) -> Self {
         self.scroll_wheel = Some(enabled);
         self
     }
 
-    /// Track scroll state with an externally owned [`ScrollHandle`].
+    /// Track scroll state with a caller-owned `ScrollHandle`.
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
         self.custom_scroll_handle = Some(scroll_handle.clone());
         self
@@ -157,7 +157,6 @@ where
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scroll_handle = self
             .custom_scroll_handle
-            .take()
             .unwrap_or_else(|| scroll_handle_for(&self.id, window, cx));
 
         // Preserve the caller-requested size on the wrapper, while keeping the

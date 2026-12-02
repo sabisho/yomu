@@ -10,13 +10,16 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 use std::time::Duration;
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Instant};
 
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::Theme as KitTheme;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::{
     App, Bounds, Context, Entity, ExternalPaths, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ScrollEvent, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, actions, application, div, point, prelude::*, px, size,
+    MouseDownEvent, ScrollEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions, actions, application, div, point, prelude::*,
+    px, size,
 };
 #[cfg(test)]
 use gpui_kit::{MouseMoveEvent, Pixels, Point, RenderImage, ScrollDelta, TouchPhase};
@@ -60,14 +63,40 @@ use yomu::library::directory_groups;
 pub(crate) struct SettingsModal {
     yomu: Entity<Yomu>,
     focus_handle: gpui_kit::FocusHandle,
+    scheme_select: Entity<SelectState<SearchableVec<SharedString>>>,
 }
 
 impl SettingsModal {
-    pub(crate) fn new(yomu: Entity<Yomu>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        yomu: Entity<Yomu>,
+        schemes: Vec<SharedString>,
+        active_scheme: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&yomu, |_, _, cx| cx.notify()).detach();
+        let selected = schemes
+            .iter()
+            .position(|s| s.as_ref() == active_scheme)
+            .map(|row| IndexPath::default().row(row));
+        let scheme_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(schemes), selected, window, cx).searchable(true)
+        });
+        cx.subscribe(
+            &scheme_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                if let SelectEvent::Confirm(Some(scheme)) = event {
+                    this.yomu.update(cx, |yomu, cx| {
+                        yomu.set_color_scheme(scheme.as_ref(), cx);
+                    });
+                }
+            },
+        )
+        .detach();
         Self {
             yomu,
             focus_handle: cx.focus_handle(),
+            scheme_select,
         }
     }
 }
@@ -109,10 +138,12 @@ impl Render for SettingsModal {
                     this.library_scroll_controller.cancel_inertia();
                 });
             })
-            .child(
-                self.yomu
-                    .update(cx, |this, cx| this.render_settings_content(window, cx)),
-            )
+            .child(self.yomu.read(cx).render_settings_content_with_controls(
+                &self.scheme_select,
+                self.yomu.clone(),
+                window,
+                cx,
+            ))
     }
 }
 
@@ -142,19 +173,30 @@ impl Render for Yomu {
         let reader_animating = self.sync_reader(window, cx, dt);
         let (scroll_animating, collections_animating, view_swipe_animating) =
             if self.reader.is_none() {
-                let scroll_handle = self.current_scroll_handle();
-                if self.library_scroll_controller.is_awaiting_release() {
-                    self.library_scroll_controller.check_stillness_timeout(now);
-                }
-                let s = self.library_scroll_controller.step(dt, &scroll_handle);
-                let collections_handle = self.collections_scroll.base_handle().clone();
-                if self.collections_scroll_controller.is_awaiting_release() {
+                let s = if self.library_scroll_controller.is_animating()
+                    || self.library_scroll_controller.is_awaiting_release()
+                {
+                    let scroll_handle = self.current_scroll_handle();
+                    if self.library_scroll_controller.is_awaiting_release() {
+                        self.library_scroll_controller.check_stillness_timeout(now);
+                    }
+                    self.library_scroll_controller.step(dt, &scroll_handle)
+                } else {
+                    false
+                };
+                let c = if self.collections_scroll_controller.is_animating()
+                    || self.collections_scroll_controller.is_awaiting_release()
+                {
+                    let collections_handle = self.collections_scroll.base_handle().clone();
+                    if self.collections_scroll_controller.is_awaiting_release() {
+                        self.collections_scroll_controller
+                            .check_stillness_timeout(now);
+                    }
                     self.collections_scroll_controller
-                        .check_stillness_timeout(now);
-                }
-                let c = self
-                    .collections_scroll_controller
-                    .step(dt, &collections_handle);
+                        .step(dt, &collections_handle)
+                } else {
+                    false
+                };
                 let v = self.view_back_swipe.step_settle(dt);
                 (s, c, v)
             } else {
