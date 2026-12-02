@@ -22,7 +22,9 @@ use gpui_kit::{
 use crate::library::{
     Book, CollectionSort, ReadStatus, SortBy, SortDirection, ThumbnailSize, directory_groups,
 };
-use crate::ui::components::{stat_badge, stat_badge_label, with_alpha};
+use crate::ui::components::{
+    ICON_SIZE_COMPACT, ICON_SIZE_STANDARD, stat_badge, stat_badge_label, with_alpha,
+};
 use crate::ui::theme::UiColors;
 use yomu::selection::Selection;
 use yomu::util::natural_cmp;
@@ -800,14 +802,11 @@ pub fn render_folder_card(
                 // Top-left folder tag
                 .child(
                     div().absolute().top_2().left_2().child(
-                        Tag::secondary()
-                            .small()
-                            .child(
-                                Icon::new(IconName::Folder)
-                                    .size(px(11.))
-                                    .text_color(colors.accent),
-                            )
-                            .child("SERIES"),
+                        Tag::secondary().small().child(
+                            Icon::new(IconName::Folder)
+                                .size(px(12.))
+                                .text_color(colors.accent),
+                        ),
                     ),
                 )
                 // Top-right volume count badge + selection indicator
@@ -917,7 +916,7 @@ pub fn render_folder_list_row(
                 })
                 .child(
                     Icon::new(IconName::ChevronRight)
-                        .size(px(16.))
+                        .size(ICON_SIZE_STANDARD)
                         .text_color(colors.muted),
                 )
         })
@@ -977,7 +976,7 @@ pub fn render_folder_list_row(
                                 .gap_1p5()
                                 .child(
                                     Icon::new(IconName::Folder)
-                                        .size(px(14.))
+                                        .size(ICON_SIZE_COMPACT)
                                         .text_color(colors.accent),
                                 )
                                 .child(

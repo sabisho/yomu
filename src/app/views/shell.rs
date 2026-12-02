@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::ScrollBounce;
+use gpui_kit::base::{ScrollBounce, ScrollBounceMotion};
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::sidebar::{SidebarItem, SidebarMenuItem};
@@ -155,7 +155,13 @@ impl Yomu {
                                 list_view,
                             )
                             .enabled(true)
-                            .scroll_wheel(false),
+                            .scroll_wheel(false)
+                            .motion(
+                                ScrollBounceMotion::default()
+                                    .with_tracking(0.14)
+                                    .with_response(std::time::Duration::from_millis(360))
+                                    .with_max_stretch(44.0),
+                            ),
                         )
                         .vertical_scrollbar(collections_scroll)
                         .into_any_element(),

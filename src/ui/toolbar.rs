@@ -134,7 +134,8 @@ pub fn render_main_toolbar(
                                 .child(
                                     Input::new(input)
                                         .id("main-search-input")
-                                        .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                                        .small()
+                                        .h(CONTROL_HEIGHT_TOOLBAR)
                                         .cleanable(true)
                                         .bordered(true)
                                         .focus_bordered(true)
@@ -178,31 +179,31 @@ pub fn render_main_toolbar(
                             .text_color(colors.foreground),
                     )
                     .child(if is_all_selected {
-                        Button::new("unselect-all")
-                            .debug_selector(|| "unselect-all".into())
-                            .ghost()
-                            .rounded(ButtonRounded::Size(button_radius))
-                            .icon(control_icon(IconName::ListX))
-                            .label("Unselect all")
-                            .tooltip("Clear selection")
-                            .on_click(move |e, window, cx| {
+                        toolbar_icon_button(
+                            "unselect-all",
+                            IconName::ListX,
+                            "Clear selection",
+                            props.radius,
+                            move |e, window, cx| {
                                 if let Some(f) = on_unselect_all.as_ref() {
                                     f(e, window, cx);
                                 }
-                            })
+                            },
+                        )
+                        .debug_selector(|| "unselect-all".into())
                     } else {
-                        Button::new("select-all")
-                            .debug_selector(|| "select-all".into())
-                            .ghost()
-                            .rounded(ButtonRounded::Size(button_radius))
-                            .icon(control_icon(IconName::ListChecks))
-                            .label("Select all")
-                            .tooltip("Select all in view")
-                            .on_click(move |e, window, cx| {
+                        toolbar_icon_button(
+                            "select-all",
+                            IconName::ListChecks,
+                            "Select all in view",
+                            props.radius,
+                            move |e, window, cx| {
                                 if let Some(f) = on_select_all.as_ref() {
                                     f(e, window, cx);
                                 }
-                            })
+                            },
+                        )
+                        .debug_selector(|| "select-all".into())
                     })
                     // Keep `.danger()` via `.content(...)` so `ToolbarGroup::child`
                     // (`prepare_for_toolbar`) does not override it to `.ghost()`.
@@ -210,10 +211,9 @@ pub fn render_main_toolbar(
                         Button::new("select-remove")
                             .debug_selector(|| "select-remove".into())
                             .danger()
-                            .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
+                            .size(CONTROL_HEIGHT_TOOLBAR)
                             .rounded(ButtonRounded::Size(button_radius))
                             .icon(control_icon(IconName::Trash))
-                            .label("Remove")
                             .tooltip("Remove selected books from library")
                             .accessibility_label("Remove selected books from library")
                             .on_click(move |e, window, cx| {
@@ -223,19 +223,18 @@ pub fn render_main_toolbar(
                             }),
                     )
                     .child(
-                        Button::new("select-cancel")
-                            .debug_selector(|| "select-cancel".into())
-                            .ghost()
-                            .rounded(ButtonRounded::Size(button_radius))
-                            .icon(control_icon(IconName::X))
-                            .label("Cancel")
-                            .tooltip("Cancel selection (Esc)")
-                            .accessibility_label("Cancel selection (Esc)")
-                            .on_click(move |e, window, cx| {
+                        toolbar_icon_button(
+                            "select-cancel",
+                            IconName::X,
+                            "Cancel selection (Esc)",
+                            props.radius,
+                            move |e, window, cx| {
                                 if let Some(f) = on_cancel_selection.as_ref() {
                                     f(e, window, cx);
                                 }
-                            }),
+                            },
+                        )
+                        .debug_selector(|| "select-cancel".into()),
                     )
                 })
                 .when(props.selection_count == 0, |this| {
@@ -257,13 +256,13 @@ pub fn render_main_toolbar(
                                             .child(
                                                 Toggle::new("grouping-volumes")
                                                     .icon(control_icon(IconName::BookOpen))
-                                                    .tooltip("Volumes View")
+                                                    .tooltip("Volumes view")
                                                     .checked(!is_group_series),
                                             )
                                             .child(
                                                 Toggle::new("grouping-series")
                                                     .icon(control_icon(IconName::Folder))
-                                                    .tooltip("Groups View")
+                                                    .tooltip("Groups view")
                                                     .checked(is_group_series),
                                             )
                                             .on_click(move |checks, window, cx| {
@@ -300,13 +299,13 @@ pub fn render_main_toolbar(
                                         .child(
                                             Toggle::new("view-mode-grid")
                                                 .icon(control_icon(IconName::LayoutGrid))
-                                                .tooltip("Grid View")
+                                                .tooltip("Grid view")
                                                 .checked(is_grid_mode),
                                         )
                                         .child(
                                             Toggle::new("view-mode-list")
                                                 .icon(control_icon(IconName::List))
-                                                .tooltip("List View")
+                                                .tooltip("List view")
                                                 .checked(!is_grid_mode),
                                         )
                                         .on_click(move |checks, window, cx| {
@@ -335,10 +334,14 @@ pub fn render_main_toolbar(
                                 current_dir.label(current_by)
                             )
                             .into();
+                            let sort_icon = match current_dir {
+                                SortDirection::Ascending => IconName::ArrowUpNarrowWide,
+                                SortDirection::Descending => IconName::ArrowDownWideNarrow,
+                            };
                             this.content(
                                 Button::new("toolbar-sort")
                                     .debug_selector(|| "toolbar-sort".into())
-                                    .icon(control_icon(IconName::ArrowUpDown))
+                                    .icon(control_icon(sort_icon))
                                     .ghost()
                                     .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                     .rounded(ButtonRounded::Size(button_radius))
@@ -396,7 +399,7 @@ pub fn render_main_toolbar(
                 .when(props.is_client_decorated, |this| {
                     this.child(toolbar_icon_button(
                         "toolbar-csd-close",
-                        IconName::Close,
+                        IconName::X,
                         "Close",
                         props.radius,
                         move |e, window, cx| {

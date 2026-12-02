@@ -129,7 +129,7 @@ impl Yomu {
                 }
                 Entry::Item(item) => {
                     let icon = match item.action {
-                        BookAction::Open => IconName::BookOpen,
+                        BookAction::Open => IconName::Play,
                         BookAction::StartOver | BookAction::ResetProgress => IconName::RotateCcw,
                         BookAction::MarkRead => IconName::CircleCheck,
                         BookAction::MarkUnread => IconName::CircleX,

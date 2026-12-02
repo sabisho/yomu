@@ -225,6 +225,7 @@ pub fn render_manga_details(
                                     Button::new("details-continue-btn")
                                         .primary()
                                         .with_size(Size::Size(CONTROL_HEIGHT_PRIMARY))
+                                        .icon(control_icon(IconName::Play))
                                         .label(if !props.book.opened {
                                             "Start Reading"
                                         } else if props.book.is_finished() {

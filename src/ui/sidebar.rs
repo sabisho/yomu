@@ -16,8 +16,9 @@ use gpui_kit::{
 use yomu::library::CollectionSort;
 
 use super::components::{
-    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_COMPACT, SPACE_SM, TOOLBAR_HEIGHT,
-    button_radius, open_shortcut_str, settings_shortcut_str, stat_badge, toolbar_icon_button,
+    CONTROL_HEIGHT_ACTION, CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_LARGE, ICON_SIZE_STANDARD, SPACE_SM,
+    TOOLBAR_HEIGHT, button_radius, control_icon, open_shortcut_str, settings_shortcut_str,
+    stat_badge, toolbar_icon_button,
 };
 use super::theme::UiColors;
 
@@ -182,7 +183,7 @@ pub fn render_sidebar(
                             .items_center()
                             .child(
                                 Icon::new(IconName::BookOpen)
-                                    .size(px(20.))
+                                    .size(ICON_SIZE_LARGE)
                                     .text_color(colors.accent),
                             )
                             .child(
@@ -190,7 +191,7 @@ pub fn render_sidebar(
                                     .flex_col()
                                     .gap(px(1.))
                                     .child(
-                                        Label::new("YOMU")
+                                        Label::new("Yomu")
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(colors.accent),
@@ -218,7 +219,7 @@ pub fn render_sidebar(
                 .when(props.collapsed, |this| {
                     this.justify_center().child(
                         Icon::new(IconName::BookOpen)
-                            .size(px(20.))
+                            .size(ICON_SIZE_LARGE)
                             .text_color(colors.accent),
                     )
                 }),
@@ -230,7 +231,7 @@ pub fn render_sidebar(
                     SidebarMenu::new()
                         .child(
                             SidebarMenuItem::new("Continue Reading")
-                                .icon(Icon::new(IconName::BookOpen).size(px(16.)))
+                                .icon(control_icon(IconName::Clock))
                                 .active(props.current_section == SidebarSection::ContinueReading)
                                 .on_click({
                                     let on_select = on_select.clone();
@@ -247,7 +248,7 @@ pub fn render_sidebar(
                         )
                         .child(
                             SidebarMenuItem::new("All Manga")
-                                .icon(Icon::new(IconName::LayoutGrid).size(px(16.)))
+                                .icon(control_icon(IconName::LayoutGrid))
                                 .active(props.current_section == SidebarSection::AllManga)
                                 .on_click({
                                     let on_select = on_select.clone();
@@ -269,6 +270,13 @@ pub fn render_sidebar(
             let sort_tooltip: gpui_kit::SharedString =
                 format!("Sort collections: {}", current_sort.label()).into();
             let sort_radius = button_radius(props.radius, CONTROL_HEIGHT_TOOLBAR);
+            let sort_icon = match current_sort {
+                CollectionSort::NameAsc => IconName::ArrowUpNarrowWide,
+                CollectionSort::NameDesc
+                | CollectionSort::RecentlyAdded
+                | CollectionSort::RecentlyRead
+                | CollectionSort::BookCount => IconName::ArrowDownWideNarrow,
+            };
             sidebar.child(AppSidebarGroup::Collections(
                 SidebarGroup::new("COLLECTIONS")
                     .collapsed(props.collapsed)
@@ -281,7 +289,7 @@ pub fn render_sidebar(
                                     .ghost()
                                     .with_size(Size::Size(CONTROL_HEIGHT_TOOLBAR))
                                     .rounded(ButtonRounded::Size(sort_radius))
-                                    .icon(Icon::new(IconName::ArrowUpDown).size(ICON_SIZE_COMPACT))
+                                    .icon(control_icon(sort_icon))
                                     .tooltip(sort_tooltip.clone())
                                     .accessibility_label(sort_tooltip.clone())
                                     .dropdown_menu_with_anchor(
@@ -331,14 +339,14 @@ pub fn render_sidebar(
                     if props.collapsed {
                         btn = btn
                             .size(CONTROL_HEIGHT_ACTION)
-                            .icon(Icon::new(IconName::Plus).size(px(16.)));
+                            .icon(control_icon(IconName::Plus));
                     } else {
                         btn = btn.w_full().h(CONTROL_HEIGHT_ACTION).px_2().child(
                             h_flex()
                                 .w_full()
                                 .items_center()
                                 .gap_2()
-                                .child(Icon::new(IconName::Plus).size(px(16.)))
+                                .child(Icon::new(IconName::Plus).size(ICON_SIZE_STANDARD))
                                 .child(Label::new("Import").text_sm()),
                         );
                     }
@@ -376,14 +384,14 @@ pub fn render_sidebar(
                     if props.collapsed {
                         btn = btn
                             .size(CONTROL_HEIGHT_ACTION)
-                            .icon(Icon::new(IconName::Settings).size(px(16.)));
+                            .icon(control_icon(IconName::Settings));
                     } else {
                         btn = btn.w_full().h(CONTROL_HEIGHT_ACTION).px_2().child(
                             h_flex()
                                 .w_full()
                                 .items_center()
                                 .gap_2()
-                                .child(Icon::new(IconName::Settings).size(px(16.)))
+                                .child(Icon::new(IconName::Settings).size(ICON_SIZE_STANDARD))
                                 .child(Label::new("Settings").text_sm()),
                         );
                     }

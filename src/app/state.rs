@@ -396,8 +396,7 @@ impl Yomu {
         let initial_mutation_seq = library.mutation_seq();
         let library_saved_once = dirs.library_file().exists();
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search title, path, or series…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         cx.subscribe(
             &search_input,
             |this, input, event: &InputEvent, cx| match event {

@@ -28,7 +28,9 @@ use gpui_kit::{
     Pixels, ScrollHandle, SharedString, Styled, Window, div, img, px,
 };
 
-use super::components::{CONTROL_HEIGHT_TOOLBAR, button_radius, with_alpha};
+use super::components::{
+    CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_COMPACT, ICON_SIZE_STANDARD, button_radius, with_alpha,
+};
 use super::overlays::SettingsTab;
 use super::theme::{UiColors, is_standalone_scheme};
 use crate::library::{
@@ -159,7 +161,7 @@ pub fn render_settings_view(
                         let on_select_tab = on_select_tab.clone();
                         let is_active = props.current_tab == tab;
                         SidebarMenuItem::new(tab.label())
-                            .icon(Icon::new(icon).size(px(16.)))
+                            .icon(Icon::new(icon).size(ICON_SIZE_STANDARD))
                             .active(is_active)
                             .on_click(move |_, window, cx| on_select_tab(tab, window, cx))
                     }))),
@@ -468,7 +470,7 @@ fn render_tab_appearance(
                 .gap_1p5()
                 .child(
                     Icon::new(IconName::Info)
-                        .size(px(13.))
+                        .size(ICON_SIZE_COMPACT)
                         .text_color(colors.muted),
                 )
                 .child(
@@ -543,7 +545,12 @@ fn render_tab_appearance(
                         "Switch between Catppuccin, Gruvbox, and custom desktop themes.",
                         colors,
                     )
-                    .child(Select::new(scheme_select).small().w(px(180.))),
+                    .child(
+                        Select::new(scheme_select)
+                            .small()
+                            .h(CONTROL_HEIGHT_TOOLBAR)
+                            .w(px(180.)),
+                    ),
                 )
                 .children(standalone_note),
         )
@@ -1030,7 +1037,7 @@ fn render_tab_about(
                             h_flex()
                                 .items_center()
                                 .gap_1()
-                                .child(Icon::new(IconName::Github).size(px(14.)))
+                                .child(Icon::new(IconName::Github).size(ICON_SIZE_COMPACT))
                                 .child("sabisho"),
                         ),
                     colors,
@@ -1045,7 +1052,7 @@ fn render_tab_about(
                             h_flex()
                                 .items_center()
                                 .gap_1()
-                                .child(Icon::new(IconName::ExternalLink).size(px(14.)))
+                                .child(Icon::new(IconName::ExternalLink).size(ICON_SIZE_COMPACT))
                                 .child("sabisho/yomu"),
                         ),
                     colors,

@@ -233,7 +233,7 @@ pub fn app_shortcuts(vim_mode: bool) -> Vec<(&'static str, String)> {
         shortcuts.push(("Last Page", "End".to_string()));
     }
     shortcuts.push(("Cycle Fit Mode", "Tab".to_string()));
-    shortcuts.push(("Toggle Continuous Vertical", "v".to_string()));
+    shortcuts.push(("Toggle Continuous Mode", "v".to_string()));
     shortcuts.push(("Toggle Webcomics Mode", "w".to_string()));
     shortcuts.push(("Toggle Double Page", "d".to_string()));
     shortcuts.push((

@@ -28,7 +28,7 @@ use yomu::{
 
 use super::components::{
     CONTROL_HEIGHT_TOOLBAR, ICON_SIZE_LARGE, SPACE_MD, SPACE_SM, TOOLBAR_HEIGHT, button_radius,
-    control_icon, pill, toolbar_icon_button, with_alpha,
+    pill, toolbar_icon_button, with_alpha,
 };
 use super::theme::UiColors;
 
@@ -281,19 +281,15 @@ pub fn reader_header(
                                 .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
                                 .items_center()
                                 .gap(SPACE_MD)
-                                .child(
-                                    Button::new("reader-back-btn")
-                                        .ghost()
-                                        .with_size(ComponentSize::Size(CONTROL_HEIGHT_TOOLBAR))
-                                        .icon(control_icon(IconName::ArrowLeft))
-                                        .rounded(ButtonRounded::Size(btn_radius))
-                                        .label("Library")
-                                        .tooltip("Back to library (Esc)")
-                                        .accessibility_label("Back to library (Esc)")
-                                        .on_click(move |event, window, cx| {
-                                            on_back(event, window, cx);
-                                        }),
-                                )
+                                .child(toolbar_icon_button(
+                                    "reader-back-btn",
+                                    IconName::ChevronLeft,
+                                    "Back to library (Esc)",
+                                    radius,
+                                    move |event, window, cx| {
+                                        on_back(event, window, cx);
+                                    },
+                                ))
                                 .content(
                                     Label::new(book_title)
                                         .text_sm()

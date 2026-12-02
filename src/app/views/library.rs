@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::ScrollBounce;
+use gpui_kit::base::{ScrollBounce, ScrollBounceMotion};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -323,7 +323,7 @@ impl Yomu {
             (
                 IconName::BookOpen,
                 "Your Library is Empty",
-                "Import comic archives or manga folders to start reading.",
+                "Import comic archives (.cbz, .cbr, .zip, .rar) or manga folders to start reading.",
             )
         } else {
             (
@@ -676,7 +676,13 @@ impl Yomu {
                     virtual_list,
                 )
                 .enabled(true)
-                .scroll_wheel(false),
+                .scroll_wheel(false)
+                .motion(
+                    ScrollBounceMotion::default()
+                        .with_tracking(0.14)
+                        .with_response(std::time::Duration::from_millis(360))
+                        .with_max_stretch(44.0),
+                ),
             )
             .vertical_scrollbar(scroll_handle)
             .child(

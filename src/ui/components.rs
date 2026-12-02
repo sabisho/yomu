@@ -91,7 +91,7 @@ pub fn toolbar_icon_button(
         .rounded(ButtonRounded::Size(radius))
         .tooltip(tooltip.clone())
         .accessibility_label(tooltip)
-        .icon(Icon::new(icon).size(px(16.)))
+        .icon(control_icon(icon))
         .on_click(on_click)
 }
 

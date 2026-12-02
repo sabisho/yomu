@@ -62,7 +62,7 @@ pub fn render_continue_reading_view(
         return render_empty_library_state(
             IconName::BookOpen,
             "Your Library is Empty",
-            "Import comic archives (.cbz, .cbr, .zip) or manga folders to start reading.",
+            "Import comic archives (.cbz, .cbr, .zip, .rar) or manga folders to start reading.",
             true,
             props.radius,
             colors,
